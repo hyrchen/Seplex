@@ -1,142 +1,275 @@
-# Sepril
+<div align="center">
+  <h1>Sepril</h1>
+  <p>让小团队在自己的服务器上开展端到端加密群聊和私聊</p>
+</div>
 
-以群聊为主的私域端到端加密聊天工具（保留 1:1 私聊），纯 Web 端、私有化部署、服务端不持有解密消息所需的密钥。
+<p align="center">
+  <img src="https://img.shields.io/badge/React-19-087EA4?style=flat-square&amp;logo=react&amp;logoColor=white" alt="React 19" />
+  <img src="https://img.shields.io/badge/Tailwind_CSS-4-06B6D4?style=flat-square&amp;logo=tailwindcss&amp;logoColor=white" alt="Tailwind CSS 4" />
+  <img src="https://img.shields.io/badge/TypeScript-5-3178C6?style=flat-square&amp;logo=typescript&amp;logoColor=white" alt="TypeScript 5" />
+  <img src="https://img.shields.io/badge/Node.js-22+-339933?style=flat-square&amp;logo=nodedotjs&amp;logoColor=white" alt="Node.js 22+" />
+  <img src="https://img.shields.io/badge/Fastify-5-000000?style=flat-square&amp;logo=fastify&amp;logoColor=white" alt="Fastify 5" />
+  <img src="https://img.shields.io/badge/SQLite-3-003B57?style=flat-square&amp;logo=sqlite&amp;logoColor=white" alt="SQLite 3" />
+</p>
 
-Sepril 面向朋友、家庭或小团队等小规模私域场景（群聊默认上限 50 人），以单容器方式部署在自己的服务器上。消息与附件在浏览器端完成加密后才上传，服务端负责密文转发、密文存储与必要的元数据管理；群聊采用 Megolm 群加密并通过 Olm 1:1 会话向成员设备分发群会话密钥，1:1 私聊采用 Olm 会话。
+<p align="center">
+  <a href="https://github.com/hyrchen/Sepril/releases"><img src="https://img.shields.io/github/v/release/hyrchen/Sepril?label=Release&amp;color=3b82f6" alt="Release" /></a>
+  <a href="https://github.com/hyrchen/Sepril/blob/main/LICENSE"><img src="https://img.shields.io/github/license/hyrchen/Sepril?color=10b981" alt="License" /></a>
+  <a href="https://github.com/hyrchen/Sepril/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/hyrchen/Sepril/ci.yml?branch=main&amp;label=CI" alt="CI" /></a>
+</p>
 
-## 核心设计目标
+---
 
-- **群聊优先的端到端加密**：小规模群聊使用 Megolm（`@matrix-org/olm` 的 `OutboundGroupSession` / `InboundGroupSession`），每位发送设备为每个群维护出站群会话，群消息只需上传单份密文；群会话密钥经 Olm 1:1 会话加密后分发给群内其他成员的设备。1:1 私聊使用 Olm（X3DH + Double Ratchet）。每台浏览器设备拥有独立密钥与身份。
-- **服务端不存明文**：正文、附件内容、附件密钥、文件名、MIME、缩略图与群会话密钥均不以明文到达服务端；数据库仅保存账号、会话摘要、设备公钥、密文、群会话密钥的 Olm 信封及必要的消息/群组元数据。群名、成员关系等群元数据对服务端可见。
-- **私域邀请制**：不开放公开注册；首次启动时通过容器日志输出一次性初始化凭证创建管理员，之后由管理员生成邀请码邀请成员加入；群成员由群主在已注册用户中添加。
-- **隐私默认**：不加载第三方资源（无 CDN、无统计、无遥测、无外链字体），不记录正文/密文日志，默认不生成链接预览。
-- **阅后即焚与定时删除**：群聊与 1:1 均支持查看一次、限时倒计时查看（群内共享计时）与三级保留策略，以及发送者撤回与加密附件。
+## ✨ 为什么做这个聊天工具
 
-> 安全能力均有边界，请务必阅读 [docs/SECURITY.md](docs/SECURITY.md)。Sepril 不作“绝对安全”承诺，也不保护被控制的终端设备、群成员或收件方截屏/另存泄露，以及服务器被攻陷后篡改下发的前端代码。
+小团队既需要一个固定的讨论空间，也希望自己决定谁能加入、数据存在哪里、消息保留多久。Sepril 把服务部署在自己的主机上，成员用浏览器就能参与讨论。
 
-## 功能清单（v1 / P0 范围）
+- 在团队服务器上建立项目群，邀请协作者加入，项目结束后移除成员。
+- 在家庭 NAS 上分享照片和视频，为临时消息单独设置删除时间。
 
-- **小规模群聊（首要场景）**：
-  - 建群（群名 1–64 字符）与改群名（仅群主）；默认成员上限 50 人，可通过 `SEPRIL_MAX_GROUP_MEMBERS` 调整。
-  - 加人（仅群主，从已注册用户中添加）/移除成员（仅群主）/退群（成员本人）；成员或群信息变更通过 WebSocket 通知群成员。
-  - 群主自动转移：群主退出时自动把群主转给最早加入的剩余成员；群成员全部离开时群被删除。
-  - 成员变更轮换群密钥：新成员加入、成员被移除或退群后，客户端轮换出站 Megolm 会话并向当前群成员设备重新分发新会话密钥；新成员无法解密加入前的历史密文（v1 不做历史密钥重发），被移除/退群成员不再收到新会话密钥且服务端立即拒绝其访问群消息、附件与密钥接口。被移除前已同步到其设备的旧消息仍可能在该设备本地留存。
-- **1:1 私聊（补充场景）**：保留基于 Olm（X3DH + Double Ratchet）的 1:1 私聊，发送方为收件人的每个目标设备分别生成密文信封。
-- **加密**：传输 TLS（进程内默认自签证书并要求 TLS 1.3，支持自定义证书与反向代理终止 TLS）；群聊 Megolm 群 ratchet + Olm 分发会话密钥；1:1 私聊 Olm；图片/视频等附件在客户端按 1 MiB 分块使用 XChaCha20-Poly1305 认证加密（缩略图同样单独加密）；密码使用 Argon2id。
-- **阅后即焚**：关闭 / 查看一次 / 3s / 5s / 10s / 30s / 60s / 自定义（1–86400 秒）；默认隐藏内容需点击查看。群聊采用**群内共享计时**：首位成员 reveal 后全群共用同一 `revealedAt`，销毁后所有成员均无法再查看（群内任一成员触发 destroy 或计时到期均会影响全群）。
-- **定时自动删除**：全局默认、会话级（含群会话）、单条消息三个作用范围；预设 1 分钟 / 5 分钟 / 30 分钟 / 1 小时 / 24 小时 / 7 天 / 30 天、指定日期时间、永久保留、自定义（上限 10 年）。到期后服务端硬删除密文与附件 blob 并广播过期事件，客户端按事件/时间清理本地副本；未查看的阅后即焚消息同样受此约束。
-- **消息撤回**：发送者可撤回自己发送的群消息或 1:1 消息；撤回后服务端删除对应密文与附件 blob 并通知客户端清理本地副本。
-- **设备管理**：每浏览器设备独立密钥；设备列表、吊销；安全码（SAS）核验；设备密钥变更告警。
-- **消息通知与隐私默认**：仅站内提示，默认不显示正文；服务端日志不记录正文/密文/密码/令牌明文；不引用外链资源；默认不生成链接预览。
-- **部署与访问**：单条 `docker run` 一键部署，单容器，数据集中持久化在 `/data`，目标支持 amd64/arm64；纯 Web 响应式适配电脑/手机/平板，规划提供 PWA 清单可添加到主屏幕。
+## 🚀 核心能力
 
-### v1 明确不做（后续版本再评估）
+- 私域邀请制：管理员签发一次性邀请码，只有受邀用户才能注册。
+- 加密群聊：登录后默认进入群聊列表，每群默认最多 50 人，使用 Megolm 端到端加密。
+- 1:1 私聊：通过 Olm 为收件人的每台活跃设备分别加密消息。
+- 阅后即焚：支持查看一次（`view_once`）和秒级倒计时，群内成员共享计时。
+- 定时自动删除：按全局、会话或单条消息设置保留期限。
+- 消息撤回：发送者可以撤回自己发出的群聊和私聊消息。
+- 加密图片与视频：使用 XChaCha20-Poly1305 分块加密附件，图片缩略图单独加密。
+- 服务端零明文：浏览器在上传前加密正文和附件，服务端不保存聊天内容明文。
+- 设备管理：查看或移除设备，手动核验安全码并接收密钥变更提醒。
+- 移动端与桌面端：手机使用单栏切换，电脑使用双栏布局，均可收发消息和管理群聊。
+- 单容器部署：一条 Docker 命令即可启动网页、聊天服务和数据库。
 
-- 大群/公开社区（> 50 人、频道、超级群）；v1 群聊定位小规模私域群组
-- 群管理员分级（v1 仅区分群主与普通成员，仅群主可改群名与管理成员）
-- 新成员查看加入前的群历史消息（v1 前向保护，不做历史密钥重发）
-- 独立客户端 / 移动原生应用（纯 Web）
-- 端到端加密的语音/视频通话
-- 自动申请 ACME 证书（v1 支持自带证书与反向代理；容器默认自签名 HTTPS）
-- 跨设备历史同步（每个设备独立保存本设备历史；登录同一账号的新设备不继承旧设备明文历史）
+## ⚡ 快速开始
 
-## 技术栈概览
+### 📋 前置要求
 
-| 层 | 选型 |
-|---|---|
-| Monorepo | npm workspaces：`apps/server`、`apps/web`、`packages/shared` |
-| 服务端 | Node.js 22 + TypeScript + Fastify 5 + `ws` + `better-sqlite3`（SQLite WAL）+ `hash-wasm`（Argon2id） |
-| 前端 | React 19 + Vite 7 + TypeScript（纯 SPA，静态资源由同一服务端进程提供） |
-| 端到端加密 | `@matrix-org/olm`（群聊 Megolm、1:1 Olm、SAS，WASM，仅在浏览器端与测试代码中调用） |
-| 附件加密 | `libsodium-wrappers-sumo`（XChaCha20-Poly1305，客户端分块加密） |
-| 本地存储 | IndexedDB（`idb`），仅保存本设备数据 |
-| 校验 | `zod`（前后端共用协议 schema） |
-| 测试 | `vitest`（单元/集成）与 `tests/blackbox` 黑盒测试脚本 |
-| 镜像 | 多阶段构建，规划发布到 `ghcr.io/hyrchen/sepril` |
+- 主机：可运行 Linux 容器的 amd64 或 arm64 主机，默认开放 TCP 8443 给受邀用户。
+- Docker：20 或更高版本，使用 Compose 时还需 Docker Compose v2。
+- 浏览器：支持 WebAssembly、IndexedDB 和 WebSocket 的现代浏览器。
 
-## 一键部署
+### 📦 安装与运行
 
-前置条件：已安装 Docker，宿主机开放对应端口（默认 `8443`）。
+#### 🐳 Docker 部署
 
 ```bash
-docker run -d --name sepril --restart unless-stopped -p 8443:8443 -v sepril-data:/data ghcr.io/hyrchen/sepril:latest
+docker run -d --name sepril --restart unless-stopped -p 8443:8443 -v sepril-data:/data ghcr.io/hyrchen/sepril:1.0.0
 ```
 
-- 端口：`8443`（HTTPS，默认自签证书）。如需修改，可通过 `SEPRIL_PORT` 调整并同步调整端口映射。
-- 数据卷：`sepril-data` 挂载到容器内 `/data`，包含数据库、密文附件、证书与初始化状态等；全部持久化数据都在 `/data`。
-- 健康检查：`GET /healthz` 返回 `200 {"status":"ok"}`。
+也可以使用 Docker Compose：根目录已提供 `compose.yaml`，执行以下命令即可启动：
 
-> 说明：镜像仓库 `ghcr.io/hyrchen/sepril` 与 `docker/` 构建文件按 [docs/PLAN.md](docs/PLAN.md) 第 5 节规划在阶段 3 交付；若镜像尚未发布，请先按仓库后续补充的 `docker/` 构建说明本地构建。
+```bash
+docker compose up -d
+```
 
-更详细的证书、反向代理、环境变量（含 `SEPRIL_MAX_GROUP_MEMBERS`）、备份与升级说明见 [docs/DEPLOY.md](docs/DEPLOY.md)。
+当前尚未发布正式版本。发布后，请将命令或 `compose.yaml` 中的 `1.0.0` 替换为 [Releases](https://github.com/hyrchen/Sepril/releases) 中的实际版本号，去掉开头的 `v`。发布前可按“本地开发”构建镜像，将示例中的完整镜像名替换为 `sepril:local`。
 
-## 首次启动初始化与使用流程
+`compose.yaml` 与上述 `docker run` 命令等价，任选一种即可。两者都用 `sepril-data` 卷持久化 `/data`。
 
-1. 查看容器日志，找到一次性管理员初始化凭证：
+首次启动后执行 `docker logs sepril`，找到 `Setup token:` 后的一次性凭证。将 `https://<主机IP>:8443` 中的 `<主机IP>` 换成实际地址并访问。默认使用自签证书，请核对证书后在浏览器中确认信任，再初始化管理员。
 
-   ```bash
-   docker logs sepril
-   ```
+## 📖 使用说明
 
-   日志中会出现 `Setup token: <token>`，同时该凭证会写入 `/data/setup-token.txt`。该凭证仅用于创建首个管理员，使用后立即失效并删除文件，重启后不再重复输出。
+### 🔑 初始化、登录与邀请注册
 
-2. 浏览器访问 `https://<host>:8443`（默认自签证书，首次访问需在浏览器中确认继续访问或导入证书，说明见 [docs/DEPLOY.md](docs/DEPLOY.md)）。在初始化页面输入 `Setup token`、管理员用户名与密码（用户名 3–32 位字母/数字/下划线，密码 10–128 字符）完成管理员创建。
+在“初始化管理员”页填入容器日志中的 Setup token，设置用户名和密码。初始化成功后凭证失效，服务端删除 `/data/setup-token.txt`。请限制容器日志的访问权限。
 
-3. 管理员登录后生成邀请码（默认有效期 7 天，最长 30 天），将邀请码发给需要加入的成员。受邀者打开同一地址，用邀请码、用户名与密码注册并自动登录；每台浏览器设备首次登录时独立生成设备密钥。
+已有账号可直接登录。Web 端目前没有邀请管理页面。管理员登录后可在 Sepril 同源页面的浏览器控制台执行以下请求，通过 `POST /api/invites` 创建邀请。浏览器会自动携带管理员会话 Cookie，无需复制或分享 Cookie。
 
-4. 开始群聊（主流程）：
-   - 在群聊入口创建群（填写群名，可同时选择已注册用户作为初始成员），或加入群主已把自己添加进去的群。
-   - 群主可在群设置中添加/移除成员、修改群名；建议成员先完成设备安全码（SAS）核验。
-   - 发送文字、图片、视频或设置阅后即焚、定时删除；消息在浏览器端用当前设备的 Megolm 出站会话加密，群会话密钥通过 Olm 1:1 会话分发给群内成员设备。
-   - 如需单独沟通，可从联系人入口发起 1:1 私聊（Olm 会话）。
+```javascript
+const response = await fetch('/api/invites', {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json', 'x-sepril-client': 'web' },
+  body: '{}'
+});
+if (!response.ok) throw new Error(`创建邀请失败：${response.status}`);
+(await response.json()).invite.code
+```
 
-   详细操作与群聊语义见 [docs/USAGE.md](docs/USAGE.md)。
+将返回的一次性邀请码私下交给受邀人。对方在登录页选择“邀请注册”，填写邀请码、用户名和密码即可。
 
-## 本地开发
+### 👥 创建群聊与管理成员
 
-环境要求：Node.js 22 及以上、npm。
+在会话列表选择“创建群聊”，填写群名并选择已注册用户。创建者成为群主，默认人数上限包含群主。
+
+群主打开右上角“群聊操作”可修改群名或添加成员，在“查看成员”中可移除其他成员。成员可选择“退出群聊”。群主退出时，群主身份自动转给最早加入的剩余成员；最后一人退出时删除群聊。
+
+### 💬 私聊、收发消息与撤回
+
+选择“发起私聊”并选中一名用户，即可进入 1:1 会话。群聊与私聊的操作相同：
+
+- 文字：在底部输入后点发送。桌面端按 Enter 发送，按 Shift+Enter 换行。
+- 图片与视频：用附件按钮选择文件，桌面端也可拖入文件。接收端在本机解密，点图片可放大查看，视频可在会话内播放。
+- 撤回：长按或右键点击自己发出的消息，选择撤回并确认。群主不能代替其他成员撤回消息。
+
+### 🔥 阅后即焚
+
+在发送选项中为下一条消息选择“查看一次”或倒计时。预设为 3、5、10、30、60 秒，也可自定义 1–86400 秒。发出后该选项复位。
+
+正文默认隐藏，收件人点“点击查看”才显示。私聊从收件人首次查看开始计时；群聊从第一位成员查看开始计时，后来查看的人只剩余下的时间。
+
+- 查看一次（`view_once`）：关闭查看窗口时请求销毁，群里一人关闭即对全群生效。若销毁请求未送达，服务端在首次查看 1800 秒后兜底清理。
+- 秒级倒计时（`seconds`）：倒计时结束后关闭显示并请求销毁，提前关闭不会重置计时。
+
+### ⏳ 定时自动删除
+
+保留策略按单条消息、会话默认、全局默认的顺序取值。单条期限不能超过当前生效的默认期限。全局和会话偏好仅保存在本机，修改只影响之后发送的消息。
+
+- 全局：在“设置 → 默认消息保留时间”选择永久保留或预设时长（1 分钟、5 分钟、30 分钟、1 小时、24 小时、7 天、30 天）。
+- 会话：在聊天页发送选项中修改“会话默认保留”，可跟随全局、选择预设、自定义秒数或指定未来的日期时间。
+- 单条：在同一面板修改“下一条保留”，可自定义时长或指定时间，发送后恢复为跟随会话默认。
+
+### 🔎 设备管理与安全码核验
+
+在“设置”中查看本机及其他设备，移除不再使用的设备。移除远端设备不会擦除其已经保存的内容。收到设备密钥变化提醒后，请重新核验。
+
+1. 双方从群成员列表选择对方，或在私聊中打开“核验设备安全码”，各自选中对方正在使用的设备。
+2. 保持窗口打开，当面或通过可信的独立渠道交换临时公钥。
+3. 粘贴对方的临时公钥，选择“生成安全码”，逐组核对双方显示的六组数字。
+4. 全部一致才算通过。如有差异，先暂停发送敏感信息，确认设备身份后再试。手机和电脑需分别核验。
+
+### 🚪 退出登录与清除本机数据
+
+在“设置”中选择“退出登录”并确认。本机密钥、会话状态、消息副本和保留偏好会被清除，重新登录无法恢复本机历史。其他设备的数据不会随之清除。
+
+## 🧠 功能细节
+
+### 🔒 数据流与零明文边界
+
+浏览器先加密再上传。服务端通过 WebSocket 通知设备，设备再按权限获取密文并在本地解密。聊天数据以私聊密文信封、群密钥信封、群消息密文、密文附件 blob 和必要元数据的形式保存。SQLite 使用 WAL 模式，数据库位于 `/data/sepril.db`，附件位于 `/data/blobs/`。
+
+零明文指消息正文和附件内容，不代表匿名。服务端仍可见账号、设备公钥、群名、成员关系、发送者、时间、密文大小及保留策略。
+
+### 🗝️ 群聊与私聊加密
+
+每台发送设备为每个群维护独立的 Megolm 出站会话，每条群消息只加密一次。客户端通过 Olm 向当前成员的各台设备分发群会话密钥。发送前发现成员或设备变动、该会话已发送 100 条消息或已创建满 7 天，客户端就会轮换密钥。
+
+新成员不会收到加入前的密钥，无法解密此前的历史。被移除的成员失去对群消息、密钥和附件的服务端访问权，但已取得的内容不会被远程擦除。单份群密文降低了分发开销，代价是群会话密钥泄露可能影响该会话内多条消息，直到轮换。
+
+1:1 私聊通过 Olm 的 X3DH 建立会话，使用 Double Ratchet 更新密钥。发送端为收件人的每台活跃设备生成独立信封。
+
+### 🖼️ 附件处理
+
+浏览器用 Canvas 重编码并压缩图片，去除原 EXIF，生成最长边不超过 1280 像素的主图和 320 像素的缩略图，分别加密。视频直接加密原文件，可能保留拍摄元数据。
+
+附件按块使用 XChaCha20-Poly1305 认证加密。附加认证数据（AAD）绑定发送端预先生成的 `aadId`、块序号和总块数，而非上传后才分配的服务端附件 ID。解密密钥与 `aadId` 随加密消息传递。
+
+### 🧹 销毁与过期清扫
+
+阅后即焚消息在查看前只返回元数据。首次查看后，服务端记录查看时间。秒级模式在倒计时结束后另留默认 30 秒宽限，供客户端提交销毁请求；宽限不是额外展示时间。超过宽限或查看一次的兜底期限后，服务端强制清理。未查看的消息仍受定时删除策略约束。
+
+服务端在读取时检查过期状态，默认每 20 秒清扫一次。撤回或主动销毁会移除密文，可能保留状态记录；过期清扫会删除消息行。关联的附件 blob 随消息清理。清理不保证同步擦除离线副本、截图或备份。
+
+### 🛡️ 安全边界与已知限制
+
+- 纯 Web 客户端无法防止恶意服务器篡改下发的 JavaScript，也无法保护已失陷的终端或阻止对方截屏、复制和另存。
+- 设备密钥和本地历史依赖浏览器的 IndexedDB，不支持跨设备历史同步。备份服务端数据不能恢复本机私钥。
+- SAS 安全码需手动交换临时公钥，不支持自动实时交换。网页没有 Service Worker，不提供离线缓存。
+- 依赖审计仍有提示，部署前应检查锁文件、依赖更新及镜像来源。
+
+### ⚙️ 部署参数
+
+- `SEPRIL_HOST`：监听地址，默认 `0.0.0.0`。
+- `SEPRIL_PORT`：服务端口，默认 `8443`，修改后需同步调整端口映射。
+- `SEPRIL_DATA_DIR`：持久化目录，默认 `/data`。
+- `SEPRIL_TLS`：内置 HTTPS，默认 `on`，设为 `off` 时使用 HTTP。
+- `SEPRIL_TRUST_PROXY`：默认不信任代理，仅在可信代理后设为 `1` 或 `true`。
+- `SEPRIL_MAX_UPLOAD_MB`：单个密文附件大小上限，默认 `100` MB。
+- `SEPRIL_BURN_GRACE_SECONDS`：秒级阅后即焚的清理宽限，默认 `30` 秒。
+- `SEPRIL_SESSION_DAYS`：登录会话有效期，默认 `30` 天。
+- `SEPRIL_EXPIRY_SWEEP_MS`：清扫间隔，默认 `20000` 毫秒。
+- `SEPRIL_WEB_DIR`：静态资源目录，默认 `apps/web/dist`，设为 `off` 或 `none` 可关闭静态托管。
+- `SEPRIL_MAX_GROUP_MEMBERS`：含群主的群人数上限，默认 `50`，须为正整数。
+
+### 🐳 证书、备份与升级
+
+使用自有证书时，同时挂载 `/data/certs/fullchain.pem` 和 `/data/certs/privkey.pem`，确保容器内的 `node` 用户可读。由反向代理终止 TLS 时，设置 `SEPRIL_TLS=off`，限制后端仅供代理访问并转发 `/ws` 的 WebSocket 升级请求。登录 Cookie 始终带有 `Secure` 属性，外层必须使用 HTTPS。
+
+备份前先停容器，再完整备份 `/data`，包括数据库及其 WAL 文件、附件和证书。备份含私钥，需限制访问。升级时先备份，再替换镜像并重建容器，保留原 `sepril-data` 卷。
+
+维护者推送符合语义化版本的 `v*` 标签后，在 GitHub 创建并发布对应 Release。只有发布事件（`release: published`）触发 CD，构建 `linux/amd64` 和 `linux/arm64` 镜像并推送到 `ghcr.io/hyrchen/sepril:<版本>`。例如 `v1.0.0` 对应 `ghcr.io/hyrchen/sepril:1.0.0`。工作流将含镜像 digest 的 `sepril-docker-image.txt` 上传到该 Release。
+
+## 🧱 技术栈
+
+- TypeScript：编写前后端代码和共享类型。
+- Node.js：运行服务端及构建工具。
+- Fastify：处理 HTTP API 与静态资源请求。
+- SQLite（better-sqlite3）：存储账号、群组、密文和元数据。
+- ws：通过 WebSocket 推送消息及设备事件。
+- hash-wasm：使用 Argon2id 哈希密码。
+- React：构建聊天和设备管理界面。
+- Vite：提供前端开发服务器并打包网页。
+- Tailwind CSS：实现响应式布局与主题样式。
+- shadcn/ui：基于 Radix 原语实现本地界面组件。
+- lucide-react：提供界面图标。
+- @matrix-org/olm：通过 WebAssembly 运行 Olm 和 Megolm。
+- libsodium-wrappers-sumo：使用 XChaCha20-Poly1305 加密附件。
+- idb：管理浏览器 IndexedDB 中的设备状态和本地消息。
+- zod：校验请求和消息载荷。
+- Vitest：运行单元测试。
+- Docker：构建和运行单容器镜像。
+- GitHub Actions：执行持续集成与发布任务。
+
+## 🗂️ 项目结构
+
+```text
+Sepril/
+├── .github/           # Issue 模板与 GitHub Actions 工作流
+├── apps/
+│   ├── server/        # API、WebSocket、SQLite 和附件存储
+│   └── web/           # 浏览器界面、加密逻辑与本地存储
+├── packages/shared/   # 共享类型、常量与校验规则
+├── docker/            # Dockerfile 与容器入口脚本
+├── scripts/           # Docker 冒烟测试脚本
+├── tests/             # 黑盒与浏览器端到端测试
+├── compose.yaml       # 单服务部署配置
+├── package.json       # npm 工作区与开发命令
+├── README.md          # 部署和使用说明
+├── SECURITY.md        # 安全问题报告流程
+└── LICENSE            # GPL-3.0 许可证
+```
+
+## 👨‍💻 本地开发
+
+### 🧰 环境
+
+- Node.js：22 或更高版本，建议使用当前维护的 22.x 补丁版本。
+- npm：使用支持 workspaces 的随 Node.js 提供的版本。
+
+### 📦 安装与构建
 
 ```bash
 npm ci
 npm run build
-npm run typecheck
-npm run test
-npm run lint
 ```
 
-- 仓库根 `package.json` 通过 npm workspaces 统一管理 `apps/server`、`apps/web`、`packages/shared`；`build`、`typecheck`、`test`、`lint` 均在根目录执行。
-- 若在受限目录或沙箱环境中安装依赖，可将 npm 缓存指向工作区外的可写目录（例如设置环境变量 `npm_config_cache` 到一个临时目录），避免缓存目录权限失败。
-- 服务端开发/启动脚本见 `apps/server/package.json`（`npm run dev --workspace @sepril/server`、`npm run start --workspace @sepril/server`）；前端开发脚本见 `apps/web/package.json`（`npm run dev --workspace @sepril/web`）。
-- 服务端配置项（端口、数据目录、TLS 开关、群人数上限等）见 [docs/CONTRACT.md](docs/CONTRACT.md) 第 1 节与第 9.1 节，以及 [docs/DEPLOY.md](docs/DEPLOY.md)。
-- 自动化测试与本地调试服务只监听回环地址（`127.0.0.1` / `::1`）。
+服务端与网页产物分别位于 `apps/server/dist` 和 `apps/web/dist`。
 
-## 实现进度说明
+### 🧪 测试与校验
 
-群聊已被确认为 P0 首要场景并冻结于 `docs/CONTRACT.md` 第 9 节。工程脚手架、共享基础协议 schema、1:1 服务端核心与前端 Olm/附件基础模块已落地或推进中；群聊服务端扩展（阶段 1b）、Megolm 群聊加密内核（阶段 2a-g）、以群聊为主的界面（阶段 2b）与 Docker 打包发布（阶段 3）按 [docs/PLAN.md](docs/PLAN.md) 的阶段计划实施。本文描述的是 v1 目标能力与契约行为，具体联调完成度以主 agent 验收记录与 [CHANGELOG.md](CHANGELOG.md) 为准。
+```bash
+npm run lint
+npm run typecheck
+npm run test
+node tests/blackbox/run.mjs
+```
 
-## 文档索引
+### 🐳 本地构建镜像
 
-| 文档 | 内容 |
-|---|---|
-| [docs/PLAN.md](docs/PLAN.md) | 产品范围（群聊为首要场景）、技术基线与阶段验收计划（主 agent 维护） |
-| [docs/CONTRACT.md](docs/CONTRACT.md) | 冻结的 REST / WebSocket / 配置 / 数据表契约（含第 9 节群聊契约；开发、测试、文档均以此为准） |
-| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 组件图、目录结构、群聊与 1:1 数据流、数据表说明与技术选型理由 |
-| [docs/SECURITY.md](docs/SECURITY.md) | 威胁模型与边界、Megolm/Olm 加密与密钥轮换方案、群聊安全语义、已知限制 |
-| [docs/DEPLOY.md](docs/DEPLOY.md) | 部署、环境变量（含 `SEPRIL_MAX_GROUP_MEMBERS`）、证书、反向代理、备份与升级 |
-| [docs/USAGE.md](docs/USAGE.md) | 建群与成员管理、群消息与附件、群阅后即焚与定时删除、设备核验、1:1 私聊与退出清理 |
-| [CHANGELOG.md](CHANGELOG.md) | 变更记录 |
+```powershell
+docker build -f docker/Dockerfile -t sepril:local .
+pwsh -File scripts/docker-smoke.ps1 -Image sepril:local
+```
 
-## 安全边界声明
+## 🔐 安全报告
 
-Sepril 的设计目标是：在仅获得服务端静态数据（数据库、密文 blob、日志）或被动截获网络流量的前提下，攻击者无法直接读取聊天正文与附件内容；服务器管理员默认无法凭服务端存储的数据直接还原消息明文。这一目标依赖以下前提与边界：
+如果发现安全问题，请不要公开披露细节。请优先参考仓库中的 [SECURITY.md](./SECURITY.md) 提交安全报告。
 
-- **纯 Web 的固有边界**：前端代码由服务器下发，每次打开页面都会重新加载。如果服务器被攻陷并篡改下发的 JavaScript，攻击者可能窃取密钥或明文；因此用户需要信任部署者的服务器与 HTTPS 证书链。
-- **终端与群内成员边界**：终端设备被控、浏览器被恶意扩展侵入、屏幕被录制，或群内任一成员主动截屏、复制、另存、拍摄、泄露消息内容，均无法通过端到端加密防止。被移除成员在移除前已经读取并保存在其设备上的明文也不会因退群而消失。
-- **元数据与群管理角色**：服务端仍会看到账号名、设备公钥、群名、群成员关系、群主身份、消息发送者、消息时间、密文大小、保留策略与阅后即焚状态等元数据；群主（owner）是服务端可见并可验证的管理角色。非群成员通过接口访问群资源会得到 `404`（不泄露群是否存在），但服务端本身知道成员关系。
-- **服务端删除语义**：阅后即焚与定时删除由服务端配合执行并通知客户端清理本地副本；对端设备离线、客户端被修改或未按协议执行时，无法保证其本地副本一定被清除。群聊阅后即焚为全群共享计时与共享销毁状态，任一成员的查看或销毁操作都会影响其他成员。
+## 📄 许可证
 
-完整威胁模型与已知限制见 [docs/SECURITY.md](docs/SECURITY.md)。
+本项目基于 [GPL-3.0](./LICENSE) 开源。
 
-## 许可证
-
-本项目采用 GNU General Public License v3.0（GPL-3.0）许可证，完整条款见仓库根目录的 [LICENSE](LICENSE)。
+<div align="center">
+  <sub>Built with ❤️ by Sunny</sub>
+</div>

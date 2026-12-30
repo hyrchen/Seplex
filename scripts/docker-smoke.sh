@@ -2,12 +2,12 @@
 # Sepril Docker 冒烟测试脚本（POSIX Bash）
 #
 # 用法：
-#   IMAGE=ghcr.io/hyrchen/sepril:latest bash scripts/docker-smoke.sh
-#   bash scripts/docker-smoke.sh --image ghcr.io/hyrchen/sepril:latest --host-port 8443
+#   IMAGE=sepril:local bash scripts/docker-smoke.sh
+#   bash scripts/docker-smoke.sh --image sepril:local --host-port 8443
 #   bash scripts/docker-smoke.sh --build --host-port 18443
 #
 # 参数：
-#   --image <name>       被测镜像（默认取环境变量 IMAGE，未设置则为 ghcr.io/hyrchen/sepril:latest）
+#   --image <name>       被测镜像（默认取环境变量 IMAGE，未设置则为 sepril:local）
 #   --host-port <port>   宿主机 127.0.0.1 映射端口（默认 8443）
 #   --build              本地构建临时镜像而非拉取远程镜像
 #   --context <dir>      docker build 上下文（默认仓库根目录）
@@ -22,7 +22,7 @@
 
 set -euo pipefail
 
-DEFAULT_IMAGE="ghcr.io/hyrchen/sepril:latest"
+DEFAULT_IMAGE="sepril:local"
 IMAGE_NAME="${IMAGE:-$DEFAULT_IMAGE}"
 HOST_PORT="8443"
 DO_BUILD=0

@@ -1,4 +1,54 @@
-# Sepril 黑盒测试与 Docker 冒烟说明
+# Sepril 黑盒测试、浏览器 E2E 与 Docker 冒烟说明
+
+## 阶段 4：浏览器 E2E
+
+先 `npm run build`。`tests/e2e/run.mjs` 需要 Node 22+、Playwright、已安装的 Chromium 和支持 libx264 的 FFmpeg（PATH 可执行）。不修改根依赖。下面是本次 Windows 复跑方式；如缓存中有多个版本，请直接指定匹配的 `index.mjs` 和 `chrome.exe` 绝对路径。已有可解析的 `playwright` 和配套 Chromium 时可省略两个路径变量。
+
+```powershell
+$env:npm_config_cache = Join-Path $env:TEMP 'npm-cache-sepril'
+npx playwright@1.66.1 --version
+$env:PW_MODULE = (Get-Item "$env:npm_config_cache/_npx/*/node_modules/playwright/index.mjs" | Select-Object -First 1).FullName
+$env:CHROME_PATH = (Get-Item "$env:LOCALAPPDATA/ms-playwright/chromium-1255/chrome-win64/chrome.exe").FullName
+node tests/e2e/run.mjs
+```
+
+脚本复用黑盒的服务进程管理，不复用场景断言。随机端口、127.0.0.1、TLS off、独立临时数据目录、200 ms 清扫、1 秒宽限。管理员及 A/B/C 各用独立无头上下文。管理员从 stdout 取 token 后走初始化页；因 UI-01，邀请用管理员会话 POST 创建。成员注册和聊天操作均走页面，移除/退出权限与过期历史另用同会话 API 核对。默认分三批，两次等待 61 秒以跨过同 IP 限流窗口；`--burst` 取消等待，用于复现限流，不作为通过标准。无自动重试。
+
+退出 0 表示 15 项及附加监测通过；非零时检查输出目录。逐项耗时、异常及匿名探测记录写至系统临时目录 `sepril-ui-*/result.json`，失败截图为 `<场景>-<上下文序号>.png`（0 管理员，1–3 为 A–C）。这些文件可能包含测试消息，仅供本机诊断，无需提交，可删除。正常或断言失败退出时关闭浏览器、停止服务并删除临时数据库及样片。下文的“无需第三方依赖”仅针对黑盒脚本。
+
+### 2026-12-30 实测报告 · 0cfa22f
+
+Windows、Node 26.15.1、npm 12.2.3、Playwright 1.66.1、Chromium 159.0.8154.6。证据路径均相对于 `%TEMP%`，临时文件可能被系统清理。
+
+| 命令 | 退出码 | 结果 | 耗时 | 日志 |
+|---|---:|---|---:|---|
+| `npm run lint` | 0 | 无 ESLint 错误 | 4.588 s | `sepril4-lint.log` |
+| `npm run typecheck` | 0 | server/web/shared 通过 | 16.160 s | `sepril4-typecheck.log` |
+| `npm run test` | 0 | 12 文件，20+25+4=49/49 | 21.380 s | `sepril4-test.log` |
+| `npm run build` | 0 | 构建成功；Vite 提示 JS 块超过 500 kB | 25.111 s | `sepril4-build.log` |
+| `node tests/blackbox/run.mjs --only 1,2,3,4,5,6,7,8,9` | 0 | 9/9 | 36.146 s | `sepril4-blackbox.log` |
+| `node tests/e2e/run.mjs` 初版 | 1 | 11/15，见 T-01、T-02 | 65.349 s | `sepril4-ui1.log`、`sepril-ui-rXvT7X/` |
+| `node tests/e2e/run.mjs` 第一次重试 | 0 | 15/15 | 150.733 s | `sepril4-ui2.log`、`sepril-ui-B4zyh2/result.json` |
+
+新增脚本后再次 lint：退出 0，5.220 s。15 项为账号与设备引导、建群、三人双向实时明文、三端刷新历史、图片查看、MP4 上传、撤回、4 秒保留、查看一次、3 秒销毁、改名、移除 C、重新添加 C、B 退群、A/B 私聊互发及刷新。三次成员变化后均验证余下成员收到新明文；移除/退群后原成员查群为 404。两种焚毁均验证 B 查看前正文不在 DOM、查看后正文可见、三端占位消失。3 秒模式另核对对应 WS 过期事件、历史中无消息 ID、刷新无占位。
+
+375×812（B）和 1280×812（A/C）的注册、会话列表、群聊及私聊采样点均无页面横向溢出。未观察到页面外部 HTTP(S)/WS(S)、未捕获异常或 CSP/WASM 错误。控制台并非绝对零错误，见 UI-02。图片验证 B 放大弹窗内解码；视频只验证真实 MP4 发送至 B 出现带 src 的视频元素，不断言播放或音画。未验证新设备恢复历史、直接检查轮换密钥内容、真实手机或其他浏览器引擎。
+
+### 产品缺陷与体验问题
+
+| 编号 / 级别 | 复现与期望 | 实际与证据 | 涉及文件 |
+|---|---|---|---|
+| UI-01 / P1 | 初始化后以管理员打开聊天及设置，按使用说明尝试生成一次性邀请。应可在 Web 内完成。 | 找不到生成入口，普通用户无法仅靠网页完成邀请流程。`rg -n 'createInvite\\(|/api/invites' apps/web/src` 仅命中 API 封装；`sepril-ui-rXvT7X/rename-0.png` 为管理员主界面。通过 API 创建成功，不是注册服务故障。 | `apps/web/src/main.tsx`、`components/settings.tsx`、`core/api.ts:134`（后两者相对 Web src）；`README.md`（使用说明） |
+| UI-02 / P2 | 用无 Cookie 的上下文打开初始化或注册页，检查控制台；期望匿名首屏无红色错误。 | 4 个上下文各有一次 `/api/auth/me` 401。属应用处理过的访客探测，非登录失败；脚本单列 `expected`，不豁免其他错误。证据 `sepril-ui-B4zyh2/result.json`。 | `apps/web/src/main.tsx:99–102`、`apps/web/src/core/api.ts` |
+
+### 测试脚本与环境问题（不计产品缺陷）
+
+| 编号 / 级别 | 复现与期望 | 实际、处理与证据 | 涉及文件 |
+|---|---|---|---|
+| T-01 / P2 | B 查看 3 秒消息后，A 仅带 Cookie GET 群消息历史，原断言期望 200。 | 实际 403，接口要求设备头。改为复用 A 发送请求的设备 ID 后 200，WS 过期与刷新均通过。见 `sepril4-ui1.log` 的 `403 !== 200`。 | `tests/e2e/run.mjs`、`apps/server/src/groups.ts:76–79` |
+| T-02 / P1 | 同 IP 四个上下文连续快速操作（`--burst`），期望改名、移除和重新添加均完成。 | 首轮出现 12 条 429，改名同步、移除失败，添加缺少候选人属连锁失败。默认一般限流 300/60 s，分窗口后通过；未判定为成员管理缺陷。见 `sepril-ui-rXvT7X/result.json`、`remove-1.png`（同目录）。 | `tests/e2e/run.mjs`、`apps/server/src/config.ts:62–64`、`apps/server/src/index.ts:225–229` |
+
+## 黑盒与 Docker
 
 本目录及 `scripts/docker-smoke.*` 为独立测试资产，不修改任何服务端产品代码。所有本地网络请求与监听仅使用 `127.0.0.1`。测试依赖均为 Node.js 22+ 内置模块（`node:test` 无需启用，测试由 `run.mjs` 统一调度；WebSocket 使用 Node 内置全局 `WebSocket`）。
 
@@ -13,7 +63,7 @@
    ```
    本黑盒测试本身**不需要 npm install 或新增第三方依赖**。
 3. **Docker 冒烟前置条件**：本机 Docker 守护进程可用（`docker version` 成功），且存在 `curl`（Windows 10+ 自带 `curl.exe`）。
-   - 镜像默认 `ghcr.io/hyrchen/sepril:latest`；若尚未发布远程镜像，可用 `-Build` / `--build` 从本地 `docker/Dockerfile` 构建临时镜像。
+   - 镜像默认 `sepril:local`；可用 `-Image` / `--image` 指定 release 版本镜像（如 `ghcr.io/hyrchen/sepril:1.0.0`），或用 `-Build` / `--build` 从本地 `docker/Dockerfile` 构建临时镜像。
 
 ## 二、运行黑盒测试
 
@@ -82,11 +132,11 @@ node tests/blackbox/run.mjs --help
 ### PowerShell（Windows / 跨平台 pwsh）
 
 ```powershell
-# 拉取并使用指定镜像（默认 ghcr.io/hyrchen/sepril:latest），映射 127.0.0.1:8443 -> 8443
+# 使用已拉取/本地镜像（默认 sepril:local），映射 127.0.0.1:8443 -> 8443
 pwsh -File scripts/docker-smoke.ps1
 
 # 指定镜像或环境变量 $env:IMAGE
-pwsh -File scripts/docker-smoke.ps1 -Image ghcr.io/hyrchen/sepril:sha-abc1234
+pwsh -File scripts/docker-smoke.ps1 -Image ghcr.io/hyrchen/sepril:1.0.0
 $env:IMAGE = 'my-local-tag:latest'; pwsh -File scripts/docker-smoke.ps1
 
 # 本地构建临时镜像并指定宿主端口（避免本机 8443 被占用）
@@ -94,7 +144,7 @@ pwsh -File scripts/docker-smoke.ps1 -Build -HostPort 18443
 ```
 
 参数：
-- `-Image <name>`：被测镜像（默认读取环境变量 `IMAGE`，未设置则为 `ghcr.io/hyrchen/sepril:latest`）。
+- `-Image <name>`：被测镜像（默认读取环境变量 `IMAGE`，未设置则为 `sepril:local`）。
 - `-HostPort <port>`：宿主机映射端口（默认 `8443`，始终绑定 `127.0.0.1`）。
 - `-Build`：本地 `docker build` 构建临时镜像并在结束时清理。
 - `-BuildContext` / `-Dockerfile`：构建上下文（默认仓库根）与 Dockerfile 相对路径（默认 `docker/Dockerfile`）。
@@ -104,7 +154,7 @@ pwsh -File scripts/docker-smoke.ps1 -Build -HostPort 18443
 ```bash
 bash scripts/docker-smoke.sh
 IMAGE=my-local-tag:latest bash scripts/docker-smoke.sh
-bash scripts/docker-smoke.sh --image ghcr.io/hyrchen/sepril:latest --host-port 18443
+bash scripts/docker-smoke.sh --image ghcr.io/hyrchen/sepril:1.0.0 --host-port 18443
 bash scripts/docker-smoke.sh --build --host-port 18443
 ```
 

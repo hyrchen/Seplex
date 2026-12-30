@@ -1,0 +1,13 @@
+services:
+  sepril:
+    image: ghcr.io/hyrchen/sepril:1.0.0
+    container_name: sepril
+    restart: unless-stopped
+    ports:
+      - "8443:8443"
+    volumes:
+      - sepril-data:/data
+
+volumes:
+  sepril-data:
+    name: sepril-data

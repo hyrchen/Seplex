@@ -9,7 +9,7 @@
   最后自动清理临时容器与临时数据卷。
 
 .PARAMETER Image
-  被测镜像，默认读取环境变量 IMAGE，若未设置则为 ghcr.io/hyrchen/sepril:latest。
+  被测镜像，默认读取环境变量 IMAGE，若未设置则为 sepril:local。
 
 .PARAMETER HostPort
   映射到宿主机的 127.0.0.1 端口，默认 8443。
@@ -24,13 +24,13 @@
   Dockerfile 路径，默认 docker/Dockerfile。
 
 .EXAMPLE
-  pwsh -File scripts/docker-smoke.ps1 -Image ghcr.io/hyrchen/sepril:latest
+  pwsh -File scripts/docker-smoke.ps1 -Image sepril:local
 .EXAMPLE
   pwsh -File scripts/docker-smoke.ps1 -Build -HostPort 18443
 #>
 [CmdletBinding()]
 param(
-  [string]$Image = $(if ($env:IMAGE) { $env:IMAGE } else { 'ghcr.io/hyrchen/sepril:latest' }),
+  [string]$Image = $(if ($env:IMAGE) { $env:IMAGE } else { 'sepril:local' }),
   [int]$HostPort = 8443,
   [switch]$Build,
   [string]$BuildContext = (Split-Path -Parent $PSScriptRoot),
