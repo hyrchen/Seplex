@@ -1,9 +1,9 @@
 name: Docker Publish
 
+# 仅在发布标签（v*）时构建并推送镜像，只保留 release 版本标签；
+# 日常 main 推送仅由 ci.yml 做构建验证，不发布镜像。
 on:
   push:
-    branches:
-      - main
     tags:
       - "v*"
 
@@ -30,8 +30,6 @@ jobs:
         with:
           images: ghcr.io/hyrchen/sepril
           tags: |
-            type=raw,value=latest
-            type=sha,prefix=sha-,format=short,enable=${{ github.ref == 'refs/heads/main' }}
             type=ref,event=tag
       - uses: docker/build-push-action@v6
         with:
