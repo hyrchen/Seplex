@@ -8,6 +8,7 @@ export interface ServerConfig {
   tls: boolean;
   trustProxy: boolean;
   maxUploadMb: number;
+  maxGroupMembers: number;
   burnGraceSeconds: number;
   sessionDays: number;
   expirySweepMs: number;
@@ -30,6 +31,13 @@ function numEnv(raw: string | undefined, fallback: number): number {
   return n;
 }
 
+function posIntEnv(raw: string | undefined, fallback: number): number {
+  if (raw === undefined || raw === '') return fallback;
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n) || n <= 0) throw new Error(`无效的正整数配置: ${raw}`);
+  return n;
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
   const tlsRaw = env.SEPRIL_TLS ?? 'on';
   if (tlsRaw !== 'on' && tlsRaw !== 'off') throw new Error('SEPRIL_TLS 仅支持 on 或 off');
@@ -41,6 +49,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     tls: tlsRaw === 'on',
     trustProxy: env.SEPRIL_TRUST_PROXY === '1' || env.SEPRIL_TRUST_PROXY === 'true',
     maxUploadMb: numEnv(env.SEPRIL_MAX_UPLOAD_MB, 100),
+    maxGroupMembers: posIntEnv(env.SEPRIL_MAX_GROUP_MEMBERS, 50),
     burnGraceSeconds: numEnv(env.SEPRIL_BURN_GRACE_SECONDS, 30),
     sessionDays: numEnv(env.SEPRIL_SESSION_DAYS, 30),
     expirySweepMs: numEnv(env.SEPRIL_EXPIRY_SWEEP_MS, 20000),

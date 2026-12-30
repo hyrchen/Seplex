@@ -35,6 +35,14 @@ export const WS_EVENTS = {
   DEVICE_KEY_CHANGED: 'device.key_changed',
   PRESENCE: 'presence',
   TYPING: 'typing',
+  GROUP_UPDATED: 'group.updated',
+  GROUP_DELETED: 'group.deleted',
+  GROUP_MESSAGE_NEW: 'group.message.new',
+  GROUP_MESSAGE_REVEALED: 'group.message.revealed',
+  GROUP_MESSAGE_DESTROYED: 'group.message.destroyed',
+  GROUP_MESSAGE_RECALLED: 'group.message.recalled',
+  GROUP_MESSAGE_EXPIRED: 'group.message.expired',
+  GROUP_SESSION_KEY: 'group.session_key',
 } as const;
 export type WsEventName = (typeof WS_EVENTS)[keyof typeof WS_EVENTS];
 
@@ -55,6 +63,7 @@ export const API_ERROR_CODES = {
   DEVICE_MISMATCH: 'DEVICE_MISMATCH',
   MESSAGE_GONE: 'MESSAGE_GONE',
   PAYLOAD_TOO_LARGE: 'PAYLOAD_TOO_LARGE',
+  GROUP_LIMIT_EXCEEDED: 'GROUP_LIMIT_EXCEEDED',
 } as const;
 export type ApiErrorCode = (typeof API_ERROR_CODES)[keyof typeof API_ERROR_CODES];
 
@@ -187,6 +196,42 @@ export const typingRequestSchema = z.object({
 });
 export type TypingRequest = z.infer<typeof typingRequestSchema>;
 
+// 群聊请求 schema
+export const createGroupRequestSchema = z.object({
+  name: z.string().trim().min(1).max(64),
+  memberIds: z.array(z.string().min(1)).optional(),
+});
+export type CreateGroupRequest = z.infer<typeof createGroupRequestSchema>;
+
+export const updateGroupRequestSchema = z.object({
+  name: z.string().trim().min(1).max(64),
+});
+export type UpdateGroupRequest = z.infer<typeof updateGroupRequestSchema>;
+
+export const addGroupMembersRequestSchema = z.object({
+  userIds: z.array(z.string().min(1)).min(1),
+});
+export type AddGroupMembersRequest = z.infer<typeof addGroupMembersRequestSchema>;
+
+export const groupSessionKeyEnvelopeSchema = messageEnvelopeInputSchema;
+
+export const postGroupSessionKeysRequestSchema = z.object({
+  senderDeviceId: z.string().min(1),
+  sessionId: z.string().min(1).max(512),
+  envelopes: z.array(groupSessionKeyEnvelopeSchema).min(1),
+});
+export type PostGroupSessionKeysRequest = z.infer<typeof postGroupSessionKeysRequestSchema>;
+
+export const createGroupMessageRequestSchema = z.object({
+  senderDeviceId: z.string().min(1),
+  sessionId: z.string().min(1).max(512),
+  ciphertext: base64CiphertextSchema,
+  burn: burnPolicySchema,
+  retention: retentionPolicySchema,
+  attachmentIds: z.array(z.string().min(1)).max(50).optional(),
+});
+export type CreateGroupMessageRequest = z.infer<typeof createGroupMessageRequestSchema>;
+
 export const wsClientFrameSchema = z.object({
   type: z.literal(WS_EVENTS.TYPING),
   data: typingRequestSchema,
@@ -281,6 +326,66 @@ export type RevealResponse = {
 };
 export type AttachmentResponse = { id: string; size: number };
 export type HealthResponse = { status: 'ok' };
+export interface GroupSummary {
+  id: string;
+  name: string;
+  ownerId: string;
+  createdAt: string;
+  memberCount: number;
+  lastMessageAt: string | null;
+}
+
+export interface GroupMemberInfo {
+  userId: string;
+  username: string;
+  role: 'owner' | 'member';
+  joinedAt: string;
+  devices: Array<Omit<DeviceInfo, 'lastSeenAt'>>;
+}
+
+export interface GroupDetail {
+  id: string;
+  name: string;
+  ownerId: string;
+  createdAt: string;
+  members: GroupMemberInfo[];
+}
+
+export interface GroupMessageMeta {
+  id: string;
+  groupId: string;
+  senderId: string;
+  senderDeviceId: string;
+  sessionId: string;
+  createdAt: string;
+  expiresAt: string | null;
+  retention: RetentionPolicy;
+  burn: BurnPolicy;
+  status: MessageStatus;
+  revealedAt: string | null;
+  recalledAt: string | null;
+  destroyedAt: string | null;
+  hasAttachments: boolean;
+}
+
+export interface GroupMessageListItem extends GroupMessageMeta {
+  ciphertext: string | null;
+}
+
+export type GroupSessionKey = Omit<MessageEnvelopeInput, 'recipientDeviceId'> & {
+  id: string;
+  sessionId: string;
+  senderDeviceId: string;
+  createdAt: string;
+};
+export type GroupSessionKeysResponse = { sessionKeys: GroupSessionKey[] };
+export type GroupRevealResponse = Omit<RevealResponse, 'envelope'> & {
+  ciphertext: string;
+  sessionId: string;
+};
+export type GroupsResponse = { groups: GroupSummary[] };
+export type GroupResponse = { group: GroupDetail };
+export type GroupMessagesResponse = { messages: GroupMessageListItem[] };
 export interface WsEventData {
   'message.new': MessageMeta & { recipientDeviceIds: string[] };
   'message.revealed': { id: string; messageId: string; recipientId: string; revealedAt: string };
@@ -294,5 +399,35 @@ export interface WsEventData {
   };
   presence: { userId: string; online: boolean };
   typing: { fromUserId: string; toUserId: string };
+  'group.updated': {
+    groupId: string;
+    id: string;
+    name: string;
+    ownerId: string;
+    memberIds: string[];
+  };
+  'group.deleted': { groupId: string; id: string };
+  'group.message.new': GroupMessageMeta;
+  'group.message.revealed': {
+    groupId: string;
+    id: string;
+    messageId: string;
+    revealedAt: string;
+    destroyAt: string | null;
+  };
+  'group.message.destroyed': {
+    groupId: string;
+    id: string;
+    messageId: string;
+    destroyedAt: string;
+  };
+  'group.message.recalled': {
+    groupId: string;
+    id: string;
+    messageId: string;
+    recalledAt: string;
+  };
+  'group.message.expired': { groupId: string; id: string; messageId: string };
+  'group.session_key': { groupId: string; sessionId: string; senderDeviceId: string };
 }
 export type WsServerFrame = { [K in WsEventName]: { type: K; data: WsEventData[K] } }[WsEventName];

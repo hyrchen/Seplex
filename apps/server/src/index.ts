@@ -35,6 +35,7 @@ import {
   type RetentionPolicy,
 } from '@sepril/shared';
 import { loadConfig, type ServerConfig } from './config.js';
+import { registerGroups } from './groups.js';
 import { openDatabase, type Db, type MessageRow } from './db.js';
 import { AppError, errorPayload } from './errors.js';
 import { writeAccessLog, type LogSink } from './logger.js';
@@ -105,13 +106,13 @@ function toIso(ms: number): string {
   return new Date(ms).toISOString();
 }
 
-function rowToBurn(row: MessageRow): BurnPolicy {
+function rowToBurn(row: Omit<MessageRow, 'recipient_id'>): BurnPolicy {
   if (row.burn_mode === 'seconds') return { mode: 'seconds', seconds: row.burn_seconds ?? 1 };
   if (row.burn_mode === 'view_once') return { mode: 'view_once' };
   return { mode: 'off' };
 }
 
-function rowToRetention(row: MessageRow): RetentionPolicy {
+function rowToRetention(row: Omit<MessageRow, 'recipient_id'>): RetentionPolicy {
   if (row.retention_mode === 'duration') {
     return { mode: 'duration', seconds: row.retention_seconds ?? 60 };
   }
@@ -414,7 +415,10 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     for (const { id } of ids) unlinkBlob(id);
   };
 
-  const isMessageExpired = (row: MessageRow, now: number): boolean => {
+  const isMessageExpired = (
+    row: Pick<MessageRow, 'expires_at' | 'revealed_at' | 'burn_mode' | 'burn_seconds'>,
+    now: number,
+  ): boolean => {
     if (row.expires_at && new Date(row.expires_at).getTime() <= now) return true;
     if (!row.revealed_at) return false;
     const revealedMs = new Date(row.revealed_at).getTime();
@@ -459,14 +463,19 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       hub.sendToUser(row.recipient_id, WS_EVENTS.MESSAGE_EXPIRED, payload);
       expiredCount += 1;
     }
+    expiredCount += sweepGroups(now);
     // 孤儿附件（未绑定消息）超过 24 小时清理
     const cutoff = new Date(now - ORPHAN_ATTACHMENT_MS).toISOString();
     const orphans = db
-      .prepare('SELECT id FROM attachments WHERE message_id IS NULL AND created_at <= ?')
+      .prepare(
+        'SELECT id FROM attachments WHERE message_id IS NULL AND group_message_id IS NULL AND created_at <= ?',
+      )
       .all(cutoff) as Array<{ id: string }>;
     for (const { id } of orphans) {
       unlinkBlob(id);
-      db.prepare('DELETE FROM attachments WHERE id = ? AND message_id IS NULL').run(id);
+      db.prepare(
+        'DELETE FROM attachments WHERE id = ? AND message_id IS NULL AND group_message_id IS NULL',
+      ).run(id);
     }
     return expiredCount;
   };
@@ -491,6 +500,22 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       hasAttachments: att,
     };
   };
+
+  const sweepGroups = registerGroups(app, {
+    db,
+    hub,
+    config,
+    nowMs,
+    parseBody,
+    rowToBurn,
+    rowToRetention,
+    requireUser,
+    requireDevice,
+    sweepExpired,
+    unlinkBlob,
+    isMessageExpired,
+    viewOnceFallbackMs: VIEW_ONCE_FALLBACK_MS,
+  });
 
   // ---------- 健康检查 ----------
   app.get('/healthz', async () => ({ status: 'ok' }));
@@ -907,10 +932,22 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       const user = requireUser(req);
       sweepExpired();
       const att = db.prepare('SELECT * FROM attachments WHERE id = ?').get(req.params.id) as
-        { id: string; owner_id: string; size: number; message_id: string | null } | undefined;
+        { id: string; owner_id: string; group_message_id: string | null } | undefined;
       if (!att) throw new AppError(404, API_ERROR_CODES.NOT_FOUND, '附件不存在');
       let allowed = att.owner_id === user.id;
-      if (!allowed) {
+      // 绑定群消息后，即使是上传者也必须仍在群内。
+      if (att.group_message_id) {
+        allowed = Boolean(
+          db
+            .prepare(
+              `SELECT 1 FROM group_message_attachments ga
+          JOIN group_messages m ON m.id=ga.group_message_id
+          JOIN group_members gm ON gm.group_id=m.group_id
+          WHERE ga.attachment_id=? AND gm.user_id=?`,
+            )
+            .get(att.id, user.id),
+        );
+      } else if (!allowed) {
         const linked = db
           .prepare(
             `SELECT 1 FROM message_attachments ma
@@ -969,7 +1006,9 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       const attIds = [...new Set(body.attachmentIds ?? [])];
       for (const aid of attIds) {
         const att = db
-          .prepare('SELECT owner_id, message_id FROM attachments WHERE id = ?')
+          .prepare(
+            'SELECT owner_id, message_id FROM attachments WHERE id = ? AND group_message_id IS NULL',
+          )
           .get(aid) as { owner_id: string; message_id: string | null } | undefined;
         if (!att || att.owner_id !== user.id || att.message_id !== null) {
           throw new AppError(400, API_ERROR_CODES.VALIDATION_ERROR, '附件归属无效或已被消息绑定');

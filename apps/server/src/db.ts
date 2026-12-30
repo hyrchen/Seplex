@@ -106,6 +106,68 @@ const MIGRATIONS: Array<{ version: number; sql: string }> = [
       );
     `,
   },
+  {
+    version: 2,
+    sql: `
+      CREATE TABLE IF NOT EXISTS groups (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS group_members (
+        group_id TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        role TEXT NOT NULL CHECK(role IN ('owner','member')),
+        joined_at TEXT NOT NULL,
+        PRIMARY KEY (group_id, user_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_group_members_user ON group_members(user_id);
+      CREATE TABLE IF NOT EXISTS group_session_keys (
+        id TEXT PRIMARY KEY,
+        group_id TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+        session_id TEXT NOT NULL,
+        sender_device_id TEXT NOT NULL,
+        recipient_device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+        olm_type INTEGER NOT NULL CHECK(olm_type IN (0,1)),
+        ciphertext TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        UNIQUE (group_id, session_id, sender_device_id, recipient_device_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_group_session_keys_recipient
+        ON group_session_keys(group_id, recipient_device_id);
+      CREATE TABLE IF NOT EXISTS group_messages (
+        id TEXT PRIMARY KEY,
+        group_id TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+        sender_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        sender_device_id TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        ciphertext TEXT,
+        created_at TEXT NOT NULL,
+        expires_at TEXT,
+        retention_mode TEXT NOT NULL,
+        retention_seconds INTEGER,
+        retention_at TEXT,
+        burn_mode TEXT NOT NULL,
+        burn_seconds INTEGER,
+        status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','viewed','destroyed','recalled')),
+        revealed_at TEXT,
+        destroyed_at TEXT,
+        recalled_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_group_messages_group ON group_messages(group_id, created_at);
+      CREATE INDEX IF NOT EXISTS idx_group_messages_expires ON group_messages(expires_at);
+      CREATE INDEX idx_group_messages_revealed ON group_messages(revealed_at) WHERE revealed_at IS NOT NULL;
+      CREATE TABLE IF NOT EXISTS group_message_attachments (
+        group_message_id TEXT NOT NULL REFERENCES group_messages(id) ON DELETE CASCADE,
+        attachment_id TEXT NOT NULL REFERENCES attachments(id) ON DELETE CASCADE,
+        PRIMARY KEY (group_message_id, attachment_id)
+      );
+      ALTER TABLE attachments ADD COLUMN group_message_id TEXT NULL REFERENCES group_messages(id) ON DELETE SET NULL;
+      CREATE INDEX IF NOT EXISTS idx_attachments_group_message ON attachments(group_message_id);
+    `,
+  },
 ];
 
 function migrate(db: Db): void {
@@ -126,6 +188,26 @@ export interface MessageRow {
   sender_id: string;
   sender_device_id: string;
   recipient_id: string;
+  created_at: string;
+  expires_at: string | null;
+  retention_mode: string;
+  retention_seconds: number | null;
+  retention_at: string | null;
+  burn_mode: string;
+  burn_seconds: number | null;
+  status: 'active' | 'viewed' | 'destroyed' | 'recalled';
+  revealed_at: string | null;
+  destroyed_at: string | null;
+  recalled_at: string | null;
+}
+
+export interface GroupMessageRow {
+  id: string;
+  group_id: string;
+  sender_id: string;
+  sender_device_id: string;
+  session_id: string;
+  ciphertext: string | null;
   created_at: string;
   expires_at: string | null;
   retention_mode: string;

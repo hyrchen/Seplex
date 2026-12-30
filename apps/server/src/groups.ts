@@ -1,0 +1,464 @@
+import { randomUUID } from 'node:crypto';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
+import type { z } from 'zod';
+import {
+  addGroupMembersRequestSchema,
+  createGroupRequestSchema,
+  updateGroupRequestSchema,
+  postGroupSessionKeysRequestSchema,
+  createGroupMessageRequestSchema,
+  historyQuerySchema,
+  type BurnPolicy,
+  type RetentionPolicy,
+  type GroupDetail,
+  type GroupMemberInfo,
+  type GroupMessageMeta,
+  type WsEventData,
+} from '@sepril/shared';
+import type { Db, GroupMessageRow } from './db.js';
+import type { ServerConfig } from './config.js';
+import type { WsHub } from './ws.js';
+import { AppError } from './errors.js';
+
+type GroupRoute = { Params: { id: string } };
+type MessageRoute = { Params: { id: string; messageId: string } };
+type ExpiryRow = Pick<GroupMessageRow, 'expires_at' | 'revealed_at' | 'burn_mode' | 'burn_seconds'>;
+interface Context<User> {
+  db: Db;
+  hub: WsHub;
+  config: ServerConfig;
+  nowMs(): number;
+  requireUser(req: FastifyRequest): User;
+  requireDevice(user: User, req: FastifyRequest): string;
+  parseBody<S extends z.ZodTypeAny>(schema: S, body: unknown): z.infer<S>;
+  rowToBurn(row: GroupMessageRow): BurnPolicy;
+  rowToRetention(row: GroupMessageRow): RetentionPolicy;
+  sweepExpired(): number;
+  unlinkBlob(id: string): void;
+  isMessageExpired(row: ExpiryRow, now: number): boolean;
+  viewOnceFallbackMs: number;
+}
+const iso = (ms: number) => new Date(ms).toISOString();
+const missing = () => new AppError(404, 'NOT_FOUND', '群组或资源不存在');
+const gone = () => new AppError(409, 'MESSAGE_GONE', '消息已销毁、撤回或过期');
+const invalid = (message: string) => new AppError(400, 'VALIDATION_ERROR', message);
+
+export function registerGroups<User extends { id: string }>(
+  app: FastifyInstance,
+  ctx: Context<User>,
+) {
+  const { db, hub, config, nowMs, requireUser, requireDevice, parseBody, sweepExpired } = ctx;
+  const root = '/api/groups';
+  const groupPath = root + '/:id';
+  const keys = groupPath + '/session-keys';
+  const messages = groupPath + '/messages';
+  const item = messages + '/:messageId';
+  const memberIds = db
+    .prepare('SELECT user_id FROM group_members WHERE group_id=? ORDER BY joined_at,rowid')
+    .pluck();
+  function members(id: string) {
+    return memberIds.all(id) as string[];
+  }
+  function notify<K extends keyof WsEventData>(ids: string[], event: K, data: WsEventData[K]) {
+    for (const uid of ids) hub.sendToUser(uid, event, data);
+  }
+  // 必须先校验成员，再校验设备、管理员权限和业务参数，避免泄露群是否存在。
+  function member(req: FastifyRequest<GroupRoute>, ownerOnly = false) {
+    const user = requireUser(req);
+    const role = db
+      .prepare('SELECT role FROM group_members WHERE group_id=? AND user_id=?')
+      .pluck()
+      .get(req.params.id, user.id);
+    if (!role) throw missing();
+    if (ownerOnly && role !== 'owner') throw new AppError(403, 'FORBIDDEN', '仅群主可管理群组');
+    return user;
+  }
+  function device(req: FastifyRequest<GroupRoute>) {
+    const user = member(req);
+    return { user, deviceId: requireDevice(user, req), groupId: req.params.id };
+  }
+  function checkSender(actual: string, expected: string) {
+    if (actual !== expected) throw new AppError(403, 'DEVICE_MISMATCH', '发送设备与请求设备不一致');
+  }
+  const devices = db.prepare(
+    'SELECT id,name,identity_key AS identityKey,created_at AS createdAt FROM devices WHERE user_id=? ORDER BY created_at',
+  );
+  function detail(id: string): GroupDetail {
+    const group = db
+      .prepare('SELECT id,name,owner_id AS ownerId,created_at AS createdAt FROM groups WHERE id=?')
+      .get(id) as Omit<GroupDetail, 'members'>;
+    const rows = db
+      .prepare(
+        `SELECT gm.user_id AS userId,u.username,gm.role,gm.joined_at AS joinedAt
+      FROM group_members gm JOIN users u ON u.id=gm.user_id WHERE gm.group_id=? ORDER BY gm.joined_at,gm.rowid`,
+      )
+      .all(id) as Omit<GroupMemberInfo, 'devices'>[];
+    return {
+      ...group,
+      members: rows.map((m) => ({
+        ...m,
+        devices: devices.all(m.userId) as GroupMemberInfo['devices'],
+      })),
+    };
+  }
+  function updated(id: string, removed?: string) {
+    const group = detail(id);
+    const ids = group.members.map((m) => m.userId);
+    notify(removed ? [...ids, removed] : ids, 'group.updated', {
+      groupId: id,
+      id,
+      name: group.name,
+      ownerId: group.ownerId,
+      memberIds: ids,
+    });
+    return { group };
+  }
+  function addMembers(id: string, owner: string, requested: string[], time: string) {
+    const existing = new Set(members(id));
+    const additions = [...new Set(requested)].filter((uid) => !existing.has(uid));
+    if (existing.size + additions.length > config.maxGroupMembers)
+      throw new AppError(400, 'GROUP_LIMIT_EXCEEDED', '群成员人数超过上限');
+    const exists = db.prepare('SELECT 1 FROM users WHERE id=?');
+    const insert = db.prepare(
+      'INSERT INTO group_members(group_id,user_id,role,joined_at) VALUES (?,?,?,?)',
+    );
+    for (const uid of additions) {
+      if (!exists.get(uid)) throw invalid('群成员用户不存在');
+      insert.run(id, uid, uid === owner ? 'owner' : 'member', time);
+    }
+  }
+  app.post(root, async (req, reply) => {
+    const owner = requireUser(req).id;
+    const { name, memberIds = [] } = parseBody(createGroupRequestSchema, req.body);
+    const id = randomUUID(),
+      time = iso(nowMs());
+    db.transaction(() => {
+      db.prepare(
+        'INSERT INTO groups(id,name,owner_id,created_at,updated_at) VALUES (?,?,?,?,?)',
+      ).run(id, name, owner, time, time);
+      addMembers(id, owner, [owner, ...memberIds], time);
+    })();
+    reply.code(201);
+    return updated(id);
+  });
+  app.get(root, async (req) => {
+    const user = requireUser(req);
+    sweepExpired();
+    return {
+      groups: db
+        .prepare(
+          `SELECT g.id,g.name,g.owner_id AS ownerId,g.created_at AS createdAt,
+      (SELECT count(*) FROM group_members WHERE group_id=g.id) AS memberCount,
+      (SELECT max(created_at) FROM group_messages WHERE group_id=g.id) AS lastMessageAt
+      FROM groups g JOIN group_members gm ON gm.group_id=g.id WHERE gm.user_id=?
+      ORDER BY lastMessageAt DESC,g.created_at DESC,g.rowid DESC`,
+        )
+        .all(user.id),
+    };
+  });
+  app.get<GroupRoute>(groupPath, async (req) => {
+    member(req);
+    return { group: detail(req.params.id) };
+  });
+  app.patch<GroupRoute>(groupPath, async (req) => {
+    member(req, true);
+    const { name } = parseBody(updateGroupRequestSchema, req.body);
+    db.prepare('UPDATE groups SET name=?,updated_at=? WHERE id=?').run(
+      name,
+      iso(nowMs()),
+      req.params.id,
+    );
+    return updated(req.params.id);
+  });
+  app.post<GroupRoute>(groupPath + '/members', async (req) => {
+    const owner = member(req, true);
+    const { userIds } = parseBody(addGroupMembersRequestSchema, req.body);
+    const { id } = req.params;
+    const time = iso(nowMs());
+    db.transaction(() => {
+      addMembers(id, owner.id, userIds, time);
+      db.prepare('UPDATE groups SET updated_at=? WHERE id=?').run(time, id);
+    })();
+    return updated(id);
+  });
+  const removeFiles = db
+    .prepare('DELETE FROM attachments WHERE group_message_id=? RETURNING id')
+    .pluck();
+  function removeAttachments(messageId: string) {
+    for (const id of removeFiles.all(messageId) as string[]) ctx.unlinkBlob(id);
+  }
+  app.delete<{ Params: { id: string; userId: string } }>(
+    groupPath + '/members/:userId',
+    async (req, reply) => {
+      const { id, userId } = req.params;
+      const user = member(req);
+      if (user.id !== userId) member(req, true);
+      const deleted = db.transaction(() => {
+        const role = db
+          .prepare('DELETE FROM group_members WHERE group_id=? AND user_id=? RETURNING role')
+          .pluck()
+          .get(id, userId);
+        if (!role) throw missing();
+        // 退群时删除发给该用户的信封，重新加入也不重新发放历史密钥。
+        db.prepare(
+          `DELETE FROM group_session_keys WHERE group_id=? AND recipient_device_id IN (SELECT id FROM devices WHERE user_id=?)`,
+        ).run(id, userId);
+        const next = members(id)[0];
+        if (!next) {
+          const files = db
+            .prepare(
+              `DELETE FROM attachments WHERE group_message_id IN (SELECT id FROM group_messages WHERE group_id=?) RETURNING id`,
+            )
+            .pluck()
+            .all(id) as string[];
+          db.prepare('DELETE FROM groups WHERE id=?').run(id);
+          for (const file of files) ctx.unlinkBlob(file);
+          return true;
+        }
+        if (role === 'owner') {
+          db.prepare("UPDATE group_members SET role='owner' WHERE group_id=? AND user_id=?").run(
+            id,
+            next,
+          );
+          db.prepare('UPDATE groups SET owner_id=? WHERE id=?').run(next, id);
+        }
+        db.prepare('UPDATE groups SET updated_at=? WHERE id=?').run(iso(nowMs()), id);
+        return false;
+      })();
+      if (deleted) {
+        hub.sendToUser(userId, 'group.deleted', { groupId: id, id });
+        return reply.code(204).send();
+      }
+      return updated(id, userId);
+    },
+  );
+
+  app.post<GroupRoute>(keys, async (req, reply) => {
+    const { deviceId, groupId } = device(req);
+    const { senderDeviceId, sessionId, envelopes } = parseBody(
+      postGroupSessionKeysRequestSchema,
+      req.body,
+    );
+    checkSender(deviceId, senderDeviceId);
+    const recipient = db
+      .prepare(
+        `SELECT d.user_id FROM devices d JOIN group_members gm ON gm.user_id=d.user_id WHERE gm.group_id=? AND d.id=?`,
+      )
+      .pluck();
+    const insert =
+      db.prepare(`INSERT INTO group_session_keys(id,group_id,session_id,sender_device_id,recipient_device_id,olm_type,ciphertext,created_at)
+      VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(group_id,session_id,sender_device_id,recipient_device_id) DO NOTHING`);
+    const targets = new Set<string>();
+    const time = iso(nowMs());
+    let stored = 0;
+    db.transaction(() => {
+      for (const e of envelopes) {
+        const uid = recipient.get(groupId, e.recipientDeviceId) as string | undefined;
+        if (!uid || e.recipientDeviceId === deviceId)
+          throw invalid('收件设备必须是群成员的其他设备');
+        if (
+          insert.run(
+            randomUUID(),
+            groupId,
+            sessionId,
+            deviceId,
+            e.recipientDeviceId,
+            e.olmType,
+            e.ciphertext,
+            time,
+          ).changes
+        ) {
+          stored++;
+          targets.add(uid);
+        }
+      }
+    })();
+    notify([...targets], 'group.session_key', { groupId, sessionId, senderDeviceId });
+    reply.code(201);
+    return { stored };
+  });
+  app.get<GroupRoute>(keys, async (req) => {
+    const { deviceId, groupId } = device(req);
+    return {
+      sessionKeys: db
+        .prepare(
+          `SELECT id,session_id AS sessionId,sender_device_id AS senderDeviceId,olm_type AS olmType,ciphertext,created_at AS createdAt
+      FROM group_session_keys WHERE group_id=? AND recipient_device_id=? ORDER BY created_at,rowid`,
+        )
+        .all(groupId, deviceId),
+    };
+  });
+
+  const attachment = db.prepare('SELECT 1 FROM attachments WHERE group_message_id=? LIMIT 1');
+  function metadata(m: GroupMessageRow): GroupMessageMeta {
+    return {
+      id: m.id,
+      groupId: m.group_id,
+      senderId: m.sender_id,
+      senderDeviceId: m.sender_device_id,
+      sessionId: m.session_id,
+      createdAt: m.created_at,
+      expiresAt: m.expires_at,
+      burn: ctx.rowToBurn(m),
+      retention: ctx.rowToRetention(m),
+      status: m.status,
+      revealedAt: m.revealed_at,
+      destroyedAt: m.destroyed_at,
+      recalledAt: m.recalled_at,
+      hasAttachments: Boolean(attachment.get(m.id)),
+    };
+  }
+  const read = db.prepare('SELECT * FROM group_messages WHERE group_id=? AND id=?');
+  app.post<GroupRoute>(messages, async (req, reply) => {
+    const { user, deviceId, groupId } = device(req);
+    sweepExpired();
+    const body = parseBody(createGroupMessageRequestSchema, req.body);
+    checkSender(deviceId, body.senderDeviceId);
+    const { retention, burn } = body;
+    const now = nowMs();
+    const id = randomUUID();
+    const expiry =
+      retention.mode === 'duration'
+        ? now + retention.seconds * 1000
+        : retention.mode === 'at'
+          ? Date.parse(retention.at)
+          : null;
+    if (expiry !== null && (!Number.isFinite(expiry) || expiry <= now))
+      throw invalid('指定过期时间必须晚于当前时间');
+    db.transaction(() => {
+      db.prepare(
+        `INSERT INTO group_messages(id,group_id,sender_id,sender_device_id,session_id,ciphertext,created_at,expires_at,
+        retention_mode,retention_seconds,retention_at,burn_mode,burn_seconds) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      ).run(
+        id,
+        groupId,
+        user.id,
+        deviceId,
+        body.sessionId,
+        body.ciphertext,
+        iso(now),
+        expiry === null ? null : iso(expiry),
+        retention.mode,
+        retention.mode === 'duration' ? retention.seconds : null,
+        retention.mode === 'at' ? retention.at : null,
+        burn.mode,
+        burn.mode === 'seconds' ? burn.seconds : null,
+      );
+      for (const aid of new Set(body.attachmentIds)) {
+        const result = db
+          .prepare(
+            `UPDATE attachments SET group_message_id=? WHERE id=? AND owner_id=? AND message_id IS NULL AND group_message_id IS NULL`,
+          )
+          .run(id, aid, user.id);
+        if (!result.changes) throw invalid('附件归属无效或已被消息绑定');
+        db.prepare(
+          'INSERT INTO group_message_attachments(group_message_id,attachment_id) VALUES (?,?)',
+        ).run(id, aid);
+      }
+    })();
+    const message = metadata(read.get(groupId, id) as GroupMessageRow);
+    notify(members(groupId), 'group.message.new', message);
+    reply.code(201);
+    return { message };
+  });
+  app.get<GroupRoute>(messages, async (req) => {
+    const { groupId } = device(req);
+    sweepExpired();
+    const { limit, before } = parseBody(historyQuerySchema, req.query);
+    const rows = db
+      .prepare(
+        `SELECT * FROM group_messages WHERE group_id=? AND created_at<? ORDER BY created_at DESC,rowid DESC LIMIT ?`,
+      )
+      .all(
+        groupId,
+        before ? iso(Date.parse(before)) : '9999-12-31T23:59:59.999Z',
+        limit,
+      ) as GroupMessageRow[];
+    return {
+      messages: rows.map((m) => ({
+        ...metadata(m),
+        ciphertext: m.burn_mode === 'off' ? m.ciphertext : null,
+      })),
+    };
+  });
+  function ids(groupId: string, id: string) {
+    return { groupId, id, messageId: id };
+  }
+  app.post<MessageRoute>(item + '/reveal', async (req) => {
+    const { groupId } = device(req);
+    sweepExpired();
+    const m = read.get(groupId, req.params.messageId) as GroupMessageRow | undefined;
+    if (!m?.ciphertext) throw gone();
+    const burn = ctx.rowToBurn(m);
+    if (burn.mode === 'off') throw invalid('非阅后即焚消息无需 reveal');
+    const revealedAt = m.revealed_at ?? iso(nowMs());
+    const destroyAt =
+      burn.mode === 'seconds' ? iso(Date.parse(revealedAt) + burn.seconds * 1000) : null;
+    if (!m.revealed_at) {
+      db.prepare("UPDATE group_messages SET status='viewed',revealed_at=? WHERE id=?").run(
+        revealedAt,
+        m.id,
+      );
+      notify(members(groupId), 'group.message.revealed', {
+        ...ids(groupId, m.id),
+        revealedAt,
+        destroyAt,
+      });
+    }
+    return { ciphertext: m.ciphertext, sessionId: m.session_id, revealedAt, burn, destroyAt };
+  });
+  function clearMessage(req: FastifyRequest<MessageRoute>, status: 'destroyed' | 'recalled') {
+    const user = status === 'destroyed' ? device(req).user : member(req);
+    sweepExpired();
+    const { id: groupId, messageId } = req.params;
+    const m = read.get(groupId, messageId) as GroupMessageRow | undefined;
+    if (!m) throw missing();
+    if (status === 'recalled' && m.sender_id !== user.id)
+      throw new AppError(403, 'FORBIDDEN', '仅发送者可撤回消息');
+    if (status === 'destroyed' && m.burn_mode === 'off') throw invalid('非阅后即焚消息不可销毁');
+    if (m.status === status) return;
+    if (m.status === 'recalled') throw gone();
+    const time = iso(nowMs());
+    db.transaction(() => {
+      db.prepare(
+        `UPDATE group_messages SET status=?,${status}_at=?,ciphertext=NULL WHERE id=?`,
+      ).run(status, time, messageId);
+      removeAttachments(messageId);
+    })();
+    const data = ids(groupId, messageId);
+    if (status === 'destroyed')
+      notify(members(groupId), 'group.message.destroyed', { ...data, destroyedAt: time });
+    else notify(members(groupId), 'group.message.recalled', { ...data, recalledAt: time });
+  }
+  app.post<MessageRoute>(item + '/destroy', async (req, reply) => {
+    clearMessage(req, 'destroyed');
+    return reply.code(204).send();
+  });
+  app.delete<MessageRoute>(item, async (req, reply) => {
+    clearMessage(req, 'recalled');
+    return reply.code(204).send();
+  });
+
+  // 清扫只读取计时信息，避免将大批群密文加载到内存。
+  const candidates =
+    db.prepare(`SELECT id,group_id,expires_at,burn_mode,burn_seconds,revealed_at FROM group_messages WHERE expires_at<=?
+    OR (burn_mode='view_once' AND revealed_at<=?) OR (burn_mode='seconds' AND revealed_at<=?)`);
+  return function sweepGroups(now: number): number {
+    const rows = candidates.all(
+      iso(now),
+      iso(now - ctx.viewOnceFallbackMs),
+      iso(now - config.burnGraceSeconds * 1000),
+    ) as (ExpiryRow & { id: string; group_id: string })[];
+    let count = 0;
+    for (const row of rows) {
+      if (!ctx.isMessageExpired(row, now)) continue;
+      db.transaction(() => {
+        removeAttachments(row.id);
+        db.prepare('DELETE FROM group_messages WHERE id=?').run(row.id);
+      })();
+      notify(members(row.group_id), 'group.message.expired', ids(row.group_id, row.id));
+      count++;
+    }
+    return count;
+  };
+}
