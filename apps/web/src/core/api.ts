@@ -1,0 +1,294 @@
+import { z } from 'zod';
+import * as shared from '@sepril/shared';
+const id = z.string().min(1),
+  date = z.string().datetime({ offset: true }),
+  nullable = date.nullable();
+const auth = z.object({ user: shared.publicUserSchema });
+const invite = z.object({ id, code: id, expiresAt: date, createdAt: date });
+const device = z.object({ id, name: id, identityKey: shared.base64Key32Schema, createdAt: date });
+const devices = device.extend({ lastSeenAt: date }).array();
+const envelope = shared.messageEnvelopeInputSchema.omit({ recipientDeviceId: true });
+const meta = z.object({
+  id,
+  senderId: id,
+  senderDeviceId: id,
+  recipientId: id,
+  createdAt: date,
+  expiresAt: nullable,
+  burn: shared.burnPolicySchema,
+  retention: shared.retentionPolicySchema,
+  status: z.enum(['active', 'viewed', 'destroyed', 'recalled']),
+  revealedAt: nullable,
+  recalledAt: nullable,
+  destroyedAt: nullable,
+  hasAttachments: z.boolean(),
+});
+const item = meta.extend({ direction: z.enum(['in', 'out']), envelope: envelope.nullable() });
+const segment = (s: string) => {
+  if (!s || s === '.' || s === '..') throw new Error('标识无效');
+  return encodeURIComponent(s);
+};
+export class ApiError extends Error {
+  constructor(
+    readonly code: string,
+    message: string,
+    readonly status = 0,
+  ) {
+    super(message);
+  }
+}
+export class ApiClient {
+  constructor(
+    public deviceId?: string,
+    private request: typeof fetch = globalThis.fetch.bind(globalThis),
+  ) {}
+  private async raw(path: string, method = 'GET', data?: unknown) {
+    const headers = new Headers({ [shared.CLIENT_HEADER]: shared.CLIENT_HEADER_VALUE });
+    if (this.deviceId) headers.set(shared.DEVICE_HEADER, this.deviceId);
+    const init: RequestInit & { duplex?: 'half' } = {
+      method,
+      headers,
+      credentials: 'include',
+      redirect: 'error',
+      cache: 'no-store',
+    };
+    if (data instanceof Blob || data instanceof ReadableStream) {
+      headers.set('Content-Type', 'application/octet-stream');
+      init.body = data;
+      if (data instanceof ReadableStream) init.duplex = 'half';
+    } else if (data !== undefined) {
+      headers.set('Content-Type', 'application/json');
+      init.body = JSON.stringify(data);
+    }
+    let res: Response;
+    try {
+      res = await this.request(path, init);
+    } catch {
+      throw new ApiError('NETWORK_ERROR', '网络请求失败');
+    }
+    if (!res.ok) {
+      const parsed = z
+        .object({ error: z.object({ code: id, message: id }) })
+        .safeParse(await res.json().catch(() => null));
+      const error = parsed.data?.error;
+      throw new ApiError(error?.code ?? 'HTTP_ERROR', error?.message ?? '服务请求失败', res.status);
+    }
+    return res;
+  }
+  private async json<T>(schema: z.ZodType<T>, path: string, method = 'GET', data?: unknown) {
+    const res = await this.raw(path, method, data);
+    const parsed = schema.safeParse(await res.json().catch(() => null));
+    if (!parsed.success) throw new ApiError('INVALID_RESPONSE', '响应格式错误', res.status);
+    return parsed.data;
+  }
+  private async empty(path: string, method = 'POST') {
+    const r = await this.raw(path, method);
+    if (r.status !== 204) throw new ApiError('INVALID_RESPONSE', '预期空响应', r.status);
+  }
+  health() {
+    return this.json(z.object({ status: z.literal('ok') }), '/healthz');
+  }
+  setupAdmin(body: shared.SetupAdminRequest) {
+    return this.json(auth, '/api/setup/admin', 'POST', body);
+  }
+  login(body: shared.LoginRequest) {
+    return this.json(auth, '/api/auth/login', 'POST', body);
+  }
+  register(body: shared.RegisterRequest) {
+    return this.json(auth, '/api/auth/register', 'POST', body);
+  }
+  me() {
+    return this.json(auth, '/api/auth/me');
+  }
+  logout() {
+    return this.empty('/api/auth/logout');
+  }
+  invites() {
+    return this.json(
+      z.object({
+        invites: invite
+          .extend({ usedAt: nullable, usedBy: id.nullable(), revokedAt: nullable })
+          .array(),
+      }),
+      '/api/invites',
+    );
+  }
+  createInvite(expiresInSeconds?: number) {
+    return this.json(z.object({ invite }), '/api/invites', 'POST', { expiresInSeconds });
+  }
+  revokeInvite(key: string) {
+    return this.empty('/api/invites/' + segment(key), 'DELETE');
+  }
+  users() {
+    return this.json(
+      z.object({ users: shared.publicUserSchema.extend({ devices }).array() }),
+      '/api/users',
+    );
+  }
+  devices() {
+    return this.json(z.object({ devices }), '/api/devices');
+  }
+  createDevice(body: shared.CreateDeviceRequest) {
+    return this.json(
+      z.object({ device: device.extend({ userId: id }) }),
+      '/api/devices',
+      'POST',
+      body,
+    );
+  }
+  claim(body: shared.ClaimKeysRequest) {
+    return this.json(
+      z.object({
+        devices: z
+          .object({
+            id,
+            userId: id,
+            identityKey: shared.base64Key32Schema,
+            oneTimeKey: shared.oneTimeKeySchema.nullable(),
+          })
+          .array(),
+      }),
+      '/api/devices/keys/claim',
+      'POST',
+      body,
+    );
+  }
+  replenish(key: string, oneTimeKeys: shared.OneTimeKeyInput[]) {
+    return this.json(
+      z.object({ count: z.number().int().nonnegative() }),
+      `/api/devices/${segment(key)}/one-time-keys`,
+      'POST',
+      { oneTimeKeys },
+    );
+  }
+  revokeDevice(key: string) {
+    return this.empty('/api/devices/' + segment(key), 'DELETE');
+  }
+  conversations() {
+    return this.json(
+      z.object({
+        conversations: z
+          .object({ peer: z.object({ id, username: id }), lastMessageAt: date })
+          .array(),
+      }),
+      '/api/conversations',
+    );
+  }
+  messages(peer: string, query: shared.HistoryQuery = {}) {
+    const q = new URLSearchParams();
+    if (query.before) q.set('before', query.before);
+    if (query.limit !== undefined) q.set('limit', String(query.limit));
+    return this.json(
+      z.object({ messages: item.array() }),
+      `/api/conversations/${segment(peer)}/messages${q.size ? '?' + q : ''}`,
+    );
+  }
+  send(body: shared.CreateMessageRequest) {
+    return this.json(
+      z.object({ message: meta }),
+      '/api/messages',
+      'POST',
+      shared.createMessageRequestSchema.parse(body),
+    );
+  }
+  reveal(key: string) {
+    return this.json(
+      z.object({ envelope, revealedAt: date, burn: shared.burnPolicySchema, destroyAt: nullable }),
+      `/api/messages/${segment(key)}/reveal`,
+      'POST',
+    );
+  }
+  destroy(key: string) {
+    return this.empty(`/api/messages/${segment(key)}/destroy`);
+  }
+  recall(key: string) {
+    return this.empty('/api/messages/' + segment(key), 'DELETE');
+  }
+  upload(body: Blob | ReadableStream<Uint8Array>) {
+    return this.json(
+      z.object({ id, size: z.number().int().positive() }),
+      '/api/attachments',
+      'POST',
+      body,
+    );
+  }
+  download(key: string) {
+    return this.raw('/api/attachments/' + segment(key));
+  }
+}
+const frame = <T extends shared.WsEventName, D extends z.ZodTypeAny>(type: T, data: D) =>
+  z.object({ type: z.literal(type), data });
+const message = z.object({ id, messageId: id });
+const events = z.discriminatedUnion('type', [
+  frame('message.new', meta.extend({ recipientDeviceIds: id.array() })),
+  frame('message.revealed', message.extend({ recipientId: id, revealedAt: date })),
+  frame('message.destroyed', message.extend({ destroyedAt: date })),
+  frame('message.recalled', message.extend({ recalledAt: date })),
+  frame('message.expired', message.extend({ senderId: id, recipientId: id })),
+  frame(
+    'device.key_changed',
+    z.object({ userId: id, deviceId: id, reason: z.enum(['device_added', 'device_removed']) }),
+  ),
+  frame('presence', z.object({ userId: id, online: z.boolean() })),
+  frame('typing', z.object({ fromUserId: id, toUserId: id })),
+]);
+export type WsEvent = shared.WsServerFrame;
+export function parseWsEvent(text: string): WsEvent | null {
+  try {
+    return events.safeParse(JSON.parse(text)).data ?? null;
+  } catch {
+    return null;
+  }
+}
+// 原生 ping/pong 由浏览器响应；应用层心跳额外检测半开连接。
+export function connectWebSocket(
+  deviceId: string,
+  onEvent: (event: WsEvent) => void,
+  onOpen?: () => void,
+) {
+  const url = new URL('/ws', location.href);
+  url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  url.searchParams.set('deviceId', deviceId);
+  let socket: WebSocket,
+    closed = false,
+    retries = 0,
+    retry: ReturnType<typeof setTimeout>,
+    pulse: ReturnType<typeof setInterval>;
+  function open() {
+    const ws = (socket = new WebSocket(url));
+    let last = Date.now();
+    ws.onopen = () => {
+      if (closed) return;
+      last = Date.now();
+      pulse = setInterval(() => {
+        if (Date.now() - last > 60000) ws.close();
+        else if (ws.readyState === 1) ws.send(JSON.stringify({ type: 'ping', data: {} }));
+      }, 25000);
+      onOpen?.();
+    };
+    ws.onmessage = (e) => {
+      if (closed) return;
+      last = Date.now();
+      retries = 0;
+      const event = parseWsEvent(e.data);
+      if (event) onEvent(event);
+    };
+    ws.onclose = () => {
+      clearInterval(pulse);
+      if (!closed) retry = setTimeout(open, Math.min(30000, 500 * 2 ** retries++));
+    };
+  }
+  open();
+  return {
+    typing(toUserId: string) {
+      if (socket.readyState === 1)
+        socket.send(JSON.stringify({ type: 'typing', data: { toUserId } }));
+    },
+    close() {
+      closed = true;
+      clearTimeout(retry);
+      clearInterval(pulse);
+      socket.close();
+    },
+  };
+}

@@ -1,0 +1,125 @@
+import { expect, it, vi } from 'vitest';
+import { ApiClient } from './api.js';
+import { openMessaging } from './messaging.js';
+import type { Storage } from './storage.js';
+import type { CreateDeviceRequest, CreateMessageRequest, MessageMeta } from '@sepril/shared';
+
+it('两台收件设备都能接收，阅后即焚只在 reveal 后解密、撤回事件阻止再次查看', async () => {
+  const users = ['a', 'b'].map((id) => ({ id, username: id, role: 'user' as const }));
+  const devices = new Map<string, CreateDeviceRequest>();
+  const now = new Date().toISOString();
+  let body: CreateMessageRequest, meta: MessageMeta;
+  const setup = async (index: number, id: string) => {
+    const api = new ApiClient();
+    const user = users[index]!;
+    vi.spyOn(api, 'createDevice').mockImplementation(async (d) => {
+      devices.set(id, d);
+      return {
+        device: { id, userId: user.id, name: d.name, identityKey: d.identityKey, createdAt: now },
+      };
+    });
+    vi.spyOn(api, 'users').mockImplementation(async () => ({
+      users: users.map((u) => ({
+        ...u,
+        devices: [...devices]
+          .filter(([key]) => key.startsWith(u.id))
+          .map(([key, d]) => ({
+            id: key,
+            name: key,
+            identityKey: d.identityKey,
+            createdAt: now,
+            lastSeenAt: now,
+          })),
+      })),
+    }));
+    vi.spyOn(api, 'claim').mockImplementation(async (q) => ({
+      devices: q.deviceIds.map((key) => ({
+        id: key,
+        userId: q.userId,
+        identityKey: devices.get(key)!.identityKey,
+        oneTimeKey: devices.get(key)!.oneTimeKeys[0]!,
+      })),
+    }));
+    vi.spyOn(api, 'replenish').mockResolvedValue({ count: 50 });
+    vi.spyOn(api, 'send').mockImplementation(async (request) => {
+      body = request;
+      meta = {
+        id: crypto.randomUUID(),
+        senderId: user.id,
+        senderDeviceId: id,
+        recipientId: 'b',
+        status: 'active',
+        createdAt: now,
+        retention: body.retention,
+        burn: body.burn,
+        expiresAt: null,
+        revealedAt: null,
+        destroyedAt: null,
+        recalledAt: null,
+        hasAttachments: false,
+      };
+      return { message: meta };
+    });
+    const reveal = vi
+      .spyOn(api, 'reveal')
+      .mockImplementation(async () => ({
+        envelope: body.envelopes.find((e) => e.recipientDeviceId === id)!,
+        revealedAt: now,
+        burn: body.burn,
+        destroyAt: null,
+      }));
+    const db = {
+      cleanup: vi.fn(),
+      load: vi.fn(),
+      save: vi.fn(),
+      preference: vi.fn(),
+      put: vi.fn(),
+      get: vi.fn(),
+      deleteMessage: vi.fn(),
+      close: vi.fn(),
+    };
+    const removed = vi.fn();
+    const chat = await openMessaging(
+      api,
+      user,
+      id,
+      removed,
+      (err) => {
+        throw err;
+      },
+      db as unknown as Storage,
+    );
+    return { chat, db, reveal, removed };
+  };
+  const a = await setup(0, 'a1'),
+    b = await setup(1, 'b1'),
+    c = await setup(1, 'b2');
+  const payload = { type: 'text' as const, text: '不上传明文' };
+  const normal = await a.chat.send('b', payload);
+  expect(JSON.stringify(body!)).not.toContain(payload.text);
+  expect(body!.envelopes).toHaveLength(2);
+  for (const [i, target] of [b, c].entries()) {
+    expect(
+      await target.chat.receive({ ...normal, direction: 'in', envelope: body!.envelopes[i]! }),
+    ).toEqual(payload);
+    expect(target.db.save).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ payload }),
+    );
+  }
+  const burn = await a.chat.send('b', payload, undefined, { mode: 'view_once' });
+  const item = { ...burn, direction: 'in' as const, envelope: null };
+  b.db.save.mockClear();
+  expect(await b.chat.receive(item)).toBeNull();
+  expect(b.reveal).not.toHaveBeenCalled();
+  expect(await b.chat.reveal(item)).toEqual(payload);
+  expect(b.db.save.mock.calls.every((call) => !call[1])).toBe(true);
+  expect(a.db.put).toHaveBeenCalledTimes(1);
+  await b.chat.handleEvent({
+    type: 'message.recalled',
+    data: { id: item.id, messageId: item.id, recalledAt: now },
+  });
+  expect(b.removed).toHaveBeenCalledWith(item.id);
+  expect(await b.chat.reveal(item)).toBeNull();
+  for (const client of [a, b, c]) await client.chat.dispose();
+});
