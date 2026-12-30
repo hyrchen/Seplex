@@ -436,7 +436,7 @@ export default {
         deviceId: c1.id,
       });
       expectErrorCode(carolGetMsg, 404, 'NOT_FOUND');
-      const carolPostMsg = await sendGroupMessageExpectFail(carol, gMsg.id, c1.id);
+      const carolPostMsg = await sendGroupMessageExpectFail(carol.client, gMsg.id, c1.id);
       expectStatus(carolPostMsg, 404, '非成员发群消息 404');
 
       const newEvt = await bobWs.waitFor('group.message.new', 5000, newMark);
