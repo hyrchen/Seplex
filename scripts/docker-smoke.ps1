@@ -157,7 +157,9 @@ try {
   $v = Invoke-Docker volume create $script:VolumeName
   if ($v.ExitCode -ne 0) { throw "创建数据卷失败: $($v.Output)" }
 
-  $run = Invoke-Docker run -d --name $script:ContainerName -p "127.0.0.1:${HostPort}:8443" -v "${script:VolumeName}:/data" $script:EffectiveImage
+  # 用数组展开传递参数，避免 "-p" / "-v" 被 PowerShell 解析为函数公共参数
+  $runArgs = @('run', '-d', '--name', $script:ContainerName, '-p', "127.0.0.1:${HostPort}:8443", '-v', "${script:VolumeName}:/data", $script:EffectiveImage)
+  $run = Invoke-Docker @runArgs
   if ($run.ExitCode -ne 0) { throw "docker run 失败: $($run.Output)" }
 
   # 4. 验证容器健康与 HTTPS /healthz
