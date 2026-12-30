@@ -2,6 +2,7 @@
   "extends": "../../tsconfig.base.json",
   "compilerOptions": {
     "moduleResolution": "bundler",
+    "paths": { "@/*": ["./src/*"] },
     "jsx": "react-jsx",
     "lib": [
       "ES2022",

@@ -1,3 +1,5 @@
+import tailwindcss from '@tailwindcss/vite';
+import { fileURLToPath } from 'node:url';
 import react from '@vitejs/plugin-react';
 import { createRequire } from 'node:module';
 import { readFileSync } from 'node:fs';
@@ -14,6 +16,7 @@ const assets = new Map(
 export default defineConfig({
   plugins: [
     react(),
+    tailwindcss(),
     {
       name: 'sepril-local-olm',
       configureServer(server) {
@@ -37,6 +40,7 @@ export default defineConfig({
   // 0.7.16 的 ESM 包引用了缺失的相对路径，统一选择同包 CJS 入口。
   resolve: {
     alias: {
+      '@': fileURLToPath(new URL('./src', import.meta.url)),
       'libsodium-wrappers-sumo': resolve('libsodium-wrappers-sumo'),
       'libsodium-sumo': resolve('libsodium-sumo'),
     },

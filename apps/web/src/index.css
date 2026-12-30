@@ -1,0 +1,87 @@
+@import 'tailwindcss';
+
+:root {
+  color-scheme: light dark;
+  --background: #f4f8f8;
+  --foreground: #172828;
+  --card: #fff;
+  --primary: #08756e;
+  --primary-foreground: #fff;
+  --muted: #edf3f3;
+  --muted-foreground: #526568;
+  --accent: #d9f3ee;
+  --destructive: #b42438;
+  --border: #d8e3e3;
+  --input: #a4b6b8;
+  --radius: 0.75rem;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --background: #101819;
+    --foreground: #edf7f6;
+    --card: #192526;
+    --primary: #75e0d1;
+    --primary-foreground: #092523;
+    --muted: #273536;
+    --muted-foreground: #afc4c3;
+    --accent: #194440;
+    --destructive: #ff9aab;
+    --border: #334547;
+    --input: #607778;
+  }
+}
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--primary);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-destructive: var(--destructive);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--primary);
+  --radius-lg: var(--radius);
+}
+@layer base {
+  * {
+    border-color: var(--border);
+  }
+  body {
+    @apply bg-background text-foreground font-sans;
+    overscroll-behavior: none;
+    overflow-wrap: anywhere;
+  }
+  #root {
+    min-height: 100dvh;
+    display: flex;
+    padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom)
+      env(safe-area-inset-left);
+  }
+  #root:has(> .app-shell) {
+    height: 100dvh;
+  }
+  :focus-visible {
+    outline: 2px solid var(--primary);
+    outline-offset: 2px;
+  }
+  button:enabled,
+  select {
+    cursor: pointer;
+  }
+  button:disabled {
+    opacity: 0.55;
+  }
+  input,
+  textarea,
+  select {
+    font-size: 16px;
+  }
+  svg {
+    flex-shrink: 0;
+  }
+}
