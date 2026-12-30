@@ -46,7 +46,7 @@
 |---|---|---|
 | Monorepo | npm workspaces：`apps/server`、`apps/web`、`packages/shared` | 统一 `npm run build / typecheck / test` |
 | 服务端 | Node.js 22 LTS + TypeScript + Fastify 5 + `ws` + `better-sqlite3` | 单进程单容器；SQLite WAL 模式；`hash-wasm` 实现 Argon2id（避免原生编译问题，便于多架构镜像） |
-| 前端 | React 19 + Vite 7 + TypeScript | 纯 SPA，静态资源由同一服务端进程提供；不使用外部 CDN/字体/遥测 |
+| 前端 | React 19 + Vite 7 + TypeScript + **Tailwind CSS v4** + **限额 shadcn/ui**（Radix 原语 + 本地拷贝少量基础组件） | 纯 SPA，静态资源由同一服务端进程提供；**移动端与桌面端同等重要（双端适配）**：移动端 safe-area/100dvh/44px 触控目标/底部导航与全屏查看器 + 桌面端侧栏/双栏布局/键盘与右键菜单等各自打磨；不使用外部 CDN/字体/图标远程资源（图标用 `lucide-react` 本地打包），不使用任何遥测 |
 | 消息 E2EE | `@matrix-org/olm`（WASM） | 私聊用 Olm（X3DH + Double Ratchet），群聊用 Megolm（OutboundGroupSession/InboundGroupSession），群会话密钥经 Olm 1:1 分发；SAS 安全码核验设备；只在浏览器端调用 |
 | 附件加密 | `libsodium-wrappers-sumo`（XChaCha20-Poly1305） | 客户端分块加密；缩略图同样加密 |
 | 本地存储 | IndexedDB（`idb`） | 仅存本设备数据；退出登录可清除 |
@@ -172,12 +172,13 @@ docker run -d --name sepril --restart unless-stopped -p 8443:8443 -v sepril-data
 - 验收：vitest 集成测试全部通过（群创建/加人/移除/退群/owner 转移/上限、非成员 404、会话密钥只发给当前成员设备、群消息密文仅成员可取、群阅后即焚共享计时与宽限删除、群撤回与过期级联删除附件、群事件广播）；`npm run lint/typecheck/test/build` 通过。
 - 重试上限：3 次。
 
-### 阶段 2：Web 客户端与端到端加密（开发，拆 2a / 2a-g / 2b / 2c 派发）
+### 阶段 2：Web 客户端与端到端加密（开发，拆 2a / 2a-g / 2b-1 / 2b-2 / 2c 派发）
 - 2a：加密内核与数据层——Olm 客户端封装（账号/one-time keys/会话建立/加解密/SAS 安全码）、附件分块加密/解密与缩略图加密、IndexedDB 存储层、API/WS 客户端；对应 vitest（Node 侧可直接测 Olm 与分块加解密）。
 - 2a-g：群聊加密内核——Megolm 出站/入站群会话封装、群会话密钥经 Olm 1:1 分发（按 `/api/groups/:id` 成员设备生成信封）、成员变更轮换（新成员/被移除成员/退群触发）、入站会话持久化与解密、群消息载荷类型、群聊测试（三端群聊往返、加入前消息不可解、移除后新会话不可解、多发件设备互解）。
-- 2b：界面与隐私功能（群聊为主）——初始化/登录/邀请注册页、群聊列表与群聊页（首要入口）、建群/加人/移除/退群/改群名、群消息文字/图片/视频发送（上传进度、视频播放）、阅后即焚占位与查看浮层/倒计时、保留策略设置（全局/群聊/单条）、撤回、安全码核验与设备管理、密钥变更提示、退出清除本地数据、响应式移动端布局、PWA 清单、严格 CSP 下正常运行；1:1 私聊页复用同一聊天组件。
+- 2b-1：UI 基础与账号流程——接入 **Tailwind CSS v4 + 限额 shadcn/ui**（组件以本地源码拷贝，Radix 原语，图标 `lucide-react`，系统字体栈，无外链资源）；设计 Token 与深浅色；**移动端与桌面端同等重要**：移动端（安全区 `env(safe-area-inset-*)`、`100dvh`、底部导航、触控目标 ≥44px、输入框字号 ≥16px 防缩放）与桌面端（侧栏、更宽的居中内容区、鼠标悬停/键盘可达性）都需完整设计；管理员初始化、登录、邀请注册页；登录后设备引导（创建 Olm 账号、上传 identityKey/one-time keys、本地保存设备身份）；设置页（设备列表与吊销、全局保留偏好、退出登录并清除本地数据）；PWA manifest 与图标；不实现群聊/私聊页面（留给 2b-2）。
+- 2b-2：群聊为主聊天 UI 与 1:1 私聊——群聊列表（默认首页）与群聊页、建群/加人/移除/退群/改群名、群成员与设备、群消息文字/图片/视频（上传进度、视频播放、客户端图片压缩生成缩略图）、阅后即焚占位与查看浮层/倒计时、保留策略设置（全局/群聊/单条）、撤回、安全码（SAS）核验与密钥变更提示、1:1 私聊页复用同一聊天组件；移动端（单栏切换/底部输入栏/安全区/长按菜单/全屏图片视频查看）与桌面端（左右双栏/右键或悬浮菜单/快捷键/拖拽上传）同等打磨。
 - 2c：1:1 私聊与群聊联调修正（如前端构建/联调遗留问题），确保两条链路都可用。
-- 验收：`npm run build` 成功；加密内核单测通过（Olm 双端往返/乱序/重放/安全码一致、分组附件加解密与篡改检测、Megolm 群聊三端往返、成员变更轮换/加入前消息不可解）；浏览器（Playwright 可用时）或本地脚本验证：多用户注册→建群→群聊收发生效；不可用浏览器自动化时以 API+加密内核集成测试替代并在报告中说明。
+- 验收：`npm run build` 成功；加密内核单测通过（Olm 双端往返/乱序/重放/安全码一致、分块附件加解密与篡改检测、Megolm 群聊三端往返、成员变更轮换/加入前消息不可解）；浏览器（Playwright 可用时）或本地脚本验证：多用户注册→建群→群聊收发生效（含移动端视口检查）；不可用浏览器自动化时以 API+加密内核集成测试替代并在报告中说明。
 - 重试上限：3 次。
 
 ### 阶段 3：Docker 与 CI/CD（开发）
@@ -223,8 +224,11 @@ docker run -d --name sepril --restart unless-stopped -p 8443:8443 -v sepril-data
 | #29 | 阶段 4 前置：黑盒测试与 Docker 冒烟脚本 | open_code | K3.2 Flash (vti-20) | 按约定 |
 | #30 | 文档初稿（README/ARCHITECTURE/SECURITY/DEPLOY/USAGE/CHANGELOG） | deepseek | 文档（旧分工） | 分工调整前派发且已完成；后续文档修订改由 K3.2 Flash (vti-20) |
 | #31 | 阶段 2a Web 加密内核与数据层 | open_code | VTI Astra (vti-19) | 首次派发用了默认模型 vti-20，已由用户在界面切换为 vti-19（继续当前工作） |
-| 待派发 | 阶段 1b 群聊服务端扩展 | open_code | VTI Astra (vti-19) | 依赖 #26 完成（避免同时改 apps/server 与 packages/shared） |
-| 待派发 | 阶段 2a-g 群聊加密内核（Megolm） | open_code | VTI Astra (vti-19) | 依赖 #31 完成（避免同时改 apps/web/src/core） |
+| #34 | 阶段 1b 群聊服务端扩展 | open_code | VTI Astra (vti-19) | 已完成并验收推送：服务端 20 项测试 + 黑盒 01–09 全过 |
+| #35 | 阶段 2a-g 群聊加密内核（Megolm） | open_code | VTI Astra (vti-19) | 已完成并验收推送：core 17 项测试通过 |
+| #36 / #41 | 阶段 3 Docker 与 CI/CD + 代理复验 | open_code | VTI Astra (vti-19) / K3.2 Flash (vti-20) | 配置已落盘但镜像构建被本机环境阻塞：Kiri 代理可拉取基础镜像，但 `kiri-build` BuildKit 解析 Docker Hub 元数据超时且容器无法访问 `host.docker.internal:7890`（ECONNREFUSED）；暂不提交，待 Kiri 守护进程/BuildKit 代理可用后复验 |
+| #37 | 阶段 2b-1 UI 基础与账号流程（Tailwind CSS v4 + 限额 shadcn/ui，移动端与桌面端同等重要） | open_code | VTI Astra (vti-19) | 运行中（收尾）：页面与入口已写完，正在做布局冒烟 |
+| #42 | 阶段 2b-2 群聊为主的聊天 UI 与 1:1 私聊 | open_code | VTI Astra (vti-19) | 运行中：范围 `apps/web/src/features/chat/**`，完成后由主 agent 接入 Shell |
 | 待派发 | 群聊黑盒测试扩展（`tests/blackbox/09-groups.mjs`） | open_code | K3.2 Flash (vti-20) | 已冻结 `docs/CONTRACT.md` 第 9 节，可先行编写 |
 | 待派发 | 文档按“群聊为主”更新（README、ARCHITECTURE、SECURITY、DEPLOY、USAGE、CHANGELOG） | open_code | K3.2 Flash (vti-20) | 可先行更新，阶段 5 再对照实现核对 |
 
