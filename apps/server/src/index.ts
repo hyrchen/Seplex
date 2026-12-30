@@ -1,18 +1,1359 @@
 import { pathToFileURL } from 'node:url';
-import Fastify, { type FastifyInstance } from 'fastify';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
+import fastifyCookie from '@fastify/cookie';
+import fastifyRateLimit from '@fastify/rate-limit';
+import fastifyStatic from '@fastify/static';
+import { argon2id, argon2Verify } from 'hash-wasm';
+import type { z } from 'zod';
+import {
+  API_ERROR_CODES,
+  CLIENT_HEADER,
+  CLIENT_HEADER_VALUE,
+  DEVICE_HEADER,
+  INVITE_DEFAULT_EXPIRES_SECONDS,
+  INVITE_MAX_EXPIRES_SECONDS,
+  ONE_TIME_KEYS_POOL_MAX,
+  RETENTION_MAX_DURATION_SECONDS,
+  SESSION_COOKIE_NAME,
+  WS_EVENTS,
+  burnPolicySchema,
+  claimKeysRequestSchema,
+  createDeviceRequestSchema,
+  createInviteRequestSchema,
+  createMessageRequestSchema,
+  historyQuerySchema,
+  loginRequestSchema,
+  registerRequestSchema,
+  replenishOneTimeKeysRequestSchema,
+  retentionPolicySchema,
+  setupAdminRequestSchema,
+  type BurnPolicy,
+  type MessageMeta,
+  type RetentionPolicy,
+} from '@sepril/shared';
+import { loadConfig, type ServerConfig } from './config.js';
+import { openDatabase, type Db, type MessageRow } from './db.js';
+import { AppError, errorPayload } from './errors.js';
+import { writeAccessLog, type LogSink } from './logger.js';
+import { ensureTlsMaterial } from './tls.js';
+import { createWsHub, type WsHub } from './ws.js';
 
-// 阶段 0 最小占位服务：仅提供 /healthz，后续阶段 1 扩展
-export function buildApp(): FastifyInstance {
-  const app = Fastify({ logger: false });
+const INVITE_DEFAULT = INVITE_DEFAULT_EXPIRES_SECONDS;
+const INVITE_MAX = INVITE_MAX_EXPIRES_SECONDS;
+const VIEW_ONCE_FALLBACK_MS = 1800_000;
+const ORPHAN_ATTACHMENT_MS = 24 * 3600 * 1000;
+
+export interface BuildAppOptions {
+  env?: NodeJS.ProcessEnv;
+  config?: Partial<ServerConfig>;
+  logStream?: LogSink;
+  stdout?: (line: string) => void;
+  clock?: () => number;
+  enableSweep?: boolean;
+}
+
+interface UserRow {
+  id: string;
+  username: string;
+  password_hash: string;
+  role: 'admin' | 'user';
+  created_at: string;
+}
+
+interface DeviceRow {
+  id: string;
+  user_id: string;
+  name: string;
+  identity_key: string;
+  created_at: string;
+  last_seen_at: string;
+}
+
+function sha256Hex(input: string): string {
+  return crypto.createHash('sha256').update(input).digest('hex');
+}
+
+function randomToken(bytes = 32): string {
+  return crypto.randomBytes(bytes).toString('base64url');
+}
+
+async function hashPassword(password: string): Promise<string> {
+  const salt = crypto.randomBytes(16);
+  return argon2id({
+    password,
+    salt,
+    parallelism: 1,
+    iterations: 2,
+    memorySize: 19456,
+    hashLength: 32,
+    outputType: 'encoded',
+  });
+}
+
+function parseBody<S extends z.ZodTypeAny>(schema: S, body: unknown): z.infer<S> {
+  const res = schema.safeParse(body);
+  if (!res.success) {
+    throw new AppError(400, API_ERROR_CODES.VALIDATION_ERROR, '请求参数不合法');
+  }
+  return res.data as z.infer<S>;
+}
+
+function toIso(ms: number): string {
+  return new Date(ms).toISOString();
+}
+
+function rowToBurn(row: MessageRow): BurnPolicy {
+  if (row.burn_mode === 'seconds') return { mode: 'seconds', seconds: row.burn_seconds ?? 1 };
+  if (row.burn_mode === 'view_once') return { mode: 'view_once' };
+  return { mode: 'off' };
+}
+
+function rowToRetention(row: MessageRow): RetentionPolicy {
+  if (row.retention_mode === 'duration') {
+    return { mode: 'duration', seconds: row.retention_seconds ?? 60 };
+  }
+  if (row.retention_mode === 'at') {
+    return { mode: 'at', at: row.retention_at ?? row.created_at };
+  }
+  return { mode: 'forever' };
+}
+
+export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyInstance> {
+  const envConfig = loadConfig(options.env ?? process.env);
+  const config: ServerConfig = { ...envConfig, ...options.config };
+  fs.mkdirSync(config.dataDir, { recursive: true, mode: 0o700 });
+  const blobsDir = path.join(config.dataDir, 'blobs');
+  fs.mkdirSync(blobsDir, { recursive: true, mode: 0o700 });
+
+  const nowMs = () => (options.clock ? options.clock() : Date.now());
+  const stdout = options.stdout ?? ((line: string) => process.stdout.write(`${line}\n`));
+  const db: Db = openDatabase(config.dataDir);
+
+  const setupTokenPath = path.join(config.dataDir, 'setup-token.txt');
+  let bootstrapToken: string | null = null;
+  const hasAdmin = () =>
+    Boolean(db.prepare("SELECT 1 FROM users WHERE role = 'admin' LIMIT 1").get());
+
+  if (!hasAdmin()) {
+    // 若已有持久化 token 文件且尚未初始化，可继续复用或重新生成；首次启动生成并打印一次
+    const metaPrinted = db
+      .prepare("SELECT value FROM meta WHERE key = 'bootstrap_token_printed'")
+      .get() as { value: string } | undefined;
+    if (fs.existsSync(setupTokenPath) && metaPrinted?.value === '1') {
+      bootstrapToken = fs.readFileSync(setupTokenPath, 'utf8').trim();
+      if (!/^[A-Za-z0-9_-]{43}$/.test(bootstrapToken)) throw new Error('初始化凭证文件损坏');
+    } else {
+      bootstrapToken = randomToken(32);
+      fs.writeFileSync(setupTokenPath, bootstrapToken, { mode: 0o600 });
+      db.prepare(
+        "INSERT OR REPLACE INTO meta(key, value) VALUES ('bootstrap_token_printed', '1')",
+      ).run();
+      stdout(`Setup token: ${bootstrapToken}`);
+    }
+  } else if (fs.existsSync(setupTokenPath)) {
+    fs.rmSync(setupTokenPath, { force: true });
+  }
+
+  let tlsMaterial: { cert: string; key: string } | null = null;
+  if (config.tls) tlsMaterial = await ensureTlsMaterial(config.dataDir);
+
+  const baseOpts = {
+    logger: false as const,
+    trustProxy: config.trustProxy,
+    forceCloseConnections: true,
+    bodyLimit: 34 * 1024 * 1024,
+  };
+  const app: FastifyInstance = tlsMaterial
+    ? Fastify({ ...baseOpts, https: { ...tlsMaterial, minVersion: 'TLSv1.3' } })
+    : Fastify(baseOpts);
+
+  await app.register(fastifyCookie);
+  // 附件上传直接透传原始流给处理器，边接收边写入磁盘
+  app.addContentTypeParser('application/octet-stream', (_req, payload, done) => {
+    done(null, payload);
+  });
+
+  // 安全响应头
+  app.addHook('onSend', async (_req, reply, payload) => {
+    reply.header(
+      'Content-Security-Policy',
+      "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' ws: wss:; font-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'",
+    );
+    reply.header('X-Content-Type-Options', 'nosniff');
+    reply.header('X-Frame-Options', 'DENY');
+    reply.header('Referrer-Policy', 'no-referrer');
+    reply.header('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    if (config.tls)
+      reply.header('Strict-Transport-Security', 'max-age=63072000; includeSubDomains');
+    return payload;
+  });
+
+  // 脱敏请求日志（不记录 body/query/cookie/authorization）
+  const requestStart = new WeakMap<FastifyRequest, number>();
+  app.addHook('onRequest', async (req) => {
+    requestStart.set(req, performance.now());
+  });
+  app.addHook('onResponse', async (req, reply) => {
+    const sink = options.logStream ?? process.stdout;
+    const start = requestStart.get(req) ?? performance.now();
+    const statusCode = reply.statusCode;
+    const errCategory = (reply as unknown as { __errorCategory?: string }).__errorCategory;
+    writeAccessLog(sink, {
+      method: req.method,
+      url: req.url,
+      statusCode,
+      durationMs: performance.now() - start,
+      errorCategory: errCategory,
+    });
+  });
+
+  // 非 GET 请求 CSRF 自定义头校验
+  app.addHook('onRequest', async (req) => {
+    if (req.method === 'GET') return;
+    if (req.headers[CLIENT_HEADER] !== CLIENT_HEADER_VALUE) {
+      throw new AppError(403, API_ERROR_CODES.CSRF_REJECTED, '缺少合法的客户端请求头');
+    }
+  });
+
+  // 限流（在 CSRF 钩子之后注册，使未带头的请求优先返回 403）
+  await app.register(fastifyRateLimit, {
+    global: true,
+    max: config.rateLimitGeneral,
+    timeWindow: config.rateLimitWindowMs,
+    keyGenerator: (req) => req.ip,
+    errorResponseBuilder: () =>
+      new AppError(429, API_ERROR_CODES.RATE_LIMITED, '请求过于频繁，请稍后再试'),
+  });
+
+  // 通用错误响应与未知 /api 路由
+  app.setErrorHandler((err: unknown, req, reply) => {
+    const statusCode = (err as { statusCode?: number }).statusCode;
+    if (err instanceof AppError) {
+      (reply as unknown as { __errorCategory?: string }).__errorCategory = err.code;
+      reply.code(err.statusCode).send(errorPayload(err.code, err.message));
+      return;
+    }
+    if (statusCode === 429 || (err as { code?: string })?.code === 'FST_ERR_RATE_LIMIT') {
+      (reply as unknown as { __errorCategory?: string }).__errorCategory =
+        API_ERROR_CODES.RATE_LIMITED;
+      reply.code(429).send(errorPayload(API_ERROR_CODES.RATE_LIMITED, '请求过于频繁，请稍后再试'));
+      return;
+    }
+    if (statusCode === 413 || (err as { code?: string })?.code === 'FST_ERR_BODY_LIMIT') {
+      (reply as unknown as { __errorCategory?: string }).__errorCategory =
+        API_ERROR_CODES.PAYLOAD_TOO_LARGE;
+      reply.code(413).send(errorPayload(API_ERROR_CODES.PAYLOAD_TOO_LARGE, '上传内容超过大小上限'));
+      return;
+    }
+    if (err && typeof err === 'object' && 'validation' in err) {
+      (reply as unknown as { __errorCategory?: string }).__errorCategory =
+        API_ERROR_CODES.VALIDATION_ERROR;
+      reply.code(400).send(errorPayload(API_ERROR_CODES.VALIDATION_ERROR, '请求参数不合法'));
+      return;
+    }
+    if (statusCode && statusCode >= 400 && statusCode < 500) {
+      reply
+        .code(statusCode)
+        .send(errorPayload(API_ERROR_CODES.VALIDATION_ERROR, '请求格式错误或不支持的内容类型'));
+      return;
+    }
+    (reply as unknown as { __errorCategory?: string }).__errorCategory =
+      API_ERROR_CODES.INTERNAL_ERROR;
+    reply.code(500).send(errorPayload(API_ERROR_CODES.INTERNAL_ERROR, '服务器内部错误'));
+  });
+
+  app.setNotFoundHandler((req, reply) => {
+    if (req.url.startsWith('/api') || req.url.startsWith('/ws')) {
+      reply.code(404).send(errorPayload(API_ERROR_CODES.NOT_FOUND, '接口不存在'));
+      return;
+    }
+    if (
+      req.method === 'GET' &&
+      config.webDir &&
+      fs.existsSync(path.join(config.webDir, 'index.html'))
+    ) {
+      reply.header('Cache-Control', 'no-cache');
+      reply.type('text/html; charset=utf-8');
+      reply.send(fs.createReadStream(path.join(config.webDir, 'index.html')));
+      return;
+    }
+    reply.code(404).send(errorPayload(API_ERROR_CODES.NOT_FOUND, '资源不存在'));
+  });
+
+  // ---------- 会话与用户辅助 ----------
+  const getSession = (req: FastifyRequest): { user: UserRow; sessionId: string } | null => {
+    const token = req.cookies[SESSION_COOKIE_NAME];
+    if (!token) return null;
+    const tokenHash = sha256Hex(token);
+    const nowIso = toIso(nowMs());
+    db.prepare('DELETE FROM sessions WHERE expires_at <= ?').run(nowIso);
+    const row = db
+      .prepare(
+        `SELECT u.*, s.id AS session_id FROM sessions s JOIN users u ON u.id = s.user_id
+         WHERE s.token_hash = ? AND s.expires_at > ?`,
+      )
+      .get(tokenHash, nowIso) as (UserRow & { session_id: string }) | undefined;
+    if (!row) return null;
+    return {
+      user: {
+        id: row.id,
+        username: row.username,
+        password_hash: row.password_hash,
+        role: row.role,
+        created_at: row.created_at,
+      },
+      sessionId: row.session_id,
+    };
+  };
+
+  const publicUser = (u: { id: string; username: string; role: string }) => ({
+    id: u.id,
+    username: u.username,
+    role: u.role,
+  });
+
+  const requireUser = (req: FastifyRequest): UserRow => {
+    const s = getSession(req);
+    if (!s) throw new AppError(401, API_ERROR_CODES.UNAUTHORIZED, '请先登录');
+    return s.user;
+  };
+
+  const requireAdmin = (req: FastifyRequest): UserRow => {
+    const u = requireUser(req);
+    if (u.role !== 'admin')
+      throw new AppError(403, API_ERROR_CODES.FORBIDDEN, '仅管理员可执行此操作');
+    return u;
+  };
+
+  const requireDevice = (user: UserRow, req: FastifyRequest): string => {
+    const headerVal = req.headers[DEVICE_HEADER];
+    const deviceId = typeof headerVal === 'string' ? headerVal : '';
+    if (!deviceId) {
+      throw new AppError(403, API_ERROR_CODES.DEVICE_MISMATCH, '缺少当前用户设备标识');
+    }
+    const row = db
+      .prepare('SELECT id FROM devices WHERE id = ? AND user_id = ?')
+      .get(deviceId, user.id);
+    if (!row) throw new AppError(403, API_ERROR_CODES.DEVICE_MISMATCH, '设备不属于当前用户');
+    return deviceId;
+  };
+
+  const createSession = (userId: string, reply: FastifyReply) => {
+    const token = randomToken(32);
+    const id = crypto.randomUUID();
+    const created = nowMs();
+    const expires = created + config.sessionDays * 24 * 3600 * 1000;
+    db.prepare(
+      'INSERT INTO sessions(id, user_id, token_hash, created_at, expires_at) VALUES (?, ?, ?, ?, ?)',
+    ).run(id, userId, sha256Hex(token), toIso(created), toIso(expires));
+    reply.setCookie(SESSION_COOKIE_NAME, token, {
+      httpOnly: true,
+      secure: true,
+      sameSite: 'strict',
+      path: '/',
+      expires: new Date(expires),
+    });
+  };
+
+  const clearSession = (req: FastifyRequest, reply: FastifyReply) => {
+    const token = req.cookies[SESSION_COOKIE_NAME];
+    if (token) db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(sha256Hex(token));
+    if (token) hub.disconnect(sha256Hex(token));
+    reply.clearCookie(SESSION_COOKIE_NAME, {
+      path: '/',
+      secure: true,
+      httpOnly: true,
+      sameSite: 'strict',
+    });
+  };
+
+  // ---------- WebSocket ----------
+  const hub: WsHub = createWsHub({
+    db,
+    now: () => toIso(nowMs()),
+    parseCookies: (header) => app.parseCookie(header),
+    hashToken: sha256Hex,
+  });
+
+  app.server.on('upgrade', hub.handleUpgrade);
+
+  const touchDeviceByHeader = (req: FastifyRequest, user: UserRow) => {
+    const did = req.headers[DEVICE_HEADER];
+    if (typeof did === 'string' && did) {
+      db.prepare('UPDATE devices SET last_seen_at = ? WHERE id = ? AND user_id = ?').run(
+        toIso(nowMs()),
+        did,
+        user.id,
+      );
+    }
+  };
+
+  // ---------- 附件与消息清理 ----------
+  const unlinkBlob = (id: string) => {
+    const file = path.join(blobsDir, path.basename(id));
+    fs.rmSync(file, { force: true });
+  };
+
+  const deleteAttachmentsForMessage = (messageId: string) => {
+    const ids = db
+      .prepare(
+        `SELECT id FROM attachments WHERE message_id = ?
+         UNION
+         SELECT attachment_id AS id FROM message_attachments WHERE message_id = ?`,
+      )
+      .all(messageId, messageId) as Array<{ id: string }>;
+    const tx = db.transaction(() => {
+      for (const { id } of ids) {
+        db.prepare('DELETE FROM attachments WHERE id = ?').run(id);
+      }
+    });
+    tx();
+    for (const { id } of ids) unlinkBlob(id);
+  };
+
+  const isMessageExpired = (row: MessageRow, now: number): boolean => {
+    if (row.expires_at && new Date(row.expires_at).getTime() <= now) return true;
+    if (!row.revealed_at) return false;
+    const revealedMs = new Date(row.revealed_at).getTime();
+    if (row.burn_mode === 'seconds') {
+      const secs = row.burn_seconds ?? 0;
+      return revealedMs + secs * 1000 + config.burnGraceSeconds * 1000 <= now;
+    }
+    if (row.burn_mode === 'view_once') {
+      return revealedMs + VIEW_ONCE_FALLBACK_MS <= now;
+    }
+    return false;
+  };
+
+  const sweepExpired = (now = nowMs()): number => {
+    db.prepare('DELETE FROM sessions WHERE expires_at <= ?').run(toIso(now));
+    const rows = db
+      .prepare(
+        `SELECT * FROM messages WHERE expires_at <= ? OR
+       (burn_mode='view_once' AND revealed_at <= ?) OR
+       (burn_mode='seconds' AND revealed_at <= ?)`,
+      )
+      .all(
+        toIso(now),
+        toIso(now - VIEW_ONCE_FALLBACK_MS),
+        toIso(now - config.burnGraceSeconds * 1000),
+      ) as MessageRow[];
+    let expiredCount = 0;
+    for (const row of rows) {
+      if (!isMessageExpired(row, now)) continue;
+      const payload = {
+        id: row.id,
+        messageId: row.id,
+        senderId: row.sender_id,
+        recipientId: row.recipient_id,
+      };
+      const tx = db.transaction(() => {
+        deleteAttachmentsForMessage(row.id);
+        db.prepare('DELETE FROM messages WHERE id = ?').run(row.id);
+      });
+      tx();
+      hub.sendToUser(row.sender_id, WS_EVENTS.MESSAGE_EXPIRED, payload);
+      hub.sendToUser(row.recipient_id, WS_EVENTS.MESSAGE_EXPIRED, payload);
+      expiredCount += 1;
+    }
+    // 孤儿附件（未绑定消息）超过 24 小时清理
+    const cutoff = new Date(now - ORPHAN_ATTACHMENT_MS).toISOString();
+    const orphans = db
+      .prepare('SELECT id FROM attachments WHERE message_id IS NULL AND created_at <= ?')
+      .all(cutoff) as Array<{ id: string }>;
+    for (const { id } of orphans) {
+      unlinkBlob(id);
+      db.prepare('DELETE FROM attachments WHERE id = ? AND message_id IS NULL').run(id);
+    }
+    return expiredCount;
+  };
+
+  const messageMeta = (row: MessageRow, hasAttachments?: boolean): MessageMeta => {
+    const att =
+      hasAttachments ??
+      Boolean(db.prepare('SELECT 1 FROM attachments WHERE message_id = ? LIMIT 1').get(row.id));
+    return {
+      id: row.id,
+      senderId: row.sender_id,
+      senderDeviceId: row.sender_device_id,
+      recipientId: row.recipient_id,
+      createdAt: row.created_at,
+      expiresAt: row.expires_at,
+      burn: rowToBurn(row),
+      retention: rowToRetention(row),
+      status: row.status,
+      revealedAt: row.revealed_at,
+      recalledAt: row.recalled_at,
+      destroyedAt: row.destroyed_at,
+      hasAttachments: att,
+    };
+  };
+
+  // ---------- 健康检查 ----------
   app.get('/healthz', async () => ({ status: 'ok' }));
+
+  // ---------- 初始化、认证、邀请 ----------
+  app.post(
+    '/api/setup/admin',
+    {
+      config: { rateLimit: { max: config.rateLimitStrict, timeWindow: config.rateLimitWindowMs } },
+    },
+    async (req, reply) => {
+      if (hasAdmin() || !bootstrapToken) {
+        throw new AppError(409, API_ERROR_CODES.SETUP_COMPLETED, '管理员已完成初始化');
+      }
+      const body = parseBody(setupAdminRequestSchema, req.body);
+      const tokenBuf = Buffer.from(body.token);
+      const expectBuf = Buffer.from(bootstrapToken);
+      if (tokenBuf.length !== expectBuf.length || !crypto.timingSafeEqual(tokenBuf, expectBuf)) {
+        throw new AppError(403, API_ERROR_CODES.SETUP_TOKEN_INVALID, '初始化凭证不正确');
+      }
+      const passwordHash = await hashPassword(body.password);
+      const id = crypto.randomUUID();
+      const createdAt = toIso(nowMs());
+      const tx = db.transaction(() => {
+        if (hasAdmin())
+          throw new AppError(409, API_ERROR_CODES.SETUP_COMPLETED, '管理员已完成初始化');
+        db.prepare(
+          "INSERT INTO users(id, username, password_hash, role, created_at) VALUES (?, ?, ?, 'admin', ?)",
+        ).run(id, body.username, passwordHash, createdAt);
+        db.prepare('DELETE FROM meta WHERE key = ?').run('bootstrap_token_printed');
+      });
+      tx();
+      bootstrapToken = null;
+      fs.rmSync(setupTokenPath, { force: true });
+      createSession(id, reply);
+      reply.code(201);
+      return { user: { id, username: body.username, role: 'admin' } };
+    },
+  );
+
+  app.post(
+    '/api/auth/login',
+    {
+      config: { rateLimit: { max: config.rateLimitStrict, timeWindow: config.rateLimitWindowMs } },
+    },
+    async (req, reply) => {
+      const body = parseBody(loginRequestSchema, req.body);
+      const row = db.prepare('SELECT * FROM users WHERE username = ?').get(body.username) as
+        UserRow | undefined;
+      let valid = false;
+      if (row) {
+        try {
+          valid = await argon2Verify({ password: body.password, hash: row.password_hash });
+        } catch {
+          valid = false;
+        }
+      } else {
+        // 用户不存在时也执行一次哈希，降低时序侧信道差异
+        await hashPassword(body.password);
+      }
+      if (!row || !valid) {
+        throw new AppError(401, API_ERROR_CODES.INVALID_CREDENTIALS, '用户名或密码错误');
+      }
+      createSession(row.id, reply);
+      return { user: publicUser(row) };
+    },
+  );
+
+  app.post('/api/auth/logout', async (req, reply) => {
+    requireUser(req);
+    clearSession(req, reply);
+    reply.code(204).send();
+  });
+
+  app.get('/api/auth/me', async (req) => {
+    const user = requireUser(req);
+    touchDeviceByHeader(req, user);
+    return { user: publicUser(user) };
+  });
+
+  app.post(
+    '/api/auth/register',
+    {
+      config: { rateLimit: { max: config.rateLimitStrict, timeWindow: config.rateLimitWindowMs } },
+    },
+    async (req, reply) => {
+      const body = parseBody(registerRequestSchema, req.body);
+      const passwordHash = await hashPassword(body.password);
+      const id = crypto.randomUUID();
+      const createdAt = toIso(nowMs());
+      const nowIso = toIso(nowMs());
+      const tx = db.transaction(() => {
+        const invite = db.prepare('SELECT * FROM invites WHERE code = ?').get(body.inviteCode) as
+          | { id: string; expires_at: string; used_at: string | null; revoked_at: string | null }
+          | undefined;
+        if (!invite || invite.used_at || invite.revoked_at || invite.expires_at <= nowIso) {
+          throw new AppError(400, API_ERROR_CODES.INVITE_INVALID, '邀请码无效、已使用或已过期');
+        }
+        const exists = db.prepare('SELECT 1 FROM users WHERE username = ?').get(body.username);
+        if (exists) throw new AppError(409, API_ERROR_CODES.USERNAME_TAKEN, '用户名已存在');
+        const claimed = db
+          .prepare(
+            'UPDATE invites SET used_at = ?, used_by = ? WHERE id = ? AND used_at IS NULL AND revoked_at IS NULL',
+          )
+          .run(nowIso, id, invite.id);
+        if (claimed.changes !== 1) {
+          throw new AppError(400, API_ERROR_CODES.INVITE_INVALID, '邀请码已被使用');
+        }
+        db.prepare(
+          "INSERT INTO users(id, username, password_hash, role, created_at) VALUES (?, ?, ?, 'user', ?)",
+        ).run(id, body.username, passwordHash, createdAt);
+      });
+      try {
+        tx();
+      } catch (err) {
+        if (err instanceof AppError) throw err;
+        if ((err as { code?: string }).code === 'SQLITE_CONSTRAINT_UNIQUE') {
+          throw new AppError(409, API_ERROR_CODES.USERNAME_TAKEN, '用户名已存在');
+        }
+        throw err;
+      }
+      createSession(id, reply);
+      reply.code(201);
+      return { user: { id, username: body.username, role: 'user' } };
+    },
+  );
+
+  app.post(
+    '/api/invites',
+    {
+      config: { rateLimit: { max: config.rateLimitGeneral, timeWindow: config.rateLimitWindowMs } },
+    },
+    async (req, reply) => {
+      const admin = requireAdmin(req);
+      const body = parseBody(createInviteRequestSchema, req.body ?? {});
+      const expiresIn = body.expiresInSeconds ?? INVITE_DEFAULT;
+      if (!Number.isInteger(expiresIn) || expiresIn <= 0 || expiresIn > INVITE_MAX) {
+        throw new AppError(400, API_ERROR_CODES.VALIDATION_ERROR, '邀请有效期超出允许范围');
+      }
+      const id = crypto.randomUUID();
+      const code = randomToken(24);
+      const createdAt = toIso(nowMs());
+      const expiresAt = toIso(nowMs() + expiresIn * 1000);
+      db.prepare(
+        'INSERT INTO invites(id, code, created_by, expires_at, created_at) VALUES (?, ?, ?, ?, ?)',
+      ).run(id, code, admin.id, expiresAt, createdAt);
+      reply.code(201);
+      return { invite: { id, code, expiresAt, createdAt } };
+    },
+  );
+
+  app.get('/api/invites', async (req) => {
+    requireAdmin(req);
+    const rows = db
+      .prepare(
+        'SELECT id, code, expires_at, used_at, used_by, created_at, revoked_at FROM invites ORDER BY created_at DESC',
+      )
+      .all() as Array<{
+      id: string;
+      code: string;
+      expires_at: string;
+      used_at: string | null;
+      used_by: string | null;
+      created_at: string;
+      revoked_at: string | null;
+    }>;
+    return {
+      invites: rows.map((r) => ({
+        id: r.id,
+        code: r.code,
+        expiresAt: r.expires_at,
+        usedAt: r.used_at,
+        usedBy: r.used_by,
+        createdAt: r.created_at,
+        revokedAt: r.revoked_at,
+      })),
+    };
+  });
+
+  app.delete<{ Params: { id: string } }>('/api/invites/:id', async (req, reply) => {
+    requireAdmin(req);
+    const inv = db.prepare('SELECT id, used_at FROM invites WHERE id = ?').get(req.params.id) as
+      { id: string; used_at: string | null } | undefined;
+    if (!inv) throw new AppError(404, API_ERROR_CODES.NOT_FOUND, '邀请码不存在');
+    db.prepare('UPDATE invites SET revoked_at = ? WHERE id = ? AND used_at IS NULL').run(
+      toIso(nowMs()),
+      req.params.id,
+    );
+    reply.code(204).send();
+  });
+
+  // ---------- 用户与设备 ----------
+  const devicePublic = (d: DeviceRow) => ({
+    id: d.id,
+    name: d.name,
+    identityKey: d.identity_key,
+    createdAt: d.created_at,
+    lastSeenAt: d.last_seen_at,
+  });
+
+  app.get('/api/users', async (req) => {
+    requireUser(req);
+    const users = db
+      .prepare('SELECT id, username, role FROM users ORDER BY created_at ASC')
+      .all() as Array<{
+      id: string;
+      username: string;
+      role: 'admin' | 'user';
+    }>;
+    const devStmt = db.prepare('SELECT * FROM devices WHERE user_id = ? ORDER BY created_at ASC');
+    return {
+      users: users.map((u) => ({
+        ...u,
+        devices: (devStmt.all(u.id) as DeviceRow[]).map(devicePublic),
+      })),
+    };
+  });
+
+  app.get('/api/devices', async (req) => {
+    const user = requireUser(req);
+    const rows = db
+      .prepare('SELECT * FROM devices WHERE user_id = ? ORDER BY created_at ASC')
+      .all(user.id) as DeviceRow[];
+    return { devices: rows.map(devicePublic) };
+  });
+
+  app.post(
+    '/api/devices',
+    {
+      config: { rateLimit: { max: config.rateLimitGeneral, timeWindow: config.rateLimitWindowMs } },
+    },
+    async (req, reply) => {
+      const user = requireUser(req);
+      const body = parseBody(createDeviceRequestSchema, req.body);
+      const id = crypto.randomUUID();
+      const createdAt = toIso(nowMs());
+      const insertKey = db.prepare(
+        'INSERT INTO one_time_keys(device_id, key_id, key) VALUES (?, ?, ?)',
+      );
+      const tx = db.transaction(() => {
+        db.prepare(
+          'INSERT INTO devices(id, user_id, name, identity_key, created_at, last_seen_at) VALUES (?, ?, ?, ?, ?, ?)',
+        ).run(id, user.id, body.name, body.identityKey, createdAt, createdAt);
+        for (const k of body.oneTimeKeys) insertKey.run(id, k.keyId, k.key);
+      });
+      tx();
+      hub.broadcastAll(WS_EVENTS.DEVICE_KEY_CHANGED, {
+        userId: user.id,
+        deviceId: id,
+        reason: 'device_added',
+      });
+      reply.code(201);
+      return {
+        device: { id, userId: user.id, name: body.name, identityKey: body.identityKey, createdAt },
+      };
+    },
+  );
+
+  app.post(
+    '/api/devices/keys/claim',
+    {
+      config: { rateLimit: { max: config.rateLimitGeneral, timeWindow: config.rateLimitWindowMs } },
+    },
+    async (req) => {
+      const user = requireUser(req);
+      const claimingDeviceId = requireDevice(user, req);
+      const body = parseBody(claimKeysRequestSchema, req.body);
+      const result: Array<{
+        id: string;
+        userId: string;
+        identityKey: string;
+        oneTimeKey: { keyId: string; key: string } | null;
+      }> = [];
+      const nowIso = toIso(nowMs());
+      const tx = db.transaction(() => {
+        for (const targetId of [...new Set(body.deviceIds)]) {
+          const dev = db
+            .prepare('SELECT id, user_id, identity_key FROM devices WHERE id = ? AND user_id = ?')
+            .get(targetId, body.userId) as
+            { id: string; user_id: string; identity_key: string } | undefined;
+          if (!dev) continue;
+          // 选择和标记在同一条语句内完成，已领取的密钥永不再次发放。
+          const otpk = db
+            .prepare(
+              `UPDATE one_time_keys SET claimed_at=?, claimed_by_device=?
+            WHERE rowid=(SELECT rowid FROM one_time_keys WHERE device_id=? AND claimed_at IS NULL LIMIT 1)
+            RETURNING key_id,key`,
+            )
+            .get(nowIso, claimingDeviceId, dev.id) as { key_id: string; key: string } | undefined;
+          result.push({
+            id: dev.id,
+            userId: dev.user_id,
+            identityKey: dev.identity_key,
+            oneTimeKey: otpk ? { keyId: otpk.key_id, key: otpk.key } : null,
+          });
+        }
+      });
+      tx();
+      return { devices: result };
+    },
+  );
+
+  app.post<{ Params: { id: string } }>(
+    '/api/devices/:id/one-time-keys',
+    {
+      config: { rateLimit: { max: config.rateLimitGeneral, timeWindow: config.rateLimitWindowMs } },
+    },
+    async (req) => {
+      const user = requireUser(req);
+      const dev = db
+        .prepare('SELECT id FROM devices WHERE id = ? AND user_id = ?')
+        .get(req.params.id, user.id);
+      if (!dev) throw new AppError(404, API_ERROR_CODES.NOT_FOUND, '设备不存在');
+      const body = parseBody(replenishOneTimeKeysRequestSchema, req.body);
+      const countRow = db
+        .prepare(
+          'SELECT COUNT(*) AS c FROM one_time_keys WHERE device_id = ? AND claimed_at IS NULL',
+        )
+        .get(req.params.id) as { c: number };
+      const remaining = Math.max(0, ONE_TIME_KEYS_POOL_MAX - countRow.c);
+      const toInsert = body.oneTimeKeys.slice(0, remaining);
+      const ins = db.prepare(
+        'INSERT OR IGNORE INTO one_time_keys(device_id, key_id, key) VALUES (?, ?, ?)',
+      );
+      const tx = db.transaction(() => {
+        for (const k of toInsert) ins.run(req.params.id, k.keyId, k.key);
+      });
+      tx();
+      const after = db
+        .prepare(
+          'SELECT COUNT(*) AS c FROM one_time_keys WHERE device_id = ? AND claimed_at IS NULL',
+        )
+        .get(req.params.id) as { c: number };
+      return { count: after.c };
+    },
+  );
+
+  app.delete<{ Params: { id: string } }>('/api/devices/:id', async (req, reply) => {
+    const user = requireUser(req);
+    const dev = db
+      .prepare('SELECT id FROM devices WHERE id = ? AND user_id = ?')
+      .get(req.params.id, user.id);
+    if (!dev) throw new AppError(404, API_ERROR_CODES.NOT_FOUND, '设备不存在');
+    db.prepare('DELETE FROM devices WHERE id = ?').run(req.params.id);
+    hub.broadcastAll(WS_EVENTS.DEVICE_KEY_CHANGED, {
+      userId: user.id,
+      deviceId: req.params.id,
+      reason: 'device_removed',
+    });
+    reply.code(204).send();
+  });
+
+  // ---------- 附件 ----------
+  app.post(
+    '/api/attachments',
+    {
+      config: { rateLimit: { max: config.rateLimitGeneral, timeWindow: config.rateLimitWindowMs } },
+      bodyLimit: config.maxUploadMb * 1024 * 1024 + 1024,
+    },
+    async (req, reply) => {
+      const user = requireUser(req);
+      requireDevice(user, req);
+      const ct = String(req.headers['content-type'] ?? '')
+        .split(';')[0]
+        ?.trim();
+      if (ct !== 'application/octet-stream') {
+        throw new AppError(
+          400,
+          API_ERROR_CODES.VALIDATION_ERROR,
+          'Content-Type 须为 application/octet-stream',
+        );
+      }
+      const id = crypto.randomUUID();
+      const tmpPath = path.join(blobsDir, `.tmp-${id}`);
+      const finalPath = path.join(blobsDir, id);
+      const maxBytes = Math.floor(config.maxUploadMb * 1024 * 1024);
+      let size = 0;
+      const file = await fs.promises.open(tmpPath, 'wx', 0o600);
+      try {
+        try {
+          // 超限后仍允许 HTTP 返回 413，不由异步迭代器提前销毁连接。
+          for await (const chunk of req.raw.iterator({ destroyOnReturn: false })) {
+            size += chunk.length;
+            if (size > maxBytes) {
+              req.raw.resume();
+              throw new AppError(413, 'PAYLOAD_TOO_LARGE', '附件超过大小上限');
+            }
+            await file.writeFile(chunk);
+          }
+        } finally {
+          await file.close();
+        }
+        if (!size) throw new AppError(400, 'VALIDATION_ERROR', '附件内容不能为空');
+        fs.renameSync(tmpPath, finalPath);
+        db.prepare(
+          'INSERT INTO attachments(id, owner_id, size, created_at) VALUES (?, ?, ?, ?)',
+        ).run(id, user.id, size, toIso(nowMs()));
+      } catch (err) {
+        fs.rmSync(tmpPath, { force: true });
+        fs.rmSync(finalPath, { force: true });
+        throw err;
+      }
+      reply.code(201);
+      return { id, size };
+    },
+  );
+
+  app.get<{ Params: { id: string } }>(
+    '/api/attachments/:id',
+    {
+      config: { rateLimit: { max: config.rateLimitGeneral, timeWindow: config.rateLimitWindowMs } },
+    },
+    async (req, reply) => {
+      const user = requireUser(req);
+      sweepExpired();
+      const att = db.prepare('SELECT * FROM attachments WHERE id = ?').get(req.params.id) as
+        { id: string; owner_id: string; size: number; message_id: string | null } | undefined;
+      if (!att) throw new AppError(404, API_ERROR_CODES.NOT_FOUND, '附件不存在');
+      let allowed = att.owner_id === user.id;
+      if (!allowed) {
+        const linked = db
+          .prepare(
+            `SELECT 1 FROM message_attachments ma
+             JOIN messages m ON m.id = ma.message_id
+             WHERE ma.attachment_id = ? AND (m.sender_id = ? OR m.recipient_id = ?) LIMIT 1`,
+          )
+          .get(req.params.id, user.id, user.id);
+        allowed = Boolean(linked);
+      }
+      if (!allowed) throw new AppError(404, API_ERROR_CODES.NOT_FOUND, '附件不存在');
+      const file = path.join(blobsDir, path.basename(att.id));
+      if (!fs.existsSync(file))
+        throw new AppError(404, API_ERROR_CODES.NOT_FOUND, '附件文件不存在');
+      reply.header('Content-Type', 'application/octet-stream');
+      reply.header('Cache-Control', 'no-store');
+      reply.header('Content-Length', String(fs.statSync(file).size));
+      return reply.send(fs.createReadStream(file));
+    },
+  );
+
+  // ---------- 消息与信封 ----------
+  app.post(
+    '/api/messages',
+    {
+      config: { rateLimit: { max: config.rateLimitGeneral, timeWindow: config.rateLimitWindowMs } },
+    },
+    async (req, reply) => {
+      const user = requireUser(req);
+      sweepExpired();
+      const body = parseBody(createMessageRequestSchema, req.body);
+      const senderDeviceId = requireDevice(user, req);
+      if (body.senderDeviceId !== senderDeviceId) {
+        throw new AppError(403, API_ERROR_CODES.DEVICE_MISMATCH, '发送设备与请求设备不一致');
+      }
+      if (body.toUserId === user.id) {
+        throw new AppError(400, API_ERROR_CODES.VALIDATION_ERROR, '不能向自己发送消息');
+      }
+      const peer = db.prepare('SELECT id FROM users WHERE id = ?').get(body.toUserId);
+      if (!peer) throw new AppError(400, API_ERROR_CODES.VALIDATION_ERROR, '收件用户不存在');
+
+      const burn = parseBody(burnPolicySchema, body.burn);
+      const retention = parseBody(retentionPolicySchema, body.retention);
+
+      const deviceIds = body.envelopes.map((e) => e.recipientDeviceId);
+      if (new Set(deviceIds).size !== deviceIds.length) {
+        throw new AppError(400, API_ERROR_CODES.VALIDATION_ERROR, '收件设备不能重复');
+      }
+      for (const did of deviceIds) {
+        const own = db
+          .prepare('SELECT 1 FROM devices WHERE id = ? AND user_id = ?')
+          .get(did, body.toUserId);
+        if (!own)
+          throw new AppError(400, API_ERROR_CODES.VALIDATION_ERROR, '存在不属于收件人的设备');
+      }
+
+      const attIds = [...new Set(body.attachmentIds ?? [])];
+      for (const aid of attIds) {
+        const att = db
+          .prepare('SELECT owner_id, message_id FROM attachments WHERE id = ?')
+          .get(aid) as { owner_id: string; message_id: string | null } | undefined;
+        if (!att || att.owner_id !== user.id || att.message_id !== null) {
+          throw new AppError(400, API_ERROR_CODES.VALIDATION_ERROR, '附件归属无效或已被消息绑定');
+        }
+      }
+
+      const createdMs = nowMs();
+      let expiresAt: string | null = null;
+      if (retention.mode === 'duration') {
+        if (retention.seconds > RETENTION_MAX_DURATION_SECONDS) {
+          throw new AppError(400, API_ERROR_CODES.VALIDATION_ERROR, '保留时长超过上限');
+        }
+        expiresAt = toIso(createdMs + retention.seconds * 1000);
+      } else if (retention.mode === 'at') {
+        const atMs = new Date(retention.at).getTime();
+        if (!Number.isFinite(atMs) || atMs <= createdMs) {
+          throw new AppError(400, API_ERROR_CODES.VALIDATION_ERROR, '指定过期时间必须晚于当前时间');
+        }
+        expiresAt = toIso(atMs);
+      }
+
+      const id = crypto.randomUUID();
+      const createdAt = toIso(createdMs);
+      const insMsg = db.prepare(
+        `INSERT INTO messages(
+          id, sender_id, sender_device_id, recipient_id, created_at, expires_at,
+          retention_mode, retention_seconds, retention_at, burn_mode, burn_seconds, status
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active')`,
+      );
+      const insEnv = db.prepare(
+        'INSERT INTO message_envelopes(message_id, recipient_device_id, olm_type, ciphertext) VALUES (?, ?, ?, ?)',
+      );
+      const linkAtt = db.prepare(
+        'INSERT INTO message_attachments(message_id, attachment_id) VALUES (?, ?)',
+      );
+      const tx = db.transaction(() => {
+        insMsg.run(
+          id,
+          user.id,
+          senderDeviceId,
+          body.toUserId,
+          createdAt,
+          expiresAt,
+          retention.mode,
+          retention.mode === 'duration' ? retention.seconds : null,
+          retention.mode === 'at' ? retention.at : null,
+          burn.mode,
+          burn.mode === 'seconds' ? burn.seconds : null,
+        );
+        for (const e of body.envelopes) {
+          insEnv.run(id, e.recipientDeviceId, e.olmType, e.ciphertext);
+        }
+        for (const aid of attIds) {
+          linkAtt.run(id, aid);
+          db.prepare('UPDATE attachments SET message_id = ? WHERE id = ?').run(id, aid);
+        }
+      });
+      tx();
+
+      const row = db.prepare('SELECT * FROM messages WHERE id = ?').get(id) as MessageRow;
+      const meta = messageMeta(row, attIds.length > 0);
+      const notifyData = {
+        ...meta,
+        recipientDeviceIds: deviceIds,
+      };
+      hub.sendToUser(body.toUserId, WS_EVENTS.MESSAGE_NEW, notifyData);
+
+      reply.code(201);
+      return { message: meta };
+    },
+  );
+
+  app.get('/api/conversations', async (req) => {
+    const user = requireUser(req);
+    sweepExpired();
+    const rows = db
+      .prepare(
+        `SELECT * FROM messages WHERE sender_id = ? OR recipient_id = ? ORDER BY created_at DESC`,
+      )
+      .all(user.id, user.id) as MessageRow[];
+    const byPeer = new Map<string, string>();
+    for (const m of rows) {
+      const peerId = m.sender_id === user.id ? m.recipient_id : m.sender_id;
+      if (!byPeer.has(peerId)) byPeer.set(peerId, m.created_at);
+    }
+    const conversations: Array<{ peer: { id: string; username: string }; lastMessageAt: string }> =
+      [];
+    for (const [peerId, lastMessageAt] of byPeer) {
+      const u = db.prepare('SELECT id, username FROM users WHERE id = ?').get(peerId) as
+        { id: string; username: string } | undefined;
+      if (u) conversations.push({ peer: { id: u.id, username: u.username }, lastMessageAt });
+    }
+    conversations.sort((a, b) => (a.lastMessageAt < b.lastMessageAt ? 1 : -1));
+    return { conversations };
+  });
+
+  app.get<{ Params: { peerId: string }; Querystring: { before?: string; limit?: string } }>(
+    '/api/conversations/:peerId/messages',
+    {
+      config: { rateLimit: { max: config.rateLimitGeneral, timeWindow: config.rateLimitWindowMs } },
+    },
+    async (req) => {
+      const user = requireUser(req);
+      const deviceId = requireDevice(user, req);
+      sweepExpired();
+      const { limit, before } = parseBody(historyQuerySchema, req.query);
+      const beforeIso = before ? toIso(Date.parse(before)) : null;
+      const params: unknown[] = [user.id, req.params.peerId, req.params.peerId, user.id];
+      let sql = `SELECT * FROM messages
+                 WHERE ((sender_id = ? AND recipient_id = ?) OR (sender_id = ? AND recipient_id = ?))`;
+      if (beforeIso) {
+        sql += ' AND created_at < ?';
+        params.push(beforeIso);
+      }
+      sql += ' ORDER BY created_at DESC, rowid DESC LIMIT ?';
+      params.push(limit);
+      const rows = db.prepare(sql).all(...params) as MessageRow[];
+      return {
+        messages: rows.map((row) => {
+          const direction: 'in' | 'out' = row.sender_id === user.id ? 'out' : 'in';
+          const meta = messageMeta(row);
+          let envelope: { olmType: 0 | 1; ciphertext: string } | null = null;
+          if (
+            direction === 'in' &&
+            row.burn_mode === 'off' &&
+            row.status !== 'destroyed' &&
+            row.status !== 'recalled'
+          ) {
+            const env = db
+              .prepare(
+                'SELECT olm_type, ciphertext FROM message_envelopes WHERE message_id = ? AND recipient_device_id = ?',
+              )
+              .get(row.id, deviceId) as { olm_type: 0 | 1; ciphertext: string } | undefined;
+            if (env) envelope = { olmType: env.olm_type, ciphertext: env.ciphertext };
+          }
+          return {
+            ...meta,
+            recipientId: row.recipient_id,
+            direction,
+            envelope,
+          };
+        }),
+      };
+    },
+  );
+
+  app.post<{ Params: { id: string } }>(
+    '/api/messages/:id/reveal',
+    {
+      config: { rateLimit: { max: config.rateLimitGeneral, timeWindow: config.rateLimitWindowMs } },
+    },
+    async (req) => {
+      const user = requireUser(req);
+      const deviceId = requireDevice(user, req);
+      const row = db.prepare('SELECT * FROM messages WHERE id = ?').get(req.params.id) as
+        MessageRow | undefined;
+      if (!row) throw new AppError(409, 'MESSAGE_GONE', '消息已过期或不存在');
+      if (row.recipient_id !== user.id) {
+        throw new AppError(404, API_ERROR_CODES.NOT_FOUND, '消息不存在');
+      }
+      // 先判定过期（硬删除并广播），再按契约返回 409 MESSAGE_GONE
+      if (isMessageExpired(row, nowMs())) {
+        const payload = {
+          id: row.id,
+          messageId: row.id,
+          senderId: row.sender_id,
+          recipientId: row.recipient_id,
+        };
+        const tx = db.transaction(() => {
+          deleteAttachmentsForMessage(row.id);
+          db.prepare('DELETE FROM messages WHERE id = ?').run(row.id);
+        });
+        tx();
+        hub.sendToUser(row.sender_id, WS_EVENTS.MESSAGE_EXPIRED, payload);
+        hub.sendToUser(row.recipient_id, WS_EVENTS.MESSAGE_EXPIRED, payload);
+        throw new AppError(409, API_ERROR_CODES.MESSAGE_GONE, '消息已销毁或过期');
+      }
+      const env = db
+        .prepare(
+          'SELECT olm_type, ciphertext FROM message_envelopes WHERE message_id = ? AND recipient_device_id = ?',
+        )
+        .get(row.id, deviceId) as { olm_type: 0 | 1; ciphertext: string } | undefined;
+      if (row.burn_mode === 'off') {
+        throw new AppError(400, API_ERROR_CODES.VALIDATION_ERROR, '非阅后即焚消息无需 reveal');
+      }
+      if (row.status === 'destroyed' || row.status === 'recalled') {
+        throw new AppError(409, API_ERROR_CODES.MESSAGE_GONE, '消息已销毁或撤回');
+      }
+      if (!env) {
+        throw new AppError(403, API_ERROR_CODES.FORBIDDEN, '当前设备无该消息信封');
+      }
+      let revealedAt = row.revealed_at;
+      if (!revealedAt) {
+        revealedAt = toIso(nowMs());
+        db.prepare("UPDATE messages SET revealed_at = ?, status = 'viewed' WHERE id = ?").run(
+          revealedAt,
+          row.id,
+        );
+        hub.sendToUser(row.sender_id, WS_EVENTS.MESSAGE_REVEALED, {
+          id: row.id,
+          messageId: row.id,
+          recipientId: row.recipient_id,
+          revealedAt,
+        });
+      }
+      const burn = rowToBurn(row);
+      const destroyAt =
+        burn.mode === 'seconds'
+          ? toIso(new Date(revealedAt).getTime() + burn.seconds * 1000)
+          : null;
+      return {
+        envelope: { olmType: env.olm_type, ciphertext: env.ciphertext },
+        revealedAt,
+        burn,
+        destroyAt,
+      };
+    },
+  );
+
+  app.post<{ Params: { id: string } }>(
+    '/api/messages/:id/destroy',
+    {
+      config: { rateLimit: { max: config.rateLimitGeneral, timeWindow: config.rateLimitWindowMs } },
+    },
+    async (req, reply) => {
+      const user = requireUser(req);
+      const deviceId = requireDevice(user, req);
+      sweepExpired();
+      const row = db.prepare('SELECT * FROM messages WHERE id = ?').get(req.params.id) as
+        MessageRow | undefined;
+      if (!row || row.recipient_id !== user.id) {
+        throw new AppError(404, API_ERROR_CODES.NOT_FOUND, '消息不存在');
+      }
+      if (row.burn_mode === 'off') {
+        throw new AppError(400, API_ERROR_CODES.VALIDATION_ERROR, '非阅后即焚消息不支持 destroy');
+      }
+      if (row.status === 'destroyed') {
+        reply.code(204).send();
+        return;
+      }
+      if (row.status === 'recalled') {
+        throw new AppError(409, API_ERROR_CODES.MESSAGE_GONE, '消息已撤回');
+      }
+      if (
+        !db
+          .prepare('SELECT 1 FROM message_envelopes WHERE message_id=? AND recipient_device_id=?')
+          .get(row.id, deviceId)
+      ) {
+        throw new AppError(403, 'FORBIDDEN', '当前设备无该消息信封');
+      }
+      const destroyedAt = toIso(nowMs());
+      const tx = db.transaction(() => {
+        deleteAttachmentsForMessage(row.id);
+        db.prepare('DELETE FROM message_envelopes WHERE message_id = ?').run(row.id);
+        db.prepare("UPDATE messages SET status = 'destroyed', destroyed_at = ? WHERE id = ?").run(
+          destroyedAt,
+          row.id,
+        );
+      });
+      tx();
+      const payload = { id: row.id, messageId: row.id, destroyedAt };
+      hub.sendToUser(row.sender_id, WS_EVENTS.MESSAGE_DESTROYED, payload);
+      hub.sendToUser(row.recipient_id, WS_EVENTS.MESSAGE_DESTROYED, payload);
+      reply.code(204).send();
+    },
+  );
+
+  app.delete<{ Params: { id: string } }>(
+    '/api/messages/:id',
+    {
+      config: { rateLimit: { max: config.rateLimitGeneral, timeWindow: config.rateLimitWindowMs } },
+    },
+    async (req, reply) => {
+      const user = requireUser(req);
+      sweepExpired();
+      const row = db.prepare('SELECT * FROM messages WHERE id = ?').get(req.params.id) as
+        MessageRow | undefined;
+      if (!row || row.sender_id !== user.id) {
+        throw new AppError(404, API_ERROR_CODES.NOT_FOUND, '消息不存在');
+      }
+      if (row.status === 'recalled') {
+        reply.code(204).send();
+        return;
+      }
+      const recalledAt = toIso(nowMs());
+      const tx = db.transaction(() => {
+        deleteAttachmentsForMessage(row.id);
+        db.prepare('DELETE FROM message_envelopes WHERE message_id = ?').run(row.id);
+        db.prepare("UPDATE messages SET status = 'recalled', recalled_at = ? WHERE id = ?").run(
+          recalledAt,
+          row.id,
+        );
+      });
+      tx();
+      const payload = { id: row.id, messageId: row.id, recalledAt };
+      hub.sendToUser(row.sender_id, WS_EVENTS.MESSAGE_RECALLED, payload);
+      hub.sendToUser(row.recipient_id, WS_EVENTS.MESSAGE_RECALLED, payload);
+      reply.code(204).send();
+    },
+  );
+
+  // ---------- 静态资源（最后注册，避免吞掉 /api 与 /ws） ----------
+  if (config.webDir && fs.existsSync(config.webDir)) {
+    await app.register(fastifyStatic, {
+      root: config.webDir,
+      serve: false,
+      cacheControl: false,
+      setHeaders: (res, filePath) => {
+        if (!/[-.][a-zA-Z0-9_-]{6,}\.[^./]+$/.test(path.basename(filePath))) {
+          res.setHeader('Cache-Control', 'no-cache');
+        } else {
+          res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+        }
+      },
+    });
+    app.get('*', async (req, reply) => {
+      if (req.url.startsWith('/api') || req.url.startsWith('/ws')) {
+        return reply.code(404).send(errorPayload(API_ERROR_CODES.NOT_FOUND, '接口不存在'));
+      }
+      const staticRoot = config.webDir as string;
+      let pathname = '/';
+      try {
+        pathname = decodeURIComponent(new URL(req.url, 'http://localhost').pathname);
+      } catch {
+        pathname = '/';
+      }
+      const candidate = path.resolve(staticRoot, `.${pathname}`);
+      if (
+        candidate.startsWith(path.resolve(staticRoot) + path.sep) &&
+        fs.existsSync(candidate) &&
+        fs.statSync(candidate).isFile()
+      ) {
+        return reply.sendFile(path.relative(staticRoot, candidate).split(path.sep).join('/'));
+      }
+      reply.header('Cache-Control', 'no-cache');
+      reply.type('text/html; charset=utf-8');
+      return reply.send(fs.createReadStream(path.join(staticRoot, 'index.html')));
+    });
+  } else {
+    app.get('*', async (req, reply) => {
+      if (req.url.startsWith('/api') || req.url.startsWith('/ws')) {
+        return reply.code(404).send(errorPayload(API_ERROR_CODES.NOT_FOUND, '接口不存在'));
+      }
+      return reply.code(404).send(errorPayload(API_ERROR_CODES.NOT_FOUND, '页面不存在'));
+    });
+  }
+
+  const enableSweep = options.enableSweep ?? true;
+  let sweepTimer: NodeJS.Timeout | null = null;
+  if (enableSweep && config.expirySweepMs > 0) {
+    sweepTimer = setInterval(() => {
+      try {
+        sweepExpired();
+      } catch {
+        (options.logStream ?? process.stderr).write('{"errorCategory":"SWEEP_FAILED"}\n');
+      }
+    }, config.expirySweepMs);
+    sweepTimer.unref();
+  }
+
+  app.addHook('preClose', async () => {
+    if (sweepTimer) clearInterval(sweepTimer);
+    hub.close();
+  });
+  app.addHook('onClose', async () => {
+    db.close();
+  });
+
+  sweepExpired();
+
+  await app.ready();
   return app;
 }
 
 const isMain = process.argv[1] ? import.meta.url === pathToFileURL(process.argv[1]).href : false;
 if (isMain) {
-  const app = buildApp();
-  app.listen({ host: '127.0.0.1', port: Number(process.env.PORT ?? 3000) }).catch((err) => {
-    console.error(err);
+  const app = await buildApp();
+  const cfg = loadConfig(process.env);
+  try {
+    await app.listen({ host: cfg.host, port: cfg.port });
+  } catch (err) {
+    process.stderr.write(
+      JSON.stringify({ errorCategory: err instanceof Error ? err.name : 'STARTUP_FAILED' }) + '\n',
+    );
     process.exit(1);
-  });
+  }
 }

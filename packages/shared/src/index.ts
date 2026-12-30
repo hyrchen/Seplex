@@ -1,4 +1,4 @@
-// 协议常量与类型骨架（阶段 0 仅占位，业务实现见后续阶段）
+import { z } from 'zod';
 
 // 阅后即焚模式与预设秒数
 export const BURN_MODES = ['off', 'view_once', 'seconds'] as const;
@@ -7,18 +7,23 @@ export const BURN_PRESET_SECONDS = [3, 5, 10, 30, 60] as const;
 export const BURN_CUSTOM_SECONDS_MIN = 1;
 export const BURN_CUSTOM_SECONDS_MAX = 86400;
 
-// 保留策略预设（秒）
+// 保留策略预设（秒）与上限（10 年）
 export const RETENTION_MODES = ['forever', 'duration', 'at'] as const;
 export type RetentionMode = (typeof RETENTION_MODES)[number];
-export const RETENTION_PRESET_SECONDS = [
-  60,
-  300,
-  1800,
-  3600,
-  86400,
-  604800,
-  2592000,
-] as const;
+export const RETENTION_PRESET_SECONDS = [60, 300, 1800, 3600, 86400, 604800, 2592000] as const;
+export const RETENTION_MAX_DURATION_SECONDS = 10 * 365 * 24 * 3600;
+
+// 邀请与设备密钥限制
+export const INVITE_DEFAULT_EXPIRES_SECONDS = 604800;
+export const INVITE_MAX_EXPIRES_SECONDS = 2592000;
+export const ONE_TIME_KEYS_MAX_PER_REQUEST = 100;
+export const ONE_TIME_KEYS_POOL_MAX = 100;
+
+// Cookie 与自定义安全请求头
+export const SESSION_COOKIE_NAME = 'sepril_session';
+export const CLIENT_HEADER = 'x-sepril-client';
+export const CLIENT_HEADER_VALUE = 'web';
+export const DEVICE_HEADER = 'x-sepril-device-id';
 
 // WebSocket 事件名常量
 export const WS_EVENTS = {
@@ -28,10 +33,12 @@ export const WS_EVENTS = {
   MESSAGE_EXPIRED: 'message.expired',
   MESSAGE_RECALLED: 'message.recalled',
   DEVICE_KEY_CHANGED: 'device.key_changed',
+  PRESENCE: 'presence',
+  TYPING: 'typing',
 } as const;
 export type WsEventName = (typeof WS_EVENTS)[keyof typeof WS_EVENTS];
 
-// API 错误码常量骨架
+// API 错误码常量
 export const API_ERROR_CODES = {
   UNAUTHORIZED: 'UNAUTHORIZED',
   FORBIDDEN: 'FORBIDDEN',
@@ -40,5 +47,252 @@ export const API_ERROR_CODES = {
   RATE_LIMITED: 'RATE_LIMITED',
   INVITE_INVALID: 'INVITE_INVALID',
   INTERNAL_ERROR: 'INTERNAL_ERROR',
+  SETUP_COMPLETED: 'SETUP_COMPLETED',
+  SETUP_TOKEN_INVALID: 'SETUP_TOKEN_INVALID',
+  CSRF_REJECTED: 'CSRF_REJECTED',
+  INVALID_CREDENTIALS: 'INVALID_CREDENTIALS',
+  USERNAME_TAKEN: 'USERNAME_TAKEN',
+  DEVICE_MISMATCH: 'DEVICE_MISMATCH',
+  MESSAGE_GONE: 'MESSAGE_GONE',
+  PAYLOAD_TOO_LARGE: 'PAYLOAD_TOO_LARGE',
 } as const;
 export type ApiErrorCode = (typeof API_ERROR_CODES)[keyof typeof API_ERROR_CODES];
+
+export const ROLE_VALUES = ['admin', 'user'] as const;
+export const userRoleSchema = z.enum(ROLE_VALUES);
+export type UserRole = z.infer<typeof userRoleSchema>;
+
+export const usernameSchema = z
+  .string()
+  .regex(/^[A-Za-z0-9_]{3,32}$/, '用户名须为 3–32 位字母、数字或下划线');
+export const passwordSchema = z.string().min(10).max(128, '密码长度须为 10–128 字符');
+export const usernamePasswordSchema = z.object({
+  username: usernameSchema,
+  password: passwordSchema,
+});
+
+// 32 字节 base64，兼容 Olm 的无填充编码。
+export const base64Key32Schema = z
+  .string()
+  .regex(/^[A-Za-z0-9+/]{43}=?$/, '须为 32 字节 base64 编码');
+export const base64CiphertextSchema = z
+  .string()
+  .min(2)
+  .max(32 * 1024 * 1024)
+  .regex(/^[A-Za-z0-9+/]+={0,2}$/, '须为合法 base64 密文')
+  .refine((v) => (v.endsWith('=') ? v.length % 4 === 0 : v.length % 4 !== 1));
+
+export const burnPolicySchema = z.discriminatedUnion('mode', [
+  z.object({ mode: z.literal('off') }),
+  z.object({ mode: z.literal('view_once') }),
+  z.object({
+    mode: z.literal('seconds'),
+    seconds: z.number().int().min(BURN_CUSTOM_SECONDS_MIN).max(BURN_CUSTOM_SECONDS_MAX),
+  }),
+]);
+export type BurnPolicy = z.infer<typeof burnPolicySchema>;
+
+export const retentionPolicySchema = z.discriminatedUnion('mode', [
+  z.object({ mode: z.literal('forever') }),
+  z.object({
+    mode: z.literal('duration'),
+    seconds: z.number().int().positive().max(RETENTION_MAX_DURATION_SECONDS),
+  }),
+  z.object({
+    mode: z.literal('at'),
+    at: z.string().datetime({ offset: true }),
+  }),
+]);
+export type RetentionPolicy = z.infer<typeof retentionPolicySchema>;
+
+export const publicUserSchema = z.object({
+  id: z.string(),
+  username: z.string(),
+  role: userRoleSchema,
+});
+export type PublicUser = z.infer<typeof publicUserSchema>;
+
+// 请求 schema
+export const setupAdminRequestSchema = usernamePasswordSchema.extend({
+  token: z.string().min(1),
+});
+export type SetupAdminRequest = z.infer<typeof setupAdminRequestSchema>;
+
+export const loginRequestSchema = usernamePasswordSchema;
+export type LoginRequest = z.infer<typeof loginRequestSchema>;
+
+export const registerRequestSchema = usernamePasswordSchema.extend({
+  inviteCode: z.string().min(1).max(128),
+});
+export type RegisterRequest = z.infer<typeof registerRequestSchema>;
+
+export const createInviteRequestSchema = z.object({
+  expiresInSeconds: z
+    .number()
+    .int()
+    .positive()
+    .max(INVITE_MAX_EXPIRES_SECONDS)
+    .default(INVITE_DEFAULT_EXPIRES_SECONDS),
+});
+export type CreateInviteRequest = z.input<typeof createInviteRequestSchema>;
+
+export const oneTimeKeySchema = z.object({
+  keyId: z.string().min(1).max(128),
+  key: base64Key32Schema,
+});
+export type OneTimeKeyInput = z.infer<typeof oneTimeKeySchema>;
+
+const keyPoolSchema = z
+  .array(oneTimeKeySchema)
+  .min(1)
+  .max(ONE_TIME_KEYS_MAX_PER_REQUEST)
+  .refine((keys) => new Set(keys.map((k) => k.keyId)).size === keys.length);
+export const createDeviceRequestSchema = z.object({
+  name: z.string().trim().min(1).max(100),
+  identityKey: base64Key32Schema,
+  oneTimeKeys: keyPoolSchema,
+});
+export type CreateDeviceRequest = z.infer<typeof createDeviceRequestSchema>;
+
+export const replenishOneTimeKeysRequestSchema = z.object({
+  oneTimeKeys: keyPoolSchema,
+});
+export type ReplenishOneTimeKeysRequest = z.infer<typeof replenishOneTimeKeysRequestSchema>;
+
+export const claimKeysRequestSchema = z.object({
+  userId: z.string().min(1),
+  deviceIds: z.array(z.string().min(1)).min(1).max(200),
+});
+export type ClaimKeysRequest = z.infer<typeof claimKeysRequestSchema>;
+
+export const messageEnvelopeInputSchema = z.object({
+  recipientDeviceId: z.string().min(1),
+  olmType: z.union([z.literal(0), z.literal(1)]),
+  ciphertext: base64CiphertextSchema,
+});
+export type MessageEnvelopeInput = z.infer<typeof messageEnvelopeInputSchema>;
+
+export const createMessageRequestSchema = z.object({
+  toUserId: z.string().min(1),
+  senderDeviceId: z.string().min(1),
+  burn: burnPolicySchema,
+  retention: retentionPolicySchema,
+  envelopes: z.array(messageEnvelopeInputSchema).min(1).max(200),
+  attachmentIds: z.array(z.string().min(1)).max(50).optional(),
+});
+export type CreateMessageRequest = z.infer<typeof createMessageRequestSchema>;
+
+export const typingRequestSchema = z.object({
+  toUserId: z.string().min(1),
+});
+export type TypingRequest = z.infer<typeof typingRequestSchema>;
+
+export const wsClientFrameSchema = z.object({
+  type: z.literal(WS_EVENTS.TYPING),
+  data: typingRequestSchema,
+});
+export type WsClientFrame = z.infer<typeof wsClientFrameSchema>;
+
+// 响应与元数据类型
+export interface DeviceInfo {
+  id: string;
+  name: string;
+  identityKey: string;
+  createdAt: string;
+  lastSeenAt: string;
+}
+
+export interface UserWithDevices extends PublicUser {
+  devices: DeviceInfo[];
+}
+
+export interface InviteInfo {
+  id: string;
+  code: string;
+  expiresAt: string;
+  usedAt: string | null;
+  usedBy: string | null;
+  revokedAt: string | null;
+  createdAt: string;
+}
+
+export type MessageStatus = 'active' | 'viewed' | 'destroyed' | 'recalled';
+
+export interface MessageMeta {
+  id: string;
+  senderId: string;
+  senderDeviceId: string;
+  recipientId: string;
+  createdAt: string;
+  expiresAt: string | null;
+  burn: BurnPolicy;
+  retention: RetentionPolicy;
+  status: MessageStatus;
+  revealedAt: string | null;
+  recalledAt: string | null;
+  destroyedAt: string | null;
+  hasAttachments: boolean;
+}
+
+export interface MessageListItem extends MessageMeta {
+  direction: 'in' | 'out';
+  envelope: { olmType: 0 | 1; ciphertext: string } | null;
+}
+
+export interface ConversationSummary {
+  peer: { id: string; username: string };
+  lastMessageAt: string;
+}
+
+export interface ApiErrorBody {
+  error: { code: ApiErrorCode; message: string };
+}
+
+export const historyQuerySchema = z.object({
+  before: z.string().datetime({ offset: true }).optional(),
+  limit: z.coerce.number().int().min(1).max(100).default(50),
+});
+export type HistoryQuery = z.input<typeof historyQuerySchema>;
+export type AuthResponse = { user: PublicUser };
+export type UsersResponse = { users: UserWithDevices[] };
+export type InvitesResponse = { invites: InviteInfo[] };
+export type CreateInviteResponse = {
+  invite: Pick<InviteInfo, 'id' | 'code' | 'createdAt' | 'expiresAt'>;
+};
+export type DevicesResponse = { devices: DeviceInfo[] };
+export type CreateDeviceResponse = { device: Omit<DeviceInfo, 'lastSeenAt'> & { userId: string } };
+export type ClaimKeysResponse = {
+  devices: Array<{
+    id: string;
+    userId: string;
+    identityKey: string;
+    oneTimeKey: OneTimeKeyInput | null;
+  }>;
+};
+export type ReplenishOneTimeKeysResponse = { count: number };
+export type CreateMessageResponse = { message: MessageMeta };
+export type ConversationsResponse = { conversations: ConversationSummary[] };
+export type MessagesResponse = { messages: MessageListItem[] };
+export type RevealResponse = {
+  envelope: NonNullable<MessageListItem['envelope']>;
+  revealedAt: string;
+  burn: BurnPolicy;
+  destroyAt: string | null;
+};
+export type AttachmentResponse = { id: string; size: number };
+export type HealthResponse = { status: 'ok' };
+export interface WsEventData {
+  'message.new': MessageMeta & { recipientDeviceIds: string[] };
+  'message.revealed': { id: string; messageId: string; recipientId: string; revealedAt: string };
+  'message.destroyed': { id: string; messageId: string; destroyedAt: string };
+  'message.recalled': { id: string; messageId: string; recalledAt: string };
+  'message.expired': { id: string; messageId: string; senderId: string; recipientId: string };
+  'device.key_changed': {
+    userId: string;
+    deviceId: string;
+    reason: 'device_added' | 'device_removed';
+  };
+  presence: { userId: string; online: boolean };
+  typing: { fromUserId: string; toUserId: string };
+}
+export type WsServerFrame = { [K in WsEventName]: { type: K; data: WsEventData[K] } }[WsEventName];

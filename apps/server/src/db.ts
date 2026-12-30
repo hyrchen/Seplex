@@ -1,0 +1,140 @@
+import Database from 'better-sqlite3';
+import fs from 'node:fs';
+import path from 'node:path';
+
+export type Db = Database.Database;
+
+export function openDatabase(dataDir: string): Db {
+  fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  fs.mkdirSync(path.join(dataDir, 'blobs'), { recursive: true, mode: 0o700 });
+  const db = new Database(path.join(dataDir, 'sepril.db'));
+  db.pragma('journal_mode = WAL');
+  db.pragma('foreign_keys = ON');
+  migrate(db);
+  return db;
+}
+
+const MIGRATIONS: Array<{ version: number; sql: string }> = [
+  {
+    version: 1,
+    sql: `
+      CREATE TABLE IF NOT EXISTS meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS users (
+        id TEXT PRIMARY KEY,
+        username TEXT NOT NULL UNIQUE,
+        password_hash TEXT NOT NULL,
+        role TEXT NOT NULL CHECK(role IN ('admin','user')),
+        created_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS sessions (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        token_hash TEXT NOT NULL UNIQUE,
+        created_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
+      CREATE TABLE IF NOT EXISTS invites (
+        id TEXT PRIMARY KEY,
+        code TEXT NOT NULL UNIQUE,
+        created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+        expires_at TEXT NOT NULL,
+        used_at TEXT,
+        used_by TEXT,
+        created_at TEXT NOT NULL,
+        revoked_at TEXT
+      );
+      CREATE TABLE IF NOT EXISTS devices (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        name TEXT NOT NULL,
+        identity_key TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        last_seen_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_devices_user ON devices(user_id);
+      CREATE TABLE IF NOT EXISTS one_time_keys (
+        device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+        key_id TEXT NOT NULL,
+        key TEXT NOT NULL,
+        claimed_at TEXT,
+        claimed_by_device TEXT,
+        PRIMARY KEY (device_id, key_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_otpk_unclaimed ON one_time_keys(device_id, claimed_at);
+      CREATE TABLE IF NOT EXISTS messages (
+        id TEXT PRIMARY KEY,
+        sender_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        sender_device_id TEXT NOT NULL,
+        recipient_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        created_at TEXT NOT NULL,
+        expires_at TEXT,
+        retention_mode TEXT NOT NULL,
+        retention_seconds INTEGER,
+        retention_at TEXT,
+        burn_mode TEXT NOT NULL,
+        burn_seconds INTEGER,
+        status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','viewed','destroyed','recalled')),
+        revealed_at TEXT,
+        destroyed_at TEXT,
+        recalled_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_messages_pair ON messages(sender_id, recipient_id, created_at);
+      CREATE INDEX IF NOT EXISTS idx_messages_expires ON messages(expires_at);
+      CREATE TABLE IF NOT EXISTS message_envelopes (
+        message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+        recipient_device_id TEXT NOT NULL,
+        olm_type INTEGER NOT NULL CHECK(olm_type IN (0,1)),
+        ciphertext TEXT NOT NULL,
+        PRIMARY KEY (message_id, recipient_device_id)
+      );
+      CREATE TABLE IF NOT EXISTS attachments (
+        id TEXT PRIMARY KEY,
+        owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        size INTEGER NOT NULL,
+        created_at TEXT NOT NULL,
+        message_id TEXT NULL REFERENCES messages(id) ON DELETE SET NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_attachments_message ON attachments(message_id);
+      CREATE TABLE IF NOT EXISTS message_attachments (
+        message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+        attachment_id TEXT NOT NULL REFERENCES attachments(id) ON DELETE CASCADE,
+        PRIMARY KEY (message_id, attachment_id)
+      );
+    `,
+  },
+];
+
+function migrate(db: Db): void {
+  const current = db.pragma('user_version', { simple: true }) as number;
+  for (const m of MIGRATIONS) {
+    if (m.version > current) {
+      const tx = db.transaction(() => {
+        db.exec(m.sql);
+        db.pragma(`user_version = ${m.version}`);
+      });
+      tx();
+    }
+  }
+}
+
+export interface MessageRow {
+  id: string;
+  sender_id: string;
+  sender_device_id: string;
+  recipient_id: string;
+  created_at: string;
+  expires_at: string | null;
+  retention_mode: string;
+  retention_seconds: number | null;
+  retention_at: string | null;
+  burn_mode: string;
+  burn_seconds: number | null;
+  status: 'active' | 'viewed' | 'destroyed' | 'recalled';
+  revealed_at: string | null;
+  destroyed_at: string | null;
+  recalled_at: string | null;
+}

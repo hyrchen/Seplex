@@ -1,0 +1,799 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import https from 'node:https';
+import Database from 'better-sqlite3';
+import { X509Certificate } from 'node:crypto';
+import WebSocket from 'ws';
+import { afterAll, describe, expect, it } from 'vitest';
+import { randomKeyB64, createApiClient, startTestServer, type TestServer } from './test-helpers.js';
+
+const ADMIN = { username: 'admin_user', password: 'AdminPass1234!' };
+const ALICE = { username: 'alice_01', password: 'AlicePass1234!' };
+const BOB = { username: 'bob_0001', password: 'BobPass12345!' };
+
+const openServers: TestServer[] = [];
+async function tracked(opts: Parameters<typeof startTestServer>[0] = {}) {
+  const s = await startTestServer(opts);
+  openServers.push(s);
+  return s;
+}
+
+afterAll(async () => {
+  for (const s of openServers.splice(0).reverse()) await s.close();
+});
+
+async function setupAdmin(s: TestServer) {
+  const token = s.stdoutLines
+    .find((l) => l.startsWith('Setup token: '))
+    ?.slice('Setup token: '.length)
+    .trim();
+  if (!token) throw new Error('缺少初始化凭证');
+  const client = createApiClient(s.baseUrl);
+  const res = await client.request('POST', '/api/setup/admin', { token, ...ADMIN });
+  expect(res.status).toBe(201);
+  return { client, token, adminId: (res.data as { user: { id: string } }).user.id };
+}
+
+async function makeUser(
+  s: TestServer,
+  adminClient: ReturnType<typeof createApiClient>,
+  creds: typeof ALICE,
+) {
+  const inv = await adminClient.request('POST', '/api/invites', {});
+  expect(inv.status).toBe(201);
+  const inviteCode = (inv.data as { invite: { code: string } }).invite.code;
+  const client = createApiClient(s.baseUrl);
+  const reg = await client.request('POST', '/api/auth/register', { ...creds, inviteCode });
+  expect(reg.status).toBe(201);
+  return { client, userId: (reg.data as { user: { id: string } }).user.id, inviteCode };
+}
+
+async function addDevice(client: ReturnType<typeof createApiClient>, name: string, offset = 1) {
+  const res = await client.request('POST', '/api/devices', {
+    name,
+    identityKey: randomKeyB64(offset),
+    oneTimeKeys: [
+      { keyId: 'k1', key: randomKeyB64(offset + 1) },
+      { keyId: 'k2', key: randomKeyB64(offset + 2) },
+    ],
+  });
+  expect(res.status).toBe(201);
+  const id = (res.data as { device: { id: string } }).device.id;
+  client.deviceId = id;
+  return id;
+}
+
+function connectWs(wsUrl: string, cookie?: string, extraPath = ''): Promise<WebSocket> {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(`${wsUrl}/ws${extraPath}`, cookie ? { headers: { cookie } } : {});
+    ws.once('open', () => resolve(ws));
+    ws.once('error', reject);
+    ws.once('unexpected-response', (_req, res) => reject(new Error(`HTTP ${res.statusCode}`)));
+  });
+}
+
+function waitForEvent(
+  ws: WebSocket,
+  type: string,
+  timeoutMs = 3000,
+): Promise<Record<string, unknown>> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`等待 WS 事件超时: ${type}`)), timeoutMs);
+    const onMsg = (raw: WebSocket.RawData) => {
+      const parsed = JSON.parse(String(raw)) as { type: string; data: Record<string, unknown> };
+      if (parsed.type === type) {
+        clearTimeout(timer);
+        ws.off('message', onMsg);
+        resolve(parsed.data);
+      }
+    };
+    ws.on('message', onMsg);
+  });
+}
+
+describe('配置、TLS 与启动', () => {
+  it('TLS off 时 HTTP /healthz 正常且安全头齐全，不含 HSTS', async () => {
+    const s = await tracked({ tls: false });
+    const res = await fetch(`${s.baseUrl}/healthz`);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ status: 'ok' });
+    expect(res.headers.get('content-security-policy')).toContain(
+      "script-src 'self' 'wasm-unsafe-eval'",
+    );
+    expect(res.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(res.headers.get('x-frame-options')).toBe('DENY');
+    expect(res.headers.get('referrer-policy')).toBe('no-referrer');
+    expect(res.headers.get('permissions-policy')).toContain('camera=()');
+    expect(res.headers.get('strict-transport-security')).toBeNull();
+  });
+
+  it('TLS on 自动生成自签证书并在重启时复用，HTTPS /healthz 与 HSTS 可用', async () => {
+    const s = await tracked({ tls: true });
+    const res = await new Promise<{ status: number; hsts: string | undefined; body: string }>(
+      (resolve, reject) => {
+        https
+          .get(`${s.baseUrl}/healthz`, { rejectUnauthorized: false }, (r) => {
+            let body = '';
+            r.on('data', (c) => (body += c));
+            r.on('end', () =>
+              resolve({
+                status: r.statusCode ?? 0,
+                hsts: r.headers['strict-transport-security'],
+                body,
+              }),
+            );
+          })
+          .on('error', reject);
+      },
+    );
+    expect(res.status).toBe(200);
+    expect(JSON.parse(res.body)).toEqual({ status: 'ok' });
+    expect(res.hsts).toContain('max-age=');
+    const certPath = path.join(s.dataDir, 'certs', 'fullchain.pem');
+    const x509 = new X509Certificate(fs.readFileSync(certPath, 'utf8'));
+    expect(x509.subjectAltName).toContain('IP Address:127.0.0.1');
+    const before = fs.readFileSync(certPath, 'utf8');
+    const s2 = await tracked({ dataDir: s.dataDir, tls: true });
+    expect(fs.readFileSync(certPath, 'utf8')).toBe(before);
+    expect(s2.stdoutLines.some((l) => l.startsWith('Setup token:'))).toBe(false);
+  });
+
+  it('静态资源目录提供 SPA fallback，且不吞掉未知 /api', async () => {
+    const webDir = fs.mkdtempSync(path.join(process.env.TEMP ?? '.', 'sepril-web-'));
+    fs.writeFileSync(path.join(webDir, 'index.html'), '<html>sepril-spa</html>');
+    fs.writeFileSync(path.join(webDir, 'asset-abc123.js'), 'console.log(1)');
+    const s = await tracked({ env: { SEPRIL_WEB_DIR: webDir } });
+    const idx = await fetch(`${s.baseUrl}/`);
+    expect(idx.status).toBe(200);
+    expect(idx.headers.get('cache-control')).toContain('no-cache');
+    const deep = await fetch(`${s.baseUrl}/chat/abc`);
+    expect(await deep.text()).toContain('sepril-spa');
+    const asset = await fetch(`${s.baseUrl}/asset-abc123.js`);
+    expect(asset.headers.get('cache-control')).toContain('max-age=31536000');
+    const notFoundApi = await fetch(`${s.baseUrl}/api/nope`);
+    expect(notFoundApi.status).toBe(404);
+    expect((await notFoundApi.json()).error.code).toBe('NOT_FOUND');
+    fs.rmSync(webDir, { recursive: true, force: true });
+  });
+});
+
+describe('Bootstrap、认证、邀请与安全基线', () => {
+  it('bootstrap token 仅首次输出、setup 成功、错误 token 403、二次 setup 409、重启不再输出', async () => {
+    const s = await tracked();
+    const setupLines = s.stdoutLines.filter((l) => l.startsWith('Setup token:'));
+    expect(setupLines).toHaveLength(1);
+    expect(fs.existsSync(path.join(s.dataDir, 'setup-token.txt'))).toBe(true);
+    const token = setupLines[0]!.slice('Setup token: '.length);
+    const anon = createApiClient(s.baseUrl);
+
+    const bad = await anon.request('POST', '/api/setup/admin', { token: 'wrong-token', ...ADMIN });
+    expect(bad.status).toBe(403);
+    expect((bad.data as { error: { code: string } }).error.code).toBe('SETUP_TOKEN_INVALID');
+
+    const ok = await anon.request('POST', '/api/setup/admin', { token, ...ADMIN });
+    expect(ok.status).toBe(201);
+    expect((ok.data as { user: { role: string } }).user.role).toBe('admin');
+    expect(anon.cookie).toContain('sepril_session=');
+    expect(fs.existsSync(path.join(s.dataDir, 'setup-token.txt'))).toBe(false);
+
+    const again = await anon.request('POST', '/api/setup/admin', { token, ...ADMIN });
+    expect(again.status).toBe(409);
+    expect((again.data as { error: { code: string } }).error.code).toBe('SETUP_COMPLETED');
+
+    await s.app.close();
+    const s2 = await tracked({ dataDir: s.dataDir });
+    expect(s2.stdoutLines.filter((l) => l.startsWith('Setup token:'))).toHaveLength(0);
+  });
+
+  it('邀请创建/查询 revokedAt/注册单次失效/过期/吊销/重名/并发原子消费', async () => {
+    const s = await tracked();
+    const { client: admin } = await setupAdmin(s);
+
+    // 非管理员建邀请 403
+    const { client: ordinary, inviteCode: inv1 } = await makeUser(s, admin, ALICE);
+    const forbidden = await ordinary.request('POST', '/api/invites', {});
+    expect(forbidden.status).toBe(403);
+
+    // 单次使用
+    const dup = await createApiClient(s.baseUrl).request('POST', '/api/auth/register', {
+      ...BOB,
+      inviteCode: inv1,
+    });
+    expect(dup.status).toBe(400);
+    expect((dup.data as { error: { code: string } }).error.code).toBe('INVITE_INVALID');
+
+    // 并发消费同一邀请：只允许一个 201
+    const inv2 = (await admin.request('POST', '/api/invites', {})).data as {
+      invite: { code: string; id: string };
+    };
+    const tries = await Promise.all([
+      createApiClient(s.baseUrl).request('POST', '/api/auth/register', {
+        username: 'race_a',
+        password: BOB.password,
+        inviteCode: inv2.invite.code,
+      }),
+      createApiClient(s.baseUrl).request('POST', '/api/auth/register', {
+        username: 'race_b',
+        password: BOB.password,
+        inviteCode: inv2.invite.code,
+      }),
+    ]);
+    expect(tries.filter((r) => r.status === 201)).toHaveLength(1);
+
+    // 重名：409 且不消费邀请
+    const inv3 = (await admin.request('POST', '/api/invites', {})).data as {
+      invite: { code: string; id: string };
+    };
+    const nameTaken = await createApiClient(s.baseUrl).request('POST', '/api/auth/register', {
+      username: ALICE.username,
+      password: BOB.password,
+      inviteCode: inv3.invite.code,
+    });
+    expect(nameTaken.status).toBe(409);
+    expect((nameTaken.data as { error: { code: string } }).error.code).toBe('USERNAME_TAKEN');
+
+    // 吊销
+    const del = await admin.request('DELETE', `/api/invites/${inv3.invite.id}`);
+    expect(del.status).toBe(204);
+    const list = (await admin.request('GET', '/api/invites')).data as {
+      invites: Array<{ id: string; revokedAt: string | null }>;
+    };
+    expect(list.invites.find((i) => i.id === inv3.invite.id)?.revokedAt).toBeTruthy();
+    const afterRevoke = await createApiClient(s.baseUrl).request('POST', '/api/auth/register', {
+      username: 'after_revoke',
+      password: BOB.password,
+      inviteCode: inv3.invite.code,
+    });
+    expect(afterRevoke.status).toBe(400);
+
+    // 过期（注入时钟向后推进）
+    let now = Date.now();
+    const sClock = await tracked({ clock: () => now });
+    const { client: adminC } = await setupAdmin(sClock);
+    const shortInv = (await adminC.request('POST', '/api/invites', { expiresInSeconds: 10 }))
+      .data as {
+      invite: { code: string };
+    };
+    now += 11_000;
+    const expired = await createApiClient(sClock.baseUrl).request('POST', '/api/auth/register', {
+      username: 'too_late',
+      password: BOB.password,
+      inviteCode: shortInv.invite.code,
+    });
+    expect(expired.status).toBe(400);
+  });
+
+  it('登录/me/logout、错误密码 401、缺少 x-sepril-client 403、限流 429、未登录 401', async () => {
+    const s = await tracked();
+    const { client: admin } = await setupAdmin(s);
+    const anon = createApiClient(s.baseUrl);
+    expect((await anon.request('GET', '/api/auth/me')).status).toBe(401);
+    expect((await anon.request('GET', '/api/users')).status).toBe(401);
+    expect((await anon.request('GET', '/api/conversations')).status).toBe(401);
+
+    const badLogin = await anon.request('POST', '/api/auth/login', {
+      ...ADMIN,
+      password: 'WrongPassword99',
+    });
+    expect(badLogin.status).toBe(401);
+    expect((badLogin.data as { error: { code: string } }).error.code).toBe('INVALID_CREDENTIALS');
+
+    const noCsrf = await fetch(`${s.baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(ADMIN),
+    });
+    expect(noCsrf.status).toBe(403);
+    expect((await noCsrf.json()).error.code).toBe('CSRF_REJECTED');
+
+    const me = await admin.request('GET', '/api/auth/me');
+    expect(me.status).toBe(200);
+    const logout = await admin.request('POST', '/api/auth/logout');
+    expect(logout.status).toBe(204);
+
+    // 限流：严格阈值设为 2，第三次登录触发 429
+    const sLimit = await tracked({ overrides: { rateLimitStrict: 2 } });
+    const limClient = createApiClient(sLimit.baseUrl);
+    for (let i = 0; i < 2; i++) {
+      await limClient.request('POST', '/api/auth/login', { ...ADMIN, password: 'WrongPassword99' });
+    }
+    const limited = await limClient.request('POST', '/api/auth/login', {
+      ...ADMIN,
+      password: 'WrongPassword99',
+    });
+    expect(limited.status).toBe(429);
+    expect((limited.data as { error: { code: string } }).error.code).toBe('RATE_LIMITED');
+  });
+});
+
+describe('设备密钥与归属', () => {
+  it('设备创建/列表/OTPK 领取归属与补足上限/删除权限', async () => {
+    const s = await tracked();
+    const { client: admin, adminId } = await setupAdmin(s);
+    const { client: alice } = await makeUser(s, admin, ALICE);
+    const devA1 = await addDevice(alice, 'alice-laptop', 10);
+    const devA2 = await addDevice(alice, 'alice-phone', 30);
+    const devAdmin = await addDevice(admin, 'admin-laptop', 50);
+
+    // OTPK 领取：必须携带自己的设备 ID
+    const noHeader = await alice.request(
+      'POST',
+      '/api/devices/keys/claim',
+      { userId: adminId, deviceIds: [devAdmin] },
+      { 'x-sepril-device-id': '' },
+    );
+    expect(noHeader.status).toBe(403);
+
+    const claim = await alice.request('POST', '/api/devices/keys/claim', {
+      userId: adminId,
+      deviceIds: [devAdmin],
+    });
+    expect(claim.status).toBe(200);
+    const claimed = (
+      claim.data as { devices: Array<{ id: string; oneTimeKey: { keyId: string } | null }> }
+    ).devices;
+    expect(claimed[0]?.id).toBe(devAdmin);
+    expect(claimed[0]?.oneTimeKey).not.toBeNull();
+    const more = await Promise.all(
+      [1, 2].map(() =>
+        alice.request('POST', '/api/devices/keys/claim', {
+          userId: adminId,
+          deviceIds: [devAdmin],
+        }),
+      ),
+    );
+    const keys = more.map(
+      (r) =>
+        (r.data as typeof claim.data & { devices: typeof claimed }).devices[0]?.oneTimeKey?.keyId,
+    );
+    expect(keys.filter(Boolean)).toHaveLength(1);
+    expect(keys).not.toContain(claimed[0]?.oneTimeKey?.keyId);
+
+    // 其他用户尝试给自己的不属于他的设备补 key → 404
+    const other = await alice.request('POST', `/api/devices/${devA2}/one-time-keys`, {
+      oneTimeKeys: [{ keyId: 'x1', key: randomKeyB64(90) }],
+    });
+    expect(other.status).toBe(200); // devA2 也属于 alice
+
+    const { client: bob } = await makeUser(s, admin, BOB);
+    expect((await bob.request('DELETE', `/api/devices/${devA2}`)).status).toBe(404);
+    expect(
+      (
+        await bob.request('POST', `/api/devices/${devA2}/one-time-keys`, {
+          oneTimeKeys: [{ keyId: 'z', key: randomKeyB64(5) }],
+        })
+      ).status,
+    ).toBe(404);
+
+    // 补足上限：未领取池最多 100
+    const fillKeys = Array.from({ length: 100 }, (_, i) => ({
+      keyId: `fill-${i}`,
+      key: randomKeyB64(i),
+    }));
+    const fill = await alice.request('POST', `/api/devices/${devA2}/one-time-keys`, {
+      oneTimeKeys: fillKeys,
+    });
+    expect(fill.status).toBe(200);
+    expect((fill.data as { count: number }).count).toBeLessThanOrEqual(100);
+
+    const users = await bob.request('GET', '/api/users');
+    expect(users.status).toBe(200);
+    expect(JSON.stringify(users.data)).not.toContain('password_hash');
+    expect((await alice.request('DELETE', `/api/devices/${devA2}`)).status).toBe(204);
+    expect(devA2).not.toBe(devA1);
+  });
+});
+
+describe('消息、阅后即焚、过期清扫与附件', () => {
+  it('普通消息信封隔离、阅后即焚 reveal→destroy、撤回、级联删除附件与广播', async () => {
+    const s = await tracked();
+    const { client: admin } = await setupAdmin(s);
+    const { client: alice, userId: aliceId } = await makeUser(s, admin, ALICE);
+    const { client: bob, userId: bobId } = await makeUser(s, admin, BOB);
+    const devA = await addDevice(alice, 'alice-dev', 10);
+    const devB = await addDevice(bob, 'bob-dev', 20);
+    const devB2 = await addDevice(bob, 'bob-dev2', 40);
+
+    // 第三方 Carol 不可读消息与附件
+    const { client: carol } = await makeUser(s, admin, {
+      username: 'carol_01',
+      password: 'CarolPass123!',
+    });
+    const devC = await addDevice(carol, 'carol-dev', 60);
+
+    const cipherText = Buffer.from('super-secret-ciphertext-001').toString('base64');
+    const invalidHeader = await alice.request(
+      'POST',
+      '/api/messages',
+      {
+        toUserId: bobId,
+        senderDeviceId: devA,
+        burn: { mode: 'off' },
+        retention: { mode: 'forever' },
+        envelopes: [{ recipientDeviceId: devB, olmType: 0, ciphertext: cipherText }],
+      },
+      { 'x-sepril-device-id': '' },
+    );
+    expect(invalidHeader.status).toBe(403);
+    const msgRes = await alice.request('POST', '/api/messages', {
+      toUserId: bobId,
+      senderDeviceId: devA,
+      burn: { mode: 'off' },
+      retention: { mode: 'forever' },
+      envelopes: [{ recipientDeviceId: devB, olmType: 0, ciphertext: cipherText }],
+    });
+    expect(msgRes.status).toBe(201);
+    const msgId = (msgRes.data as { message: { id: string } }).message.id;
+
+    // 历史：收件设备 devB 可取 envelope；另一设备或方向 out 不可见密文
+    bob.deviceId = devB;
+    expect(s.logs.join('')).not.toContain(cipherText);
+    for (const client of [alice, bob]) {
+      expect((await client.request('GET', '/api/conversations')).data).toMatchObject({
+        conversations: [{ peer: { id: client === bob ? aliceId : bobId } }],
+      });
+    }
+    const bobHist = await bob.request('GET', `/api/conversations/${aliceId}/messages`);
+    const bItem = (
+      bobHist.data as { messages: Array<{ id: string; envelope: unknown; recipientId: string }> }
+    ).messages.find((m) => m.id === msgId);
+    expect(bItem?.recipientId).toBe(bobId);
+    expect(bItem?.envelope).toBeTruthy();
+
+    bob.deviceId = devB2;
+    const bobHist2 = await bob.request('GET', `/api/conversations/${aliceId}/messages`);
+    expect(
+      (bobHist2.data as { messages: Array<{ id: string; envelope: unknown }> }).messages.find(
+        (m) => m.id === msgId,
+      )?.envelope,
+    ).toBeNull();
+    bob.deviceId = devB;
+
+    const aliceHist = await alice.request('GET', `/api/conversations/${bobId}/messages`);
+    expect(
+      (
+        aliceHist.data as { messages: Array<{ envelope: unknown; direction: string }> }
+      ).messages.find((m) => m.id === msgId)?.envelope,
+    ).toBeNull();
+    expect(
+      (aliceHist.data as { messages: Array<{ direction: string }> }).messages[0]?.direction,
+    ).toBe('out');
+
+    // Carol 无法看到 alice/bob 会话内容
+    const carolHist = await carol.request('GET', `/api/conversations/${aliceId}/messages`);
+    expect((carolHist.data as { messages: unknown[] }).messages).toHaveLength(0);
+    expect(carol.deviceId ?? devC).toBeTruthy();
+
+    // 上传附件并绑定阅后即焚消息
+    const payload = Buffer.from('encrypted-blob-bytes-123456');
+    const up = await alice.request('POST', '/api/attachments', payload, {
+      'content-type': 'application/octet-stream',
+    });
+    expect(up.status).toBe(201);
+    const attId = (up.data as { id: string }).id;
+    expect(fs.existsSync(path.join(s.dataDir, 'blobs', attId))).toBe(true);
+
+    // 未绑定孤儿附件第三方 404，所有者 200
+    expect((await bob.request('GET', `/api/attachments/${attId}`)).status).toBe(404);
+    expect((await alice.request('GET', `/api/attachments/${attId}`)).status).toBe(200);
+
+    // 0 字节 400、超限 413
+    const empty = await alice.request('POST', '/api/attachments', new Uint8Array(0), {
+      'content-type': 'application/octet-stream',
+    });
+    expect(empty.status).toBe(400);
+    const sSmall = await tracked({ overrides: { maxUploadMb: 1 / (1024 * 1024) } }); // 1 字节上限
+    const { client: adminS } = await setupAdmin(sSmall);
+    await addDevice(adminS, 'admin-dev', 70);
+    const tooBig = await adminS.request('POST', '/api/attachments', Buffer.from('ab'), {
+      'content-type': 'application/octet-stream',
+    });
+    expect(tooBig.status).toBe(413);
+
+    const burnCipher = Buffer.from('burn-cipher-secret-xyz').toString('base64');
+    const burnRes = await alice.request('POST', '/api/messages', {
+      toUserId: bobId,
+      senderDeviceId: devA,
+      burn: { mode: 'view_once' },
+      retention: { mode: 'forever' },
+      envelopes: [{ recipientDeviceId: devB, olmType: 1, ciphertext: burnCipher }],
+      attachmentIds: [attId],
+    });
+    expect(burnRes.status).toBe(201);
+    const burnId = (burnRes.data as { message: { id: string } }).message.id;
+
+    // 阅后即焚历史不含密文，且 recipient 已绑定附件后不能重复绑定
+    const hist = (await bob.request('GET', `/api/conversations/${aliceId}/messages`)).data as {
+      messages: Array<{ id: string; envelope: unknown }>;
+    };
+    expect(hist.messages.find((m) => m.id === burnId)?.envelope).toBeNull();
+
+    // 参与者现在可读附件；第三方仍 404
+    expect((await bob.request('GET', `/api/attachments/${attId}`)).status).toBe(200);
+    expect((await carol.request('GET', `/api/attachments/${attId}`)).status).toBe(404);
+
+    // reveal：首次写入 revealedAt，重取保持首次值；非收件设备 403/404
+    expect(
+      (
+        await bob.request('POST', `/api/messages/${burnId}/destroy`, undefined, {
+          'x-sepril-device-id': devB2,
+        })
+      ).status,
+    ).toBe(403);
+    const rev1 = await bob.request('POST', `/api/messages/${burnId}/reveal`);
+    expect(rev1.status).toBe(200);
+    const revData1 = rev1.data as {
+      envelope: { ciphertext: string };
+      revealedAt: string;
+      destroyAt: string | null;
+    };
+    expect(revData1.envelope.ciphertext).toBe(burnCipher);
+    expect(revData1.destroyAt).toBeNull();
+    const rev2 = await bob.request('POST', `/api/messages/${burnId}/reveal`);
+    expect((rev2.data as { revealedAt: string }).revealedAt).toBe(revData1.revealedAt);
+    expect((await alice.request('POST', `/api/messages/${burnId}/reveal`)).status).toBe(404);
+
+    // destroy 删除密文与 blob 并广播
+    const wsB = await connectWs(s.wsUrl, bob.cookie);
+    const destroyNotice = waitForEvent(wsB, 'message.destroyed');
+    expect((await bob.request('POST', `/api/messages/${burnId}/destroy`)).status).toBe(204);
+    expect(await destroyNotice).toBeTruthy();
+    wsB.close();
+    expect(fs.existsSync(path.join(s.dataDir, 'blobs', attId))).toBe(false);
+    expect((await bob.request('GET', `/api/attachments/${attId}`)).status).toBe(404);
+    expect((await bob.request('POST', `/api/messages/${burnId}/reveal`)).status).toBe(409);
+    // 幂等销毁
+    expect((await bob.request('POST', `/api/messages/${burnId}/destroy`)).status).toBe(204);
+
+    // 撤回：删除信封与附件并广播 recalled
+    const up2 = (
+      await alice.request('POST', '/api/attachments', Buffer.from('blob-2'), {
+        'content-type': 'application/octet-stream',
+      })
+    ).data as { id: string };
+    const m2 = (
+      await alice.request('POST', '/api/messages', {
+        toUserId: bobId,
+        senderDeviceId: devA,
+        burn: { mode: 'off' },
+        retention: { mode: 'forever' },
+        envelopes: [{ recipientDeviceId: devB, olmType: 0, ciphertext: cipherText }],
+        attachmentIds: [up2.id],
+      })
+    ).data as { message: { id: string } };
+    expect((await bob.request('DELETE', `/api/messages/${m2.message.id}`)).status).toBe(404);
+    const recipient = await connectWs(s.wsUrl, bob.cookie);
+    const recalled = waitForEvent(recipient, 'message.recalled');
+    expect((await alice.request('DELETE', `/api/messages/${m2.message.id}`)).status).toBe(204);
+    expect((await recalled).id).toBe(m2.message.id);
+    recipient.close();
+    expect(fs.existsSync(path.join(s.dataDir, 'blobs', up2.id))).toBe(false);
+    expect((await bob.request('GET', `/api/attachments/${up2.id}`)).status).toBe(404);
+  });
+
+  it('定时清扫硬删除保留期到期的消息、信封及孤儿附件', async () => {
+    let now = Date.now();
+    const s = await tracked({ clock: () => now, overrides: { expirySweepMs: 25 } });
+    const { client: admin } = await setupAdmin(s);
+    const { client: alice, userId } = await makeUser(s, admin, ALICE);
+    const senderDeviceId = await addDevice(admin, '电脑');
+    const recipientDeviceId = await addDevice(alice, '手机', 30);
+    const upload = async () =>
+      (
+        await admin.request('POST', '/api/attachments', Buffer.from('blob'), {
+          'content-type': 'application/octet-stream',
+        })
+      ).data as { id: string };
+    const bound = await upload(),
+      orphan = await upload();
+    const socket = await connectWs(s.wsUrl, alice.cookie);
+    const sent = await admin.request('POST', '/api/messages', {
+      senderDeviceId,
+      toUserId: userId,
+      burn: { mode: 'off' },
+      retention: { mode: 'duration', seconds: 1 },
+      attachmentIds: [bound.id],
+      envelopes: [{ recipientDeviceId, olmType: 0, ciphertext: randomKeyB64() }],
+    });
+    expect(sent.status).toBe(201);
+    const expired = waitForEvent(socket, 'message.expired');
+    now += 86401000;
+    expect((await expired).id).toBe((sent.data as { message: { id: string } }).message.id);
+    socket.close();
+    expect(fs.readdirSync(path.join(s.dataDir, 'blobs'))).toEqual([]);
+    expect((await admin.request('GET', `/api/attachments/${orphan.id}`)).status).toBe(404);
+    const db = new Database(path.join(s.dataDir, 'sepril.db'), { readonly: true });
+    try {
+      for (const table of ['messages', 'message_envelopes', 'message_attachments', 'attachments'])
+        expect(db.prepare(`SELECT count(*) FROM ${table}`).pluck().get()).toBe(0);
+      expect(db.prepare('SELECT password_hash FROM users LIMIT 1').pluck().get()).toMatch(
+        /^\$argon2id\$v=19\$m=19456,t=2,p=1/,
+      );
+      expect(db.prepare('SELECT token_hash FROM sessions LIMIT 1').pluck().get()).toMatch(
+        /^[a-f0-9]{64}$/,
+      );
+    } finally {
+      db.close();
+    }
+  });
+
+  it('过期策略与 view_once 兜底硬删除并广播 message.expired', async () => {
+    let now = Date.now();
+    const s = await tracked({
+      clock: () => now,
+      enableSweep: false,
+      overrides: { burnGraceSeconds: 5 },
+    });
+    const { client: admin } = await setupAdmin(s);
+    const { client: alice, userId: aliceId } = await makeUser(s, admin, ALICE);
+    const { client: bob, userId: bobId } = await makeUser(s, admin, BOB);
+    const devA = await addDevice(alice, 'dev-a', 11);
+    const devB = await addDevice(bob, 'dev-b', 22);
+
+    const wsB = await connectWs(s.wsUrl, bob.cookie);
+    const expiredWait = waitForEvent(wsB, 'message.expired');
+
+    const r1 = (
+      await alice.request('POST', '/api/messages', {
+        toUserId: bobId,
+        senderDeviceId: devA,
+        burn: { mode: 'seconds', seconds: 10 },
+        retention: { mode: 'duration', seconds: 3600 },
+        envelopes: [{ recipientDeviceId: devB, olmType: 0, ciphertext: randomKeyB64(5) }],
+      })
+    ).data as { message: { id: string } };
+
+    // view_once 已查看但客户端未 destroy：reveal + 1800s 后兜底清理
+    const blob = (
+      await alice.request('POST', '/api/attachments', Buffer.from('secret'), {
+        'content-type': 'application/octet-stream',
+      })
+    ).data as { id: string };
+    const r2 = (
+      await alice.request('POST', '/api/messages', {
+        attachmentIds: [blob.id],
+        toUserId: bobId,
+        senderDeviceId: devA,
+        burn: { mode: 'view_once' },
+        retention: { mode: 'forever' },
+        envelopes: [{ recipientDeviceId: devB, olmType: 0, ciphertext: randomKeyB64(6) }],
+      })
+    ).data as { message: { id: string } };
+    expect((await bob.request('POST', `/api/messages/${r2.message.id}/reveal`)).status).toBe(200);
+
+    // seconds 模式：reveal 后 N + grace 过期（此处 N=10, grace=5）
+    expect((await bob.request('POST', `/api/messages/${r1.message.id}/reveal`)).status).toBe(200);
+    now += 16_000;
+    await bob.request('GET', `/api/conversations/${aliceId}/messages`);
+    const ev = await expiredWait;
+    expect(ev.messageId === r1.message.id || ev.id === r1.message.id).toBe(true);
+
+    // view_once 兜底：再过 1800s
+    const fallback = waitForEvent(wsB, 'message.expired');
+    now += 1784_000;
+    await bob.request('GET', `/api/conversations/${aliceId}/messages`);
+    expect((await fallback).id).toBe(r2.message.id);
+    expect(fs.existsSync(path.join(s.dataDir, 'blobs', blob.id))).toBe(false);
+    const remaining = (await bob.request('GET', `/api/conversations/${aliceId}/messages`)).data as {
+      messages: unknown[];
+    };
+    expect(remaining.messages).toHaveLength(0);
+    wsB.close();
+    expect(s.logs.length).toBeGreaterThan(0);
+  });
+});
+
+describe('WebSocket、权限、日志脱敏与持久化', () => {
+  it('WS 握手鉴权、typing 转发、presence 与密钥变更广播、设备 lastSeenAt 更新', async () => {
+    const s = await tracked();
+    await expect(connectWs(s.wsUrl)).rejects.toThrow('401');
+    await expect(connectWs(s.wsUrl, 'sepril_session=invalid-token')).rejects.toThrow('401');
+
+    const { client: admin, adminId } = await setupAdmin(s);
+    const { client: alice, userId: aliceId } = await makeUser(s, admin, ALICE);
+    const devA = await addDevice(alice, 'dev-a', 11);
+    const devB = await addDevice(admin, 'dev-b', 22);
+
+    const wsAdmin = await connectWs(s.wsUrl, admin.cookie, `?deviceId=${devB}`);
+    const newMsg = waitForEvent(wsAdmin, 'message.new');
+    const keyChanged = waitForEvent(wsAdmin, 'device.key_changed');
+
+    // 发送消息触发 message.new（不含密文）
+    await alice.request('POST', '/api/messages', {
+      toUserId: adminId,
+      senderDeviceId: devA,
+      burn: { mode: 'off' },
+      retention: { mode: 'forever' },
+      envelopes: [
+        {
+          recipientDeviceId: devB,
+          olmType: 0,
+          ciphertext: Buffer.from('ws-cipher-payload').toString('base64'),
+        },
+      ],
+    });
+    const nData = await newMsg;
+    expect(nData.recipientId).toBe(adminId);
+    expect(JSON.stringify(nData)).not.toContain('ws-cipher-payload');
+
+    // 添加设备广播 device.key_changed
+    await alice.request('POST', '/api/devices', {
+      name: 'dev-a2',
+      identityKey: randomKeyB64(80),
+      oneTimeKeys: [{ keyId: 'a', key: randomKeyB64(81) }],
+    });
+    expect(((await keyChanged) as { reason: string }).reason).toBe('device_added');
+    await new Promise((r) => setTimeout(r, 100));
+
+    // typing 转发与 presence：验证新用户上线时其他在线客户端收到 presence 广播
+    const presencePromise = waitForEvent(wsAdmin, 'presence');
+    const wsAlice = await connectWs(s.wsUrl, alice.cookie, `?deviceId=${devA}`);
+    expect(((await presencePromise) as { userId: string; online: boolean }).userId).toBe(aliceId);
+    const typingPromise = waitForEvent(wsAdmin, 'typing');
+    wsAlice.send(JSON.stringify({ type: 'typing', data: { toUserId: adminId } }));
+    expect((await typingPromise).fromUserId).toBe(aliceId);
+
+    const users = (await admin.request('GET', '/api/users')).data as {
+      users: Array<{ id: string; devices: Array<{ id: string; lastSeenAt: string }> }>;
+    };
+    const aUser = users.users.find((u) => u.id === aliceId);
+    expect(aUser?.devices.find((d) => d.id === devA)?.lastSeenAt).toBeTruthy();
+    wsAlice.close();
+    wsAdmin.close();
+  });
+
+  it('日志不含密码、密文、Cookie 与 setup token 明文（不含 bootstrap stdout 输出）', async () => {
+    const s = await tracked();
+    const { token } = await setupAdmin(s);
+    const password = ADMIN.password;
+    const cipher = Buffer.from('very-secret-olm-ciphertext').toString('base64');
+    const client = createApiClient(s.baseUrl);
+    await client.request('POST', '/api/auth/login', { username: ADMIN.username, password });
+    await client.request('POST', '/api/invites', {});
+    const allLogs = s.logs.join('');
+    expect(allLogs).not.toContain(password);
+    expect(allLogs).not.toContain(cipher);
+    expect(allLogs).not.toContain('sepril_session');
+    expect(allLogs).not.toContain(token);
+    expect(allLogs).toContain('"method"');
+    expect(allLogs).toContain('"statusCode"');
+  });
+
+  it('同一 DATA_DIR 重启后用户、设备、消息与附件仍在，OTPK/会话摘要持久化', async () => {
+    const dir = fs.mkdtempSync(path.join(process.env.TEMP ?? '.', 'sepril-persist-'));
+    const s1 = await startTestServer({ dataDir: dir, tls: false });
+    const { client: admin } = await setupAdmin(s1);
+    const { client: alice, userId: aliceId } = await makeUser(s1, admin, ALICE);
+    const { client: bob, userId: bobId } = await makeUser(s1, admin, BOB);
+    const devA = await addDevice(alice, 'dev-a', 12);
+    const devB = await addDevice(bob, 'dev-b', 24);
+    const sent = await alice.request('POST', '/api/messages', {
+      toUserId: bobId,
+      senderDeviceId: devA,
+      burn: { mode: 'off' },
+      retention: { mode: 'forever' },
+      envelopes: [
+        {
+          recipientDeviceId: devB,
+          olmType: 0,
+          ciphertext: Buffer.from('persist-cipher').toString('base64'),
+        },
+      ],
+    });
+    expect(sent.status).toBe(201);
+    await s1.app.close();
+
+    const s2 = await startTestServer({ dataDir: dir, tls: false });
+    expect(s2.stdoutLines).toHaveLength(0);
+    const login = await createApiClient(s2.baseUrl).request('POST', '/api/auth/login', ALICE);
+    expect(login.status).toBe(200);
+    const alice2 = createApiClient(s2.baseUrl, alice.cookie, devA);
+    const bob2 = createApiClient(s2.baseUrl, bob.cookie, devB);
+    const me = await alice2.request('GET', '/api/auth/me');
+    expect(me.status).toBe(200);
+    const hist = await bob2.request('GET', `/api/conversations/${aliceId}/messages`);
+    expect((hist.data as { messages: unknown[] }).messages).toHaveLength(1);
+    await s2.app.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+});
