@@ -28,6 +28,24 @@ export function initOlm() {
 // REST 使用标准带填充 base64；Olm 只接受无填充的密钥。
 const raw = (s: string) => s.replace(/=+$/, '');
 const padded = (s: string) => s.padEnd(Math.ceil(s.length / 4) * 4, '=');
+export async function derivePickleKey(deviceKey: Uint8Array) {
+  if (deviceKey.length !== 32) throw new Error('设备密钥长度错误');
+  const material = await crypto.subtle.importKey('raw', new Uint8Array(deviceKey), 'HKDF', false, [
+    'deriveBits',
+  ]);
+  return new Uint8Array(
+    await crypto.subtle.deriveBits(
+      {
+        name: 'HKDF',
+        hash: 'SHA-256',
+        salt: new Uint8Array(32),
+        info: new TextEncoder().encode('sepril/pickle/v1'),
+      },
+      material,
+      256,
+    ),
+  );
+}
 export interface Snapshot {
   deviceKey: Uint8Array;
   account: string;
@@ -53,26 +71,7 @@ export class OlmDevice {
   }
   static async open(saved?: Snapshot) {
     const deviceKey = saved ? new Uint8Array(saved.deviceKey) : randomBytes(32);
-    if (deviceKey.length !== 32) throw new Error('设备密钥长度错误');
-    const material = await crypto.subtle.importKey(
-      'raw',
-      new Uint8Array(deviceKey),
-      'HKDF',
-      false,
-      ['deriveBits'],
-    );
-    const key = new Uint8Array(
-      await crypto.subtle.deriveBits(
-        {
-          name: 'HKDF',
-          hash: 'SHA-256',
-          salt: new Uint8Array(32),
-          info: new TextEncoder().encode('sepril/pickle/v1'),
-        },
-        material,
-        256,
-      ),
-    );
+    const key = await derivePickleKey(deviceKey);
     const d = new OlmDevice(await initOlm(), deviceKey, key);
     try {
       if (!saved) d.account.create();

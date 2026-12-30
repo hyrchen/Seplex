@@ -10,6 +10,7 @@ import {
 } from '@sepril/shared';
 import { ApiClient, type WsEvent } from './api.js';
 import { OlmDevice } from './olm.js';
+import { createGroupMessaging } from './group.js';
 import { openStorage, type Storage, type LocalDevice } from './storage.js';
 import { burnState, resolveRetention, scheduleExpiry } from './policy.js';
 import { encryptStream, decryptStream } from './attachments.js';
@@ -269,11 +270,27 @@ export async function openMessaging(
       if (m.burn.mode !== 'off') visible.set(id, payload);
       return payload;
     }
+    const { close: closeGroups, ...groups } = await createGroupMessaging({
+      api,
+      db,
+      self,
+      olm,
+      schema: payloadSchema,
+      run,
+      replenish,
+      onRemove,
+      onError,
+      async saveGroup(update) {
+        self.snapshot = olm.snapshot();
+        await db.save(self, undefined, update);
+      },
+    });
     async function close() {
       stopped = true;
       for (const cancel of timers.values()) cancel();
       visible.clear();
       await queue;
+      closeGroups();
       for (const cancel of timers.values()) cancel();
       olm.free();
       api.deviceId = undefined;
@@ -282,6 +299,7 @@ export async function openMessaging(
       deviceId: self.deviceId,
       identityKey: olm.identityKey,
       store: db,
+      groups,
       deadline: (id: string) => deadlines.get(id) ?? null,
       send: (...args: Parameters<typeof send>) => run(() => send(...args)),
       receive: (m: MessageListItem) => run(() => receive(m, false)),
@@ -294,6 +312,7 @@ export async function openMessaging(
         await remove(id);
       },
       async handleEvent(event: WsEvent) {
+        groups.handleEvent(event);
         if (
           event.type === 'message.destroyed' ||
           event.type === 'message.expired' ||

@@ -23,6 +23,24 @@ const meta = z.object({
   destroyedAt: nullable,
   hasAttachments: z.boolean(),
 });
+const groupMeta = meta.omit({ recipientId: true }).extend({ groupId: id, sessionId: id });
+const groupDetail = z.object({
+  id,
+  name: id,
+  ownerId: id,
+  createdAt: date,
+  members: z
+    .object({
+      userId: id,
+      username: id,
+      role: z.enum(['owner', 'member']),
+      joinedAt: date,
+      devices: device.array(),
+    })
+    .array(),
+});
+const groupKey = envelope.extend({ id, senderDeviceId: id, sessionId: id, createdAt: date });
+const groupPath = (key: string) => `/api/groups/${segment(key)}`;
 const item = meta.extend({ direction: z.enum(['in', 'out']), envelope: envelope.nullable() });
 const segment = (s: string) => {
   if (!s || s === '.' || s === '..') throw new Error('标识无效');
@@ -164,6 +182,60 @@ export class ApiClient {
   revokeDevice(key: string) {
     return this.empty('/api/devices/' + segment(key), 'DELETE');
   }
+  group(key: string) {
+    return this.json(z.object({ group: groupDetail }), groupPath(key));
+  }
+  groupSessionKeys(key: string) {
+    return this.json(z.object({ sessionKeys: groupKey.array() }), groupPath(key) + '/session-keys');
+  }
+  postGroupSessionKeys(key: string, body: shared.PostGroupSessionKeysRequest) {
+    return this.json(
+      z.object({ stored: z.number().int().nonnegative() }),
+      groupPath(key) + '/session-keys',
+      'POST',
+      shared.postGroupSessionKeysRequestSchema.parse(body),
+    );
+  }
+  groupMessages(key: string, query: shared.HistoryQuery = {}) {
+    const q = new URLSearchParams();
+    if (query.before) q.set('before', query.before);
+    if (query.limit !== undefined) q.set('limit', String(query.limit));
+    return this.json(
+      z.object({
+        messages: groupMeta
+          .extend({ ciphertext: shared.base64CiphertextSchema.nullable() })
+          .array(),
+      }),
+      groupPath(key) + '/messages' + (q.size ? '?' + q : ''),
+    );
+  }
+  sendGroupMessage(key: string, body: shared.CreateGroupMessageRequest) {
+    return this.json(
+      z.object({ message: groupMeta }),
+      groupPath(key) + '/messages',
+      'POST',
+      shared.createGroupMessageRequestSchema.parse(body),
+    );
+  }
+  revealGroupMessage(key: string, mid: string) {
+    return this.json(
+      z.object({
+        ciphertext: shared.base64CiphertextSchema,
+        sessionId: id,
+        revealedAt: date,
+        burn: shared.burnPolicySchema,
+        destroyAt: nullable,
+      }),
+      `${groupPath(key)}/messages/${segment(mid)}/reveal`,
+      'POST',
+    );
+  }
+  destroyGroupMessage(key: string, mid: string) {
+    return this.empty(`${groupPath(key)}/messages/${segment(mid)}/destroy`);
+  }
+  recallGroupMessage(key: string, mid: string) {
+    return this.empty(`${groupPath(key)}/messages/${segment(mid)}`, 'DELETE');
+  }
   conversations() {
     return this.json(
       z.object({
@@ -219,7 +291,19 @@ export class ApiClient {
 const frame = <T extends shared.WsEventName, D extends z.ZodTypeAny>(type: T, data: D) =>
   z.object({ type: z.literal(type), data });
 const message = z.object({ id, messageId: id });
+const groupEvent = message.extend({ groupId: id });
 const events = z.discriminatedUnion('type', [
+  frame(
+    'group.updated',
+    z.object({ groupId: id, id, name: id, ownerId: id, memberIds: id.array() }),
+  ),
+  frame('group.deleted', z.object({ groupId: id, id })),
+  frame('group.session_key', z.object({ groupId: id, sessionId: id, senderDeviceId: id })),
+  frame('group.message.new', groupMeta),
+  frame('group.message.revealed', groupEvent.extend({ revealedAt: date, destroyAt: nullable })),
+  frame('group.message.destroyed', groupEvent.extend({ destroyedAt: date })),
+  frame('group.message.recalled', groupEvent.extend({ recalledAt: date })),
+  frame('group.message.expired', groupEvent),
   frame('message.new', meta.extend({ recipientDeviceIds: id.array() })),
   frame('message.revealed', message.extend({ recipientId: id, revealedAt: date })),
   frame('message.destroyed', message.extend({ destroyedAt: date })),
