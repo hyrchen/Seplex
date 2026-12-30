@@ -8,6 +8,7 @@ import { route, explain } from '@/lib/account';
 import { cn } from '@/lib/utils';
 import { Auth, Brand } from '@/components/auth';
 import { Settings } from '@/components/settings';
+import { ChatPage } from '@/features/chat';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
 import './index.css';
@@ -54,11 +55,7 @@ function Shell({
         {settings ? (
           <Settings session={session} onReset={onReset} />
         ) : (
-          <div className="m-auto p-6 text-center">
-            <MessagesSquare size={48} className="mx-auto mb-5 text-primary" />
-            <h1 className="text-2xl font-semibold">聊天</h1>
-            <p className="mt-2 text-muted-foreground">群聊/私聊界面即将上线</p>
-          </div>
+          <ChatPage session={session} />
         )}
       </main>
     </div>
