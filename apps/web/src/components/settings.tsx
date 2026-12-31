@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { LogOut, MonitorSmartphone, RefreshCw, Timer, Trash2 } from 'lucide-react';
 import { api, signOut, type Session, type Device } from '@/lib/device';
 import { explain, retentionOptions, policyFromValue } from '@/lib/account';
+import { Invites } from './invites';
 import { Avatar, AvatarFallback } from './ui/avatar';
 import { Badge } from './ui/badge';
 import { Button } from './ui/button';
@@ -178,6 +179,7 @@ export function Settings({
             </ul>
           </CardContent>
         </Card>
+        {user.role === 'admin' && <Invites />}
         <Button
           disabled={busy}
           variant="outline"

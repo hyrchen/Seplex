@@ -75,19 +75,9 @@ docker compose up -d
 
 在“初始化管理员”页填入容器日志中的 Setup token，设置用户名和密码。初始化成功后凭证失效，服务端删除 `/data/setup-token.txt`。请限制容器日志的访问权限。
 
-已有账号可直接登录。Web 端目前没有邀请管理页面。管理员登录后可在 Sepril 同源页面的浏览器控制台执行以下请求，通过 `POST /api/invites` 创建邀请。浏览器会自动携带管理员会话 Cookie，无需复制或分享 Cookie。
+已有账号可直接登录。管理员登录后在“设置 → 邀请管理”中选择有效期（1 小时、1 天、7 天或 30 天）并创建邀请，列表中可复制注册链接或邀请码，也可吊销未使用或已过期的邀请。每个邀请仅能注册一次。
 
-```javascript
-const response = await fetch('/api/invites', {
-  method: 'POST',
-  headers: { 'Content-Type': 'application/json', 'x-sepril-client': 'web' },
-  body: '{}'
-});
-if (!response.ok) throw new Error(`创建邀请失败：${response.status}`);
-(await response.json()).invite.code
-```
-
-将返回的一次性邀请码私下交给受邀人。对方在登录页选择“邀请注册”，填写邀请码、用户名和密码即可。
+将注册链接或邀请码私下交给受邀人。对方打开链接或登录页选择“邀请注册”，填写邀请码、用户名和密码即可加入。
 
 ### 👥 创建群聊与管理成员
 

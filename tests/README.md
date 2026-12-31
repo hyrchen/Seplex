@@ -38,7 +38,7 @@ Windows、Node 26.15.1、npm 12.2.3、Playwright 1.66.1、Chromium 159.0.8154.6�
 
 | 编号 / 级别 | 复现与期望 | 实际与证据 | 涉及文件 |
 |---|---|---|---|
-| UI-01 / P1 | 初始化后以管理员打开聊天及设置，按使用说明尝试生成一次性邀请。应可在 Web 内完成。 | 找不到生成入口，普通用户无法仅靠网页完成邀请流程。`rg -n 'createInvite\\(|/api/invites' apps/web/src` 仅命中 API 封装；`sepril-ui-rXvT7X/rename-0.png` 为管理员主界面。通过 API 创建成功，不是注册服务故障。 | `apps/web/src/main.tsx`、`components/settings.tsx`、`core/api.ts:134`（后两者相对 Web src）；`README.md`（使用说明） |
+| UI-01 / P1（已修复：设置页“邀请管理”提供创建、复制链接/邀请码与吊销） | 初始化后以管理员打开聊天及设置，按使用说明尝试生成一次性邀请。应可在 Web 内完成。 | 找不到生成入口，普通用户无法仅靠网页完成邀请流程。`rg -n 'createInvite\\(|/api/invites' apps/web/src` 仅命中 API 封装；`sepril-ui-rXvT7X/rename-0.png` 为管理员主界面。通过 API 创建成功，不是注册服务故障。 | `apps/web/src/main.tsx`、`components/settings.tsx`、`core/api.ts:134`（后两者相对 Web src）；`README.md`（使用说明） |
 | UI-02 / P2 | 用无 Cookie 的上下文打开初始化或注册页，检查控制台；期望匿名首屏无红色错误。 | 4 个上下文各有一次 `/api/auth/me` 401。属应用处理过的访客探测，非登录失败；脚本单列 `expected`，不豁免其他错误。证据 `sepril-ui-B4zyh2/result.json`。 | `apps/web/src/main.tsx:99–102`、`apps/web/src/core/api.ts` |
 
 ### 测试脚本与环境问题（不计产品缺陷）
