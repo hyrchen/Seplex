@@ -42,8 +42,7 @@ COPY --chmod=0755 docker/entrypoint.sh /usr/local/bin/sepril-entrypoint.sh
 VOLUME ["/data"]
 EXPOSE 8443
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-  CMD node -e "const protocol = process.env.SEPRIL_TLS === 'off' ? 'http' : 'https'; \
-    require(protocol).get({ host: '127.0.0.1', port: process.env.SEPRIL_PORT || 8443, path: '/healthz', rejectUnauthorized: false }, \
+  CMD node -e "require('node:http').get('http://127.0.0.1:${SEPRIL_PORT:-8443}/healthz', \
       res => process.exit(res.statusCode === 200 ? 0 : 1)).on('error', () => process.exit(1))"
 
 ENTRYPOINT ["sepril-entrypoint.sh"]

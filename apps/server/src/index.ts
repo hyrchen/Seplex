@@ -39,7 +39,6 @@ import { registerGroups } from './groups.js';
 import { openDatabase, type Db, type MessageRow } from './db.js';
 import { AppError, errorPayload } from './errors.js';
 import { writeAccessLog, type LogSink } from './logger.js';
-import { ensureTlsMaterial } from './tls.js';
 import { createWsHub, type WsHub } from './ws.js';
 
 const INVITE_DEFAULT = INVITE_DEFAULT_EXPIRES_SECONDS;
@@ -158,18 +157,12 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     fs.rmSync(setupTokenPath, { force: true });
   }
 
-  let tlsMaterial: { cert: string; key: string } | null = null;
-  if (config.tls) tlsMaterial = await ensureTlsMaterial(config.dataDir);
-
-  const baseOpts = {
-    logger: false as const,
+  const app = Fastify({
+    logger: false,
     trustProxy: config.trustProxy,
     forceCloseConnections: true,
     bodyLimit: 34 * 1024 * 1024,
-  };
-  const app: FastifyInstance = tlsMaterial
-    ? Fastify({ ...baseOpts, https: { ...tlsMaterial, minVersion: 'TLSv1.3' } })
-    : Fastify(baseOpts);
+  });
 
   await app.register(fastifyCookie);
   // 附件上传直接透传原始流给处理器，边接收边写入磁盘
@@ -187,8 +180,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     reply.header('X-Frame-Options', 'DENY');
     reply.header('Referrer-Policy', 'no-referrer');
     reply.header('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
-    if (config.tls)
-      reply.header('Strict-Transport-Security', 'max-age=63072000; includeSubDomains');
+    reply.header('Strict-Transport-Security', 'max-age=63072000; includeSubDomains');
     return payload;
   });
 

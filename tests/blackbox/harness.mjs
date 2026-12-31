@@ -2,7 +2,6 @@ import { spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
-import https from 'node:https';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -71,8 +70,6 @@ export function rawRequest(server, options = {}) {
     timeoutMs = 15000,
   } = options;
 
-  const useTls = server.tls === 'on';
-  const mod = useTls ? https : http;
   const reqHeaders = { ...headers };
   const lowerKeys = new Set(Object.keys(reqHeaders).map((k) => k.toLowerCase()));
 
@@ -103,14 +100,13 @@ export function rawRequest(server, options = {}) {
   if (!lowerKeys.has('connection')) reqHeaders['Connection'] = 'close';
 
   return new Promise((resolve, reject) => {
-    const req = mod.request(
+    const req = http.request(
       {
         host: '127.0.0.1',
         port: server.port,
         method: method.toUpperCase(),
         path: reqPath,
         headers: reqHeaders,
-        rejectUnauthorized: false,
         timeout: timeoutMs,
       },
       (res) => {
@@ -223,7 +219,6 @@ async function spawnServerProcess(handle, extraEnv = {}) {
     SEPRIL_HOST: '127.0.0.1',
     SEPRIL_PORT: String(handle.port),
     SEPRIL_DATA_DIR: handle.dataDir,
-    SEPRIL_TLS: handle.tls,
     ...handle.env,
     ...extraEnv,
   };
@@ -338,7 +333,6 @@ export async function waitHealthz(server, timeoutMs = 20000) {
 export async function startServer(options = {}) {
   const {
     entry = process.env.SEPRIL_SERVER_ENTRY || DEFAULT_SERVER_ENTRY,
-    tls = process.env.SEPRIL_TEST_TLS || 'off',
     env = {},
     startupTimeoutMs = 20000,
     keepDataOnCleanup = false,
@@ -350,22 +344,18 @@ export async function startServer(options = {}) {
         '请先完成服务端构建（例如执行 npm run build），或通过 --server <入口路径> / 环境变量 SEPRIL_SERVER_ENTRY 指定已构建入口。',
     );
   }
-  if (!['off', 'on'].includes(tls)) {
-    throw new Error(`SEPRIL_TLS 仅支持 off 或 on，收到: ${tls}`);
-  }
 
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sepril-bb-'));
   const port = await findFreePort();
   const server = {
     entry: path.resolve(entry),
     port,
-    tls,
     dataDir,
     env: { ...env },
     keepDataOnCleanup,
     child: null,
     get baseUrl() {
-      return `${this.tls === 'on' ? 'https' : 'http'}://127.0.0.1:${this.port}`;
+      return `http://127.0.0.1:${this.port}`;
     },
     get logs() {
       return getServerLogs(this);
@@ -437,12 +427,7 @@ export async function startServer(options = {}) {
  */
 export function connectWs(server, options = {}) {
   const { cookie, timeoutMs = 5000 } = options;
-  const wsProtocol = server.tls === 'on' ? 'wss' : 'ws';
-  const url = `${wsProtocol}://127.0.0.1:${server.port}/ws`;
-  if (server.tls === 'on') {
-    // 自签名证书下允许测试客户端连接本机 WS
-    process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
-  }
+  const url = `ws://127.0.0.1:${server.port}/ws`;
   const headers = {};
   if (cookie) headers.Cookie = cookie;
   const ws = new WebSocket(url, { headers });
@@ -593,8 +578,7 @@ export function waitForAnyWs(clients, type, timeoutMs = 5000) {
 export function probeWsUpgrade(server, headers = {}) {
   return new Promise((resolve) => {
     const key = crypto.randomBytes(16).toString('base64');
-    const mod = server.tls === 'on' ? https : http;
-    const req = mod.request({
+    const req = http.request({
       host: '127.0.0.1',
       port: server.port,
       path: '/ws',
@@ -606,7 +590,6 @@ export function probeWsUpgrade(server, headers = {}) {
         'Sec-WebSocket-Key': key,
         ...headers,
       },
-      rejectUnauthorized: false,
       timeout: 5000,
     });
     let settled = false;

@@ -43,6 +43,35 @@ export function deadline(m: Pick<Message, 'burn' | 'revealedAt' | 'expiresAt'>) 
     burnState(m.burn, m.revealedAt ? Date.parse(m.revealedAt) : null).deadline ?? Infinity,
   );
 }
+// 只有已应用的更新能淘汰同代首屏；发起请求本身不意味着已有可展示的数据。
+export class HistoryRequests {
+  private generation = 0;
+  private sequence = 0;
+  private applied = 0;
+  resetPending = true;
+
+  start(reset = false, paging = false) {
+    if (reset) {
+      this.generation++;
+      this.resetPending = true;
+    }
+    const epoch = this.generation;
+    const token = paging ? this.sequence : ++this.sequence;
+    return {
+      canReport: () => epoch === this.generation && (paging || token > this.applied),
+      accept: () => {
+        if (epoch !== this.generation) return 'ignore';
+        if (paging) return 'merge';
+        if (token <= this.applied) return 'ignore';
+        this.applied = token;
+        const replace = this.resetPending;
+        this.resetPending = false;
+        return replace ? 'replace' : 'merge';
+      },
+    };
+  }
+}
+
 export function merge<T extends { id: string; createdAt: string }>(
   old: T[],
   incoming: T[],

@@ -1,8 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import https from 'node:https';
 import Database from 'better-sqlite3';
-import { X509Certificate } from 'node:crypto';
 import WebSocket from 'ws';
 import { afterAll, describe, expect, it } from 'vitest';
 import { randomKeyB64, createApiClient, startTestServer, type TestServer } from './test-helpers.js';
@@ -91,9 +89,9 @@ function waitForEvent(
   });
 }
 
-describe('配置、TLS 与启动', () => {
-  it('TLS off 时 HTTP /healthz 正常且安全头齐全，不含 HSTS', async () => {
-    const s = await tracked({ tls: false });
+describe('配置与 HTTP 启动', () => {
+  it.each(['on', 'off'])('忽略 SEPRIL_TLS=%s，HTTP /healthz 正常且安全头齐全', async (value) => {
+    const s = await tracked({ env: { SEPRIL_TLS: value } });
     const res = await fetch(`${s.baseUrl}/healthz`);
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ status: 'ok' });
@@ -104,38 +102,8 @@ describe('配置、TLS 与启动', () => {
     expect(res.headers.get('x-frame-options')).toBe('DENY');
     expect(res.headers.get('referrer-policy')).toBe('no-referrer');
     expect(res.headers.get('permissions-policy')).toContain('camera=()');
-    expect(res.headers.get('strict-transport-security')).toBeNull();
-  });
-
-  it('TLS on 自动生成自签证书并在重启时复用，HTTPS /healthz 与 HSTS 可用', async () => {
-    const s = await tracked({ tls: true });
-    const res = await new Promise<{ status: number; hsts: string | undefined; body: string }>(
-      (resolve, reject) => {
-        https
-          .get(`${s.baseUrl}/healthz`, { rejectUnauthorized: false }, (r) => {
-            let body = '';
-            r.on('data', (c) => (body += c));
-            r.on('end', () =>
-              resolve({
-                status: r.statusCode ?? 0,
-                hsts: r.headers['strict-transport-security'],
-                body,
-              }),
-            );
-          })
-          .on('error', reject);
-      },
-    );
-    expect(res.status).toBe(200);
-    expect(JSON.parse(res.body)).toEqual({ status: 'ok' });
-    expect(res.hsts).toContain('max-age=');
-    const certPath = path.join(s.dataDir, 'certs', 'fullchain.pem');
-    const x509 = new X509Certificate(fs.readFileSync(certPath, 'utf8'));
-    expect(x509.subjectAltName).toContain('IP Address:127.0.0.1');
-    const before = fs.readFileSync(certPath, 'utf8');
-    const s2 = await tracked({ dataDir: s.dataDir, tls: true });
-    expect(fs.readFileSync(certPath, 'utf8')).toBe(before);
-    expect(s2.stdoutLines.some((l) => l.startsWith('Setup token:'))).toBe(false);
+    expect(res.headers.get('strict-transport-security')).toBe('max-age=63072000; includeSubDomains');
+    expect(fs.existsSync(path.join(s.dataDir, 'certs'))).toBe(false);
   });
 
   it('静态资源目录提供 SPA fallback，且不吞掉未知 /api', async () => {
@@ -761,7 +729,7 @@ describe('WebSocket、权限、日志脱敏与持久化', () => {
 
   it('同一 DATA_DIR 重启后用户、设备、消息与附件仍在，OTPK/会话摘要持久化', async () => {
     const dir = fs.mkdtempSync(path.join(process.env.TEMP ?? '.', 'sepril-persist-'));
-    const s1 = await startTestServer({ dataDir: dir, tls: false });
+    const s1 = await startTestServer({ dataDir: dir });
     const { client: admin } = await setupAdmin(s1);
     const { client: alice, userId: aliceId } = await makeUser(s1, admin, ALICE);
     const { client: bob, userId: bobId } = await makeUser(s1, admin, BOB);
@@ -783,7 +751,7 @@ describe('WebSocket、权限、日志脱敏与持久化', () => {
     expect(sent.status).toBe(201);
     await s1.app.close();
 
-    const s2 = await startTestServer({ dataDir: dir, tls: false });
+    const s2 = await startTestServer({ dataDir: dir });
     expect(s2.stdoutLines).toHaveLength(0);
     const login = await createApiClient(s2.baseUrl).request('POST', '/api/auth/login', ALICE);
     expect(login.status).toBe(200);

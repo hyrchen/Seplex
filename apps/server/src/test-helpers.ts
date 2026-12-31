@@ -10,7 +10,6 @@ export interface TestServer {
   dataDir: string;
   baseUrl: string;
   wsUrl: string;
-  tls: boolean;
   logs: string[];
   stdoutLines: string[];
   close: () => Promise<void>;
@@ -19,7 +18,6 @@ export interface TestServer {
 export async function startTestServer(
   opts: {
     dataDir?: string;
-    tls?: boolean;
     overrides?: BuildAppOptions['config'];
     env?: NodeJS.ProcessEnv;
     clock?: () => number;
@@ -30,13 +28,11 @@ export async function startTestServer(
   const dataDir = opts.dataDir ?? fs.mkdtempSync(path.join(os.tmpdir(), 'sepril-test-'));
   const logs: string[] = [];
   const stdoutLines: string[] = [];
-  const tls = opts.tls ?? false;
   const app = await buildApp({
     env: {
       SEPRIL_HOST: '127.0.0.1',
       SEPRIL_PORT: '0',
       SEPRIL_DATA_DIR: dataDir,
-      SEPRIL_TLS: tls ? 'on' : 'off',
       SEPRIL_WEB_DIR: 'off',
       ...opts.env,
     },
@@ -48,15 +44,13 @@ export async function startTestServer(
   });
   await app.listen({ host: '127.0.0.1', port: 0 });
   const addr = app.server.address() as AddressInfo;
-  const scheme = tls ? 'https' : 'http';
-  const baseUrl = `${scheme}://127.0.0.1:${addr.port}`;
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
   const wsUrl = `ws://127.0.0.1:${addr.port}`;
   return {
     app,
     dataDir,
     baseUrl,
     wsUrl,
-    tls,
     logs,
     stdoutLines,
     close: async () => {

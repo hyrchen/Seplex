@@ -3,11 +3,10 @@ import { loadConfig } from './config.js';
 import { writeAccessLog } from './logger.js';
 
 describe('服务配置与访问日志', () => {
-  it('默认启用 TLS，允许代理模式和测试端口', () => {
+  it('保留默认配置，允许代理模式和测试端口，忽略旧 TLS 配置', () => {
     expect(loadConfig({})).toMatchObject({
       host: '0.0.0.0',
       port: 8443,
-      tls: true,
       trustProxy: false,
       maxUploadMb: 100,
       sessionDays: 30,
@@ -18,12 +17,11 @@ describe('服务配置与访问日志', () => {
       loadConfig({
         SEPRIL_HOST: '127.0.0.1',
         SEPRIL_PORT: '0',
-        SEPRIL_TLS: 'off',
         SEPRIL_TRUST_PROXY: '1',
         SEPRIL_WEB_DIR: 'off',
       }),
-    ).toMatchObject({ host: '127.0.0.1', port: 0, tls: false, trustProxy: true, webDir: null });
-    expect(() => loadConfig({ SEPRIL_TLS: 'no' })).toThrow();
+    ).toMatchObject({ host: '127.0.0.1', port: 0, trustProxy: true, webDir: null });
+    expect(loadConfig({ SEPRIL_TLS: 'no' })).toEqual(loadConfig({}));
   });
   it('访问日志只保留白名单字段并移除查询串', () => {
     let log = '';

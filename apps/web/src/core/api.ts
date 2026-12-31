@@ -60,13 +60,14 @@ export class ApiClient {
     public deviceId?: string,
     private request: typeof fetch = globalThis.fetch.bind(globalThis),
   ) {}
-  private async raw(path: string, method = 'GET', data?: unknown) {
+  private async raw(path: string, method = 'GET', data?: unknown, signal?: AbortSignal) {
     const headers = new Headers({ [shared.CLIENT_HEADER]: shared.CLIENT_HEADER_VALUE });
     if (this.deviceId) headers.set(shared.DEVICE_HEADER, this.deviceId);
     const init: RequestInit & { duplex?: 'half' } = {
       method,
       headers,
       credentials: 'include',
+      signal,
       redirect: 'error',
       cache: 'no-store',
     };
@@ -94,7 +95,12 @@ export class ApiClient {
     return res;
   }
   private async json<T>(schema: z.ZodType<T>, path: string, method = 'GET', data?: unknown) {
-    const res = await this.raw(path, method, data);
+    // 历史、群详情和密钥读取也可能在响应体阶段挂起，不能无限占用聊天队列。
+    const signal =
+      method === 'GET' && /^\/api\/(groups|conversations)\//.test(path)
+        ? AbortSignal.timeout(30000)
+        : undefined;
+    const res = await this.raw(path, method, data, signal);
     const parsed = schema.safeParse(await res.json().catch(() => null));
     if (!parsed.success) throw new ApiError('INVALID_RESPONSE', '响应格式错误', res.status);
     return parsed.data;

@@ -4,7 +4,7 @@
 
 .DESCRIPTION
   启动镜像并将容器 8443 端口映射到 127.0.0.1（默认 8443），挂载临时数据卷到 /data，
-  验证：容器健康运行、HTTPS /healthz 返回 200、首次启动日志含 "Setup token:"、
+  验证：容器健康运行、HTTP /healthz 返回 200、首次启动日志含 "Setup token:"、
   管理员初始化成功后重启不再打印 token、/data 持久化（重启后可登录且数据仍在），
   最后自动清理临时容器与临时数据卷。
 
@@ -50,8 +50,8 @@ function Write-Step([string]$Message) {
 }
 
 function Invoke-Docker {
-  param([Parameter(ValueFromRemainingArguments = $true)][string[]]$Args)
-  $output = & docker @Args 2>&1
+  # 普通函数直接转发参数，不让 -v、-p 等被绑定为 PowerShell 公共参数。
+  $output = & docker @args 2>&1
   $code = $LASTEXITCODE
   return [pscustomobject]@{ Output = ($output | Out-String).Trim(); ExitCode = $code }
 }
@@ -72,12 +72,14 @@ function Invoke-Http {
     [string]$Path = '/healthz',
     [string]$Body = '',
     [string]$ContentType = 'application/json',
-    [string]$CookieJar = ''
+    [string]$Cookie = '',
+    [switch]$IncludeHeaders
   )
-  $args = @('-k', '-sS', '--max-time', '20', '-X', $Method, '-w', "`n%{http_code}", '-H', 'x-sepril-client: web')
-  if ($CookieJar) { $args += @('-b', $CookieJar, '-c', $CookieJar) }
+  $args = @('-sS', '--max-time', '20', '-X', $Method, '-w', "`n%{http_code}", '-H', 'x-sepril-client: web')
+  if ($IncludeHeaders) { $args += '-i' }
+  if ($Cookie) { $args += @('-b', $Cookie) }
   if ($Body) { $args += @('-H', "Content-Type: $ContentType", '--data-binary', $Body) }
-  $args += "https://127.0.0.1:$HostPort$Path"
+  $args += "http://127.0.0.1:$HostPort$Path"
   $raw = & $script:CurlPath @args 2>&1
   $code = $LASTEXITCODE
   $text = ($raw -join "`n")
@@ -104,7 +106,7 @@ function Wait-Healthz {
     }
     Start-Sleep -Milliseconds 500
   }
-  throw "等待 https://127.0.0.1:$HostPort/healthz 超时（$TimeoutSeconds 秒）。最后错误: $lastErr"
+  throw "等待 http://127.0.0.1:$HostPort/healthz 超时（$TimeoutSeconds 秒）。最后错误: $lastErr"
 }
 
 function Wait-ContainerHealthy {
@@ -115,7 +117,7 @@ function Wait-ContainerHealthy {
     if ($st.ExitCode -eq 0) {
       $parts = $st.Output.Split('|')
       if ($parts[0] -ne 'running') { throw "容器未处于 running 状态: $($st.Output)" }
-      if ($parts[1] -eq 'healthy' -or $parts[1] -eq 'no-healthcheck') { return $st.Output }
+      if ($parts[1] -eq 'healthy') { return $st.Output }
       Write-Step "容器健康状态: $($st.Output)"
     }
     Start-Sleep -Seconds 1
@@ -162,10 +164,15 @@ try {
   $run = Invoke-Docker @runArgs
   if ($run.ExitCode -ne 0) { throw "docker run 失败: $($run.Output)" }
 
-  # 4. 验证容器健康与 HTTPS /healthz
+  # 4. 验证容器健康与 HTTP /healthz
   Wait-ContainerHealthy -TimeoutSeconds 90 | Out-Null
   $hz = Wait-Healthz -TimeoutSeconds 60
   Write-Step "首次 healthz 通过: HTTP $($hz.Status) $($hz.Body)"
+
+  $page = Invoke-Http -Path '/'
+  if ($page.Status -ne 200 -or !$page.Body.Contains('<title>Sepril</title>') -or !$page.Body.Contains('/assets/')) {
+    throw "首页状态或静态资源引用不符合预期（HTTP $($page.Status)）"
+  }
 
   # 5. 日志中出现 Setup token
   $logs1 = (Invoke-Docker logs $script:ContainerName).Output
@@ -178,13 +185,13 @@ try {
 
   # 6. 初始化管理员 + 验证 setup-token.txt 被删除
   $setupBody = @{ token = $token; username = 'smoke_admin'; password = 'SmokeAdmin#2026Pass' } | ConvertTo-Json -Compress
-  $setupRes = Invoke-Http -Method 'POST' -Path '/api/setup/admin' -Body $setupBody -CookieJar ''
+  $setupRes = Invoke-Http -Method 'POST' -Path '/api/setup/admin' -Body $setupBody
   if ($setupRes.Status -ne 201) {
     throw "POST /api/setup/admin 期望 201，实际 $($setupRes.Status): $($setupRes.Body)"
   }
   Start-Sleep -Seconds 1
-  $tokenFileCheck = Invoke-Docker exec $script:ContainerName test -f /data/setup-token.txt
-  if ($tokenFileCheck.ExitCode -eq 0) {
+  $tokenFileCheck = Invoke-Docker exec $script:ContainerName test '!' -e /data/setup-token.txt
+  if ($tokenFileCheck.ExitCode -ne 0) {
     throw '管理员初始化成功后 /data/setup-token.txt 仍未删除'
   }
   Write-Step '管理员初始化成功，setup-token.txt 已删除'
@@ -194,25 +201,22 @@ try {
   $restart = Invoke-Docker restart $script:ContainerName
   if ($restart.ExitCode -ne 0) { throw "docker restart 失败: $($restart.Output)" }
 
-  # 获取重启后的时间用于 --since 过滤日志（保险起见同时对比完整日志计数）
-  $fullLogsBefore = (Invoke-Docker logs $script:ContainerName).Output
-  $countTokenBefore = ([regex]::Matches($fullLogsBefore, 'Setup token:')).Count
-
   Wait-ContainerHealthy -TimeoutSeconds 90 | Out-Null
   Wait-Healthz -TimeoutSeconds 60 | Out-Null
 
-  $fullLogsAfter = (Invoke-Docker logs $script:ContainerName).Output
-  $countTokenAfter = ([regex]::Matches($fullLogsAfter, 'Setup token:')).Count
-  if ($countTokenAfter -gt $countTokenBefore) {
-    throw "重启后容器再次打印了 Setup token（次数由 $countTokenBefore 增至 $countTokenAfter）"
+  $fullLogsAfter = Invoke-Docker logs $script:ContainerName
+  if ($fullLogsAfter.ExitCode -ne 0 -or ([regex]::Matches($fullLogsAfter.Output, 'Setup token:')).Count -ne 1) {
+    throw '重启后完整日志中应仅有首次启动的 Setup token'
   }
 
   $loginBody = @{ username = 'smoke_admin'; password = 'SmokeAdmin#2026Pass' } | ConvertTo-Json -Compress
-  $loginRes = Invoke-Http -Method 'POST' -Path '/api/auth/login' -Body $loginBody -CookieJar "$env:TEMP\sepril-smoke-cookie-$PID.txt"
-  if ($loginRes.Status -ne 200) {
-    throw "重启后登录失败（期望 200，实际 $($loginRes.Status)）: $($loginRes.Body)"
+  $loginRes = Invoke-Http -Method 'POST' -Path '/api/auth/login' -Body $loginBody -IncludeHeaders
+  # 本机 HTTP 冒烟显式回送会话，避免依赖 curl 对 Secure Cookie 的回环地址特例。
+  $session = [regex]::Match($loginRes.Body, '(?im)^set-cookie: *(sepril_session=[^;\s]+);[^\r\n]*\bSecure\b')
+  if ($loginRes.Status -ne 200 -or !$session.Success) {
+    throw "重启后登录失败或缺少 Secure 会话 Cookie（HTTP $($loginRes.Status)）"
   }
-  $meRes = Invoke-Http -Method 'GET' -Path '/api/auth/me' -CookieJar "$env:TEMP\sepril-smoke-cookie-$PID.txt"
+  $meRes = Invoke-Http -Path '/api/auth/me' -Cookie $session.Groups[1].Value
   if ($meRes.Status -ne 200 -or $meRes.Body -notmatch 'smoke_admin') {
     throw "重启后 /api/auth/me 未返回原管理员（HTTP $($meRes.Status)）: $($meRes.Body)"
   }
@@ -236,14 +240,10 @@ catch {
   exit 1
 }
 finally {
-  Write-Step '清理临时容器、临时数据卷与测试 Cookie 文件'
+  Write-Step '清理临时容器和临时数据卷'
   try { Invoke-Docker rm -f $script:ContainerName | Out-Null } catch {}
   try { Invoke-Docker volume rm -f $script:VolumeName | Out-Null } catch {}
   if ($script:ImageBuiltHere) {
     try { Invoke-Docker rmi -f $script:EffectiveImage | Out-Null } catch {}
-  }
-  $cookieFile = Join-Path $env:TEMP "sepril-smoke-cookie-$PID.txt"
-  if (Test-Path $cookieFile) {
-    Remove-Item $cookieFile -Force -ErrorAction SilentlyContinue
   }
 }

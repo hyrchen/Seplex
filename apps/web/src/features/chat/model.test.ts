@@ -1,5 +1,38 @@
 import { expect, it } from 'vitest';
-import { dimensions, merge, deadline, duration, stamp, roomKey } from './model';
+import { dimensions, merge, deadline, duration, stamp, roomKey, HistoryRequests } from './model';
+
+it('新消息请求尚未返回时先展示有效首屏，后续结果合并且不回退', () => {
+  const history = new HistoryRequests();
+  const first = history.start(true),
+    next = history.start(),
+    latest = history.start();
+  expect(first.accept()).toBe('replace');
+  expect(latest.accept()).toBe('merge');
+  expect(next.accept()).toBe('ignore');
+  expect(next.canReport()).toBe(false);
+});
+
+it('重连使旧分页和错误失效；抢先完成的新消息接管重置', () => {
+  const history = new HistoryRequests();
+  const previous = history.start(true);
+  const page = history.start(false, true);
+  const refresh = history.start(true);
+  expect(previous.canReport()).toBe(false);
+  expect(page.accept()).toBe('ignore');
+  expect(history.start().accept()).toBe('replace');
+  expect(refresh.accept()).toBe('ignore');
+  expect(history.start(false, true).accept()).toBe('merge');
+});
+
+it('新请求失败不阻止先前的有效首屏，发送后不让旧快照覆盖消息', () => {
+  const history = new HistoryRequests();
+  const first = history.start(true);
+  expect(history.start().canReport()).toBe(true);
+  expect(first.accept()).toBe('replace');
+  const stale = history.start(true);
+  history.start(true);
+  expect(stale.accept()).toBe('ignore');
+});
 
 it('长边限幅，缩略图不放大且窄边至少一个像素', () => {
   expect(dimensions(2560, 1440, 1280)).toEqual([1280, 720]);

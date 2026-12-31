@@ -36,7 +36,7 @@ export default {
     const setCookieStr = (loginRes.headers['set-cookie'] || []).join('; ');
     assertCond(/httponly/i.test(setCookieStr), `Cookie 缺少 HttpOnly: ${setCookieStr}`);
     assertCond(/samesite=strict/i.test(setCookieStr), `Cookie 缺少 SameSite=Strict: ${setCookieStr}`);
-    // 契约要求 Cookie 带 Secure（即使 SEPRIL_TLS=off 联调时也检查契约一致性）
+    // 契约要求 Cookie 带 Secure，本机 HTTP 测试也不例外
     log(`登录 Cookie 属性: ${setCookieStr}`);
 
     const me = await loginClient.request({ method: 'GET', path: '/api/auth/me' });

@@ -44,6 +44,7 @@ export const MessageBubble = memo(function MessageBubble({
   const alive = useRef(true),
     viewing = useRef(false),
     pending = useRef(false),
+    retryAfterRead = useRef(false),
     hold = useRef<ReturnType<typeof setTimeout>>(undefined);
   const end = group ? chat.groups.deadline(id) : chat.deadline(id);
   function destroy() {
@@ -120,10 +121,17 @@ export const MessageBubble = memo(function MessageBubble({
     } finally {
       pending.current = false;
       wait(false);
+      if (retryAfterRead.current) {
+        retryAfterRead.current = false;
+        if (alive.current) retry((n) => n + 1);
+      }
     }
   }
   useEffect(() => {
-    if (burn.mode === 'off' && !initial && !payload) void read();
+    if (burn.mode !== 'off' || initial || payload) return;
+    // 同步完成时若上次解密尚未结束，保留一次重试，避免丢掉 revision。
+    if (pending.current) retryAfterRead.current = true;
+    else void read();
   }, [attempt, revision]);
   async function sync() {
     wait(true);

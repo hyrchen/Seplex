@@ -45,7 +45,8 @@
 
 ### 📋 前置要求
 
-- 主机：可运行 Linux 容器的 amd64 或 arm64 主机，默认开放 TCP 8443 给受邀用户。
+- 主机：可运行 Linux 容器的 amd64 或 arm64 主机。启动前请限制 TCP 8443 端口仅供反向代理访问，不要直接暴露到公网。
+- HTTPS 反向代理：容器只提供 HTTP，必须由 Nginx、Caddy、1Panel 或群晖反向代理等提供 HTTPS 入口并终止 TLS。
 - Docker：20 或更高版本，使用 Compose 时还需 Docker Compose v2。
 - 浏览器：支持 WebAssembly、IndexedDB 和 WebSocket 的现代浏览器。
 
@@ -63,11 +64,13 @@ docker run -d --name sepril --restart unless-stopped -p 8443:8443 -v sepril-data
 docker compose up -d
 ```
 
-当前尚未发布正式版本。发布后，请将命令或 `compose.yaml` 中的 `1.0.0` 替换为 [Releases](https://github.com/hyrchen/Sepril/releases) 中的实际版本号，去掉开头的 `v`。发布前可按“本地开发”构建镜像，将示例中的完整镜像名替换为 `sepril:local`。
+请将命令或 `compose.yaml` 中的 `1.0.0` 替换为 [Releases](https://github.com/hyrchen/Sepril/releases) 中的实际版本号，去掉开头的 `v`；如需本地构建，可按“本地开发”构建镜像，将示例中的完整镜像名替换为 `sepril:local`。
 
-`compose.yaml` 与上述 `docker run` 命令等价，任选一种即可。两者都用 `sepril-data` 卷持久化 `/data`。
+`compose.yaml` 与上述 `docker run` 命令等价，任选一种即可。两者都用 `sepril-data` 卷持久化 `/data`，其中包括数据库 `sepril.db`、附件目录 `blobs/` 和初始化前的临时文件 `setup-token.txt`。
 
-首次启动后执行 `docker logs sepril`，找到 `Setup token:` 后的一次性凭证。将 `https://<主机IP>:8443` 中的 `<主机IP>` 换成实际地址并访问。默认使用自签证书，请核对证书后在浏览器中确认信任，再初始化管理员。
+按下方“反向代理”示例配置 HTTPS 入口，转发 `/ws` 的 WebSocket 升级请求，设置 `X-Forwarded-Proto: https`，并确保代理的请求体上限不低于 `SEPRIL_MAX_UPLOAD_MB`（默认 100 MB）。
+
+首次启动后执行 `docker logs sepril`，找到 `Setup token:` 后的一次性凭证。在浏览器中打开反向代理的 HTTPS 地址，使用该凭证初始化管理员。登录 Cookie 始终带有 `Secure` 属性，直接访问 `http://IP:8443` 无法保持登录。
 
 ## 📖 使用说明
 
@@ -153,6 +156,7 @@ docker compose up -d
 
 ### 🛡️ 安全边界与已知限制
 
+- 传输安全：反向代理为浏览器连接提供 TLS，代理到服务端的 HTTP 流量应留在本机或可信网络内。消息和附件的端到端加密仍由浏览器完成。
 - 纯 Web 客户端无法防止恶意服务器篡改下发的 JavaScript，也无法保护已失陷的终端或阻止对方截屏、复制和另存。
 - 设备密钥和本地历史依赖浏览器的 IndexedDB，不支持跨设备历史同步。备份服务端数据不能恢复本机私钥。
 - SAS 安全码需手动交换临时公钥，不支持自动实时交换。网页没有 Service Worker，不提供离线缓存。
@@ -163,7 +167,6 @@ docker compose up -d
 - `SEPRIL_HOST`：监听地址，默认 `0.0.0.0`。
 - `SEPRIL_PORT`：服务端口，默认 `8443`，修改后需同步调整端口映射。
 - `SEPRIL_DATA_DIR`：持久化目录，默认 `/data`。
-- `SEPRIL_TLS`：内置 HTTPS，默认 `on`，设为 `off` 时使用 HTTP。
 - `SEPRIL_TRUST_PROXY`：默认不信任代理，仅在可信代理后设为 `1` 或 `true`。
 - `SEPRIL_MAX_UPLOAD_MB`：单个密文附件大小上限，默认 `100` MB。
 - `SEPRIL_BURN_GRACE_SECONDS`：秒级阅后即焚的清理宽限，默认 `30` 秒。
@@ -172,13 +175,36 @@ docker compose up -d
 - `SEPRIL_WEB_DIR`：静态资源目录，默认 `apps/web/dist`，设为 `off` 或 `none` 可关闭静态托管。
 - `SEPRIL_MAX_GROUP_MEMBERS`：含群主的群人数上限，默认 `50`，须为正整数。
 
+### 🔀 反向代理
+
+以下示例假设 Nginx 运行在 Docker 宿主机上。将这段配置放入已配置 HTTPS 证书的 `server` 块中，`location /` 同时处理网页、API 和 `/ws`：
+
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:8443;
+    proxy_http_version 1.1;
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_set_header X-Forwarded-Proto https;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    client_max_body_size 100m;
+    proxy_read_timeout 1h;
+    proxy_send_timeout 1h;
+    proxy_buffering off;
+}
+```
+
+仅当容器端口只允许可信代理访问，且代理会覆盖客户端传入的转发头时，才可按需设置 `SEPRIL_TRUST_PROXY=1`，让服务端识别原始客户端 IP 和请求协议。
+
 ### 🐳 证书、备份与升级
 
-使用自有证书时，同时挂载 `/data/certs/fullchain.pem` 和 `/data/certs/privkey.pem`，确保容器内的 `node` 用户可读。由反向代理终止 TLS 时，设置 `SEPRIL_TLS=off`，限制后端仅供代理访问并转发 `/ws` 的 WebSocket 升级请求。登录 Cookie 始终带有 `Secure` 属性，外层必须使用 HTTPS。
+TLS 证书及私钥由反向代理管理和续期，无需挂载到 Sepril 容器。
 
-备份前先停容器，再完整备份 `/data`，包括数据库及其 WAL 文件、附件和证书。备份含私钥，需限制访问。升级时先备份，再替换镜像并重建容器，保留原 `sepril-data` 卷。
+备份前先停容器，再完整备份 `/data`，包括数据库、仍存在的 WAL 文件及附件。请限制备份的访问权限。升级时先备份，再替换镜像并重建容器，保留原 `sepril-data` 卷。
 
-维护者推送符合语义化版本的 `v*` 标签后，在 GitHub 创建并发布对应 Release。只有发布事件（`release: published`）触发 CD，构建 `linux/amd64` 和 `linux/arm64` 镜像并推送到 `ghcr.io/hyrchen/sepril:<版本>`。例如 `v1.0.0` 对应 `ghcr.io/hyrchen/sepril:1.0.0`。工作流将含镜像 digest 的 `sepril-docker-image.txt` 上传到该 Release。
+维护者推送符合语义化版本的 `v*` 标签后，在 GitHub 创建并发布对应 Release。只有发布事件（`release: published`）触发 CD，构建 `linux/amd64` 和 `linux/arm64` 镜像并推送到 `ghcr.io/hyrchen/sepril:<版本>`。例如 `v1.0.0` 对应 `ghcr.io/hyrchen/sepril:1.0.0`。工作流只发布版本号标签，不发布 `latest` 或提交 SHA 标签，并将含镜像 digest 的 `sepril-docker-image.txt` 上传到该 Release。
 
 ## 🧱 技术栈
 
@@ -246,6 +272,8 @@ node tests/blackbox/run.mjs
 ```
 
 ### 🐳 本地构建镜像
+
+本机运行时可访问 `http://127.0.0.1:8443` 自测。Docker 冒烟脚本默认通过该 HTTP 地址验证服务；浏览器登录测试请使用 HTTPS 反向代理。
 
 ```powershell
 docker build -f docker/Dockerfile -t sepril:local .

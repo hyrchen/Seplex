@@ -131,7 +131,6 @@ async function option(p, value) {
 }
 try {
   server = await startServer({
-    tls: 'off',
     env: { SEPRIL_EXPIRY_SWEEP_MS: '200', SEPRIL_BURN_GRACE_SECONDS: '1' },
   });
   browser = await chromium.launch({

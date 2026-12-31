@@ -14,11 +14,11 @@
 #   --dockerfile <path>  Dockerfile 路径（默认 docker/Dockerfile，相对于 context）
 #
 # 验证内容：
-#   1. 容器健康运行、curl -k https://127.0.0.1:<port>/healthz 返回 200
+#   1. 容器健康运行、curl http://127.0.0.1:<port>/healthz 返回 200
 #   2. 首次启动日志含 "Setup token:"
 #   3. 管理员初始化成功后 /data/setup-token.txt 删除，重启不再打印 Setup token
 #   4. /data 持久化（重启后可用原账号密码登录且 /api/auth/me 正常）
-#   5. 退出时清理临时容器、临时卷、临时构建镜像与 Cookie 文件
+#   5. 退出时清理临时容器、临时卷、临时构建镜像
 
 set -euo pipefail
 
@@ -53,14 +53,12 @@ done
 
 CONTAINER_NAME="sepril-smoke-$$"
 VOLUME_NAME="sepril-smoke-data-$$"
-COOKIE_FILE="${TMPDIR:-/tmp}/sepril-smoke-cookie-$$.txt"
 IMAGE_BUILT_HERE=0
 
 cleanup() {
-  echo "[SMOKE] 清理临时容器、临时卷与 Cookie 文件"
+  echo "[SMOKE] 清理临时容器、临时卷"
   docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
   docker volume rm -f "$VOLUME_NAME" >/dev/null 2>&1 || true
-  rm -f "$COOKIE_FILE" 2>/dev/null || true
   if [[ "$IMAGE_BUILT_HERE" == "1" ]]; then
     docker rmi -f "$IMAGE_NAME" >/dev/null 2>&1 || true
   fi
@@ -82,8 +80,8 @@ log() {
 }
 
 http_status_body() {
-  # 输出: 最后一行是 HTTP 状态码，前面是响应体；通过 -k 忽略自签证书
-  curl -k -sS --max-time 20 -w '\n%{http_code}' -H 'x-sepril-client: web' "$@"
+  # 输出: 最后一行是 HTTP 状态码，前面是响应体
+  curl -sS --max-time 20 -w '\n%{http_code}' -H 'x-sepril-client: web' "$@"
 }
 
 wait_healthz() {
@@ -92,11 +90,11 @@ wait_healthz() {
   local last_err=""
   while (( $(date +%s) < deadline )); do
     local out code body
-    if out="$(curl -k -sS --max-time 10 -w '\n%{http_code}' "https://127.0.0.1:${HOST_PORT}/healthz" 2>&1)"; then
+    if out="$(curl -sS --max-time 10 -w '\n%{http_code}' "http://127.0.0.1:${HOST_PORT}/healthz" 2>&1)"; then
       code="${out##*$'\n'}"
       body="${out%$'\n'*}"
       if [[ "$code" == "200" ]]; then
-        log "https://127.0.0.1:${HOST_PORT}/healthz 返回 200: $body"
+        log "http://127.0.0.1:${HOST_PORT}/healthz 返回 200: $body"
         return 0
       fi
       last_err="HTTP $code: $body"
@@ -121,7 +119,7 @@ wait_container_healthy() {
       echo "[SMOKE] 容器状态异常: $st" >&2
       return 1
     fi
-    if [[ "$health_st" == "healthy" || "$health_st" == "no-healthcheck" ]]; then
+    if [[ "$health_st" == "healthy" ]]; then
       log "容器状态正常: $st"
       return 0
     fi
@@ -156,9 +154,15 @@ log "创建临时卷 $VOLUME_NAME 并启动容器 $CONTAINER_NAME（127.0.0.1:${
 docker volume create "$VOLUME_NAME" >/dev/null
 docker run -d --name "$CONTAINER_NAME" -p "127.0.0.1:${HOST_PORT}:8443" -v "${VOLUME_NAME}:/data" "$IMAGE_NAME" >/dev/null
 
-# 4. 健康检查与 HTTPS healthz
+# 4. 健康检查与 HTTP healthz
 wait_container_healthy 90
 wait_healthz 60
+
+PAGE="$(http_status_body "http://127.0.0.1:${HOST_PORT}/")"
+if [[ "${PAGE##*$'\n'}" != 200 || "$PAGE" != *'<title>Sepril</title>'* || "$PAGE" != *'/assets/'* ]]; then
+  echo '[SMOKE] 首页状态或静态资源引用不符合预期' >&2
+  exit 1
+fi
 
 # 5. 读取日志中的 Setup token
 LOGS_1="$(docker logs "$CONTAINER_NAME" 2>&1)"
@@ -172,7 +176,7 @@ log "已从容器日志获取 Setup token（不打印明文）"
 # 6. 初始化管理员
 SETUP_RES="$(http_status_body -X POST -H 'Content-Type: application/json' \
   --data-binary "{\"token\":\"${TOKEN}\",\"username\":\"smoke_admin\",\"password\":\"SmokeAdmin#2026Pass\"}" \
-  "https://127.0.0.1:${HOST_PORT}/api/setup/admin")"
+  "http://127.0.0.1:${HOST_PORT}/api/setup/admin")"
 SETUP_CODE="${SETUP_RES##*$'\n'}"
 SETUP_BODY="${SETUP_RES%$'\n'*}"
 if [[ "$SETUP_CODE" != "201" ]]; then
@@ -180,7 +184,7 @@ if [[ "$SETUP_CODE" != "201" ]]; then
   exit 1
 fi
 sleep 1
-if docker exec "$CONTAINER_NAME" test -f /data/setup-token.txt; then
+if ! docker exec "$CONTAINER_NAME" test '!' -e /data/setup-token.txt; then
   echo "[SMOKE] 初始化成功后 /data/setup-token.txt 未删除" >&2
   exit 1
 fi
@@ -189,26 +193,26 @@ log "管理员初始化成功，setup-token.txt 已删除"
 # 7. 重启并验证不重复打印 token + /data 持久化
 log "重启容器验证持久化与 token 生命周期"
 docker restart "$CONTAINER_NAME" >/dev/null
-BEFORE_COUNT="$(docker logs "$CONTAINER_NAME" 2>&1 | grep -c 'Setup token:' || true)"
 wait_container_healthy 90
 wait_healthz 60
-AFTER_COUNT="$(docker logs "$CONTAINER_NAME" 2>&1 | grep -c 'Setup token:' || true)"
-
-if [[ "$AFTER_COUNT" -gt "$BEFORE_COUNT" ]]; then
-  echo "[SMOKE] 重启后再次打印了 Setup token（$BEFORE_COUNT -> $AFTER_COUNT）" >&2
+LOGS_2="$(docker logs "$CONTAINER_NAME" 2>&1)"
+if [[ "$(grep -c 'Setup token:' <<< "$LOGS_2")" != 1 ]]; then
+  echo '[SMOKE] 重启后完整日志中应仅有首次启动的 Setup token' >&2
   exit 1
 fi
 
-LOGIN_RES="$(http_status_body -c "$COOKIE_FILE" -X POST -H 'Content-Type: application/json' \
+LOGIN_RES="$(http_status_body -i -X POST -H 'Content-Type: application/json' \
   --data-binary '{"username":"smoke_admin","password":"SmokeAdmin#2026Pass"}' \
-  "https://127.0.0.1:${HOST_PORT}/api/auth/login")"
+  "http://127.0.0.1:${HOST_PORT}/api/auth/login")"
 LOGIN_CODE="${LOGIN_RES##*$'\n'}"
-if [[ "$LOGIN_CODE" != "200" ]]; then
-  echo "[SMOKE] 重启后登录失败（HTTP $LOGIN_CODE）: ${LOGIN_RES%$'\n'*}" >&2
+# 本机 HTTP 冒烟显式回送会话，不依赖 curl 自动发送 Secure Cookie。
+SESSION="$(sed -nE '/^[Ss]et-[Cc]ookie: .*; Secure/s/^[Ss]et-[Cc]ookie: (sepril_session=[^;]+);.*/\1/p' <<< "$LOGIN_RES")"
+if [[ "$LOGIN_CODE" != "200" || -z "$SESSION" ]]; then
+  echo "[SMOKE] 重启后登录失败或缺少 Secure 会话 Cookie（HTTP $LOGIN_CODE）" >&2
   exit 1
 fi
 
-ME_RES="$(curl -k -sS --max-time 20 -b "$COOKIE_FILE" -w '\n%{http_code}' "https://127.0.0.1:${HOST_PORT}/api/auth/me")"
+ME_RES="$(curl -sS --max-time 20 -b "$SESSION" -w '\n%{http_code}' "http://127.0.0.1:${HOST_PORT}/api/auth/me")"
 ME_CODE="${ME_RES##*$'\n'}"
 if [[ "$ME_CODE" != "200" || "$ME_RES" != *"smoke_admin"* ]]; then
   echo "[SMOKE] 重启后 /api/auth/me 未返回原管理员（HTTP $ME_CODE）: $ME_RES" >&2

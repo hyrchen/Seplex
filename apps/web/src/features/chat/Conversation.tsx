@@ -6,7 +6,15 @@ import { api } from '@/lib/device';
 import { explain } from '@/lib/account';
 import { ApiError } from '@/core/api';
 import type { Payload } from '@/core/messaging';
-import { merge, deadline, type Message, type Room, type Hub, type Signal } from './model';
+import {
+  HistoryRequests,
+  merge,
+  deadline,
+  type Message,
+  type Room,
+  type Hub,
+  type Signal,
+} from './model';
 import { Management } from './People';
 import { Verify } from './Verify';
 import { MessageBubble } from './MessageBubble';
@@ -39,10 +47,12 @@ export function Conversation({
     list = useRef<HTMLDivElement>(null),
     pinned = useRef(true),
     anchor = useRef<number | null>(null);
-  const sequence = useRef(0),
-    resetPending = useRef(true),
-    generation = useRef(0),
-    detailVersion = useRef(0);
+  const [history] = useState(() => new HistoryRequests());
+  const [historyError, setHistoryError] = useState('');
+  const detailVersion = useRef(0);
+  const visibleError = historyError || error;
+  // 群详情、密钥同步和消息请求独立完成，不互相清除失败提示。
+  const syncVersion = useRef(0);
   const gone = useCallback((id: string) => {
     removed.current.add(id);
     local.current.delete(id);
@@ -68,31 +78,23 @@ export function Conversation({
       .then(({ group }) => {
         if (active.current && token === detailVersion.current) detail(group);
       })
-      .catch(report);
+      .catch((e) => {
+        if (token === detailVersion.current) report(e);
+      });
   }
   const load = useCallback(
     async (before?: string, reset = false) => {
-      // 首屏请求可能被新消息刷新抢先完成，后者也必须接管分页游标与重连清理。
-      if (reset) {
-        resetPending.current = true;
-        generation.current++;
-      }
-      const epoch = generation.current;
-      const token = before ? sequence.current : ++sequence.current;
+      const request = history.start(reset, !!before);
       if (before) busy(true);
       try {
         const query = { limit: 50, before };
         const { messages: page } = room.group
           ? await api.groupMessages(room.id, query)
           : await api.messages(room.id, query);
-        if (
-          !active.current ||
-          epoch !== generation.current ||
-          (!before && token !== sequence.current)
-        )
-          return;
-        const replace = !before && resetPending.current;
-        if (replace) resetPending.current = false;
+        if (!active.current) return;
+        const action = request.accept();
+        if (action === 'ignore') return;
+        const replace = action === 'replace';
         const valid: Message[] = [];
         for (const m of page) {
           if (m.status === 'recalled' || m.status === 'destroyed' || deadline(m) <= Date.now()) {
@@ -122,23 +124,30 @@ export function Conversation({
           );
         });
         loaded(true);
-        fail('');
+        setHistoryError('');
       } catch (e) {
-        report(e);
+        if (!active.current || !request.canReport()) return;
+        if (room.group && e instanceof ApiError && e.status === 404) leave();
+        else setHistoryError(explain(e));
       } finally {
         if (before) busy(false);
       }
     },
     [room.id, room.group],
   );
-  function refresh() {
+  function refresh(reconnected = false) {
+    fail('');
+    const token = ++syncVersion.current;
     updateGroup();
     if (room.group)
       void chat.groups
         .syncGroupSessionKeys(room.id)
         .then(() => keys((v) => v + 1))
-        .catch(report);
-    void load(undefined, true);
+        .catch((e) => {
+          if (token === syncVersion.current) report(e);
+        });
+    // 首屏还未落地时，反复重连不能持续作废已经在途的首屏。
+    void load(undefined, !reconnected || !history.resetPending);
   }
   useEffect(() => {
     active.current = true;
@@ -148,7 +157,7 @@ export function Conversation({
           gone(e.id);
           break;
         case 'refresh':
-          refresh();
+          refresh(true);
           break;
         case 'keys':
           if (room.group && e.id === room.id) keys((v) => v + 1);
@@ -213,7 +222,7 @@ export function Conversation({
   function sent(m: Message, payload: Payload) {
     if (removed.current.has(m.id)) return;
     // 发送完成后使正在返回的旧首屏失效，避免覆盖刚发出的消息。
-    if (resetPending.current) void load();
+    if (history.resetPending) void load(undefined, true);
     if (m.burn.mode === 'off') local.current.set(m.id, payload);
     pinned.current = true;
     set((old) => merge(old, [m], removed.current));
@@ -223,7 +232,13 @@ export function Conversation({
   return (
     <section className="flex min-h-0 min-w-0 flex-1 flex-col" aria-label={group?.name ?? room.name}>
       <header className="flex min-h-[4.25rem] shrink-0 items-center gap-2 border-b bg-card px-2 md:px-5">
-        <Button aria-label="返回会话列表" variant="ghost" className="px-0 md:hidden" onClick={back}>
+        <Button
+          aria-label="返回会话列表"
+          variant="ghost"
+          title="返回会话列表"
+          className="px-0"
+          onClick={back}
+        >
           <ArrowLeft />
         </Button>
         <div className="min-w-0 flex-1">
@@ -257,10 +272,10 @@ export function Conversation({
         )}
       </header>
       {verify && <Verify hub={hub} id={room.id} name={room.name} close={() => show(false)} />}
-      {error && (
+      {visibleError && (
         <div role="alert" className="px-4 text-sm text-destructive">
-          {error}
-          <Button variant="link" onClick={refresh}>
+          {visibleError}
+          <Button variant="link" onClick={() => refresh()}>
             重试
           </Button>
         </div>
@@ -285,7 +300,7 @@ export function Conversation({
                 {loading ? '正在加载…' : '加载更早消息'}
               </Button>
             )}
-            {!messages.length && !error && (
+            {!messages.length && !visibleError && (
               <p role="status" className="py-10 text-center text-sm text-muted-foreground">
                 {ready ? '还没有消息，发送第一条消息吧' : '正在加载消息…'}
               </p>

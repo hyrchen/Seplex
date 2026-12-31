@@ -12,7 +12,7 @@ $env:CHROME_PATH = (Get-Item "$env:LOCALAPPDATA/ms-playwright/chromium-1255/chro
 node tests/e2e/run.mjs
 ```
 
-脚本复用黑盒的服务进程管理，不复用场景断言。随机端口、127.0.0.1、TLS off、独立临时数据目录、200 ms 清扫、1 秒宽限。管理员及 A/B/C 各用独立无头上下文。管理员从 stdout 取 token 后走初始化页；因 UI-01，邀请用管理员会话 POST 创建。成员注册和聊天操作均走页面，移除/退出权限与过期历史另用同会话 API 核对。默认分三批，两次等待 61 秒以跨过同 IP 限流窗口；`--burst` 取消等待，用于复现限流，不作为通过标准。无自动重试。
+脚本复用黑盒的服务进程管理，不复用场景断言。随机端口、127.0.0.1、HTTP、独立临时数据目录、200 ms 清扫、1 秒宽限。管理员及 A/B/C 各用独立无头上下文。管理员从 stdout 取 token 后走初始化页；因 UI-01，邀请用管理员会话 POST 创建。成员注册和聊天操作均走页面，移除/退出权限与过期历史另用同会话 API 核对。默认分三批，两次等待 61 秒以跨过同 IP 限流窗口；`--burst` 取消等待，用于复现限流，不作为通过标准。无自动重试。
 
 退出 0 表示 15 项及附加监测通过；非零时检查输出目录。逐项耗时、异常及匿名探测记录写至系统临时目录 `sepril-ui-*/result.json`，失败截图为 `<场景>-<上下文序号>.png`（0 管理员，1–3 为 A–C）。这些文件可能包含测试消息，仅供本机诊断，无需提交，可删除。正常或断言失败退出时关闭浏览器、停止服务并删除临时数据库及样片。下文的“无需第三方依赖”仅针对黑盒脚本。
 
@@ -68,14 +68,14 @@ Windows、Node 26.15.1、npm 12.2.3、Playwright 1.66.1、Chromium 159.0.8154.6�
 ## 二、运行黑盒测试
 
 ```powershell
-# 默认：启动 apps/server/dist/index.js（SEPRIL_TLS=off），依次运行 9 个场景
+# 默认：启动 apps/server/dist/index.js（本机 HTTP），依次运行 9 个场景
 node tests/blackbox/run.mjs
 
 # 仅运行群聊契约场景（编号 9）
 node tests/blackbox/run.mjs --only 9
 
-# 自定义入口或 TLS 模式
-node tests/blackbox/run.mjs --server apps/server/dist/index.js --tls on
+# 自定义入口
+node tests/blackbox/run.mjs --server apps/server/dist/index.js
 
 # 只运行部分场景（按场景编号）
 node tests/blackbox/run.mjs --only 1,3,5
@@ -90,7 +90,7 @@ node tests/blackbox/run.mjs --help
 - 场景 5（阅后即焚）自动注入 `SEPRIL_BURN_GRACE_SECONDS=1`、`SEPRIL_EXPIRY_SWEEP_MS=200`；场景 6（保留与附件）注入 `SEPRIL_MAX_UPLOAD_MB=1`、`SEPRIL_EXPIRY_SWEEP_MS=200`；场景 7（WS）注入 `SEPRIL_BURN_GRACE_SECONDS=1`、`SEPRIL_EXPIRY_SWEEP_MS=200`；场景 9（群聊）通过 `scenario.env` 注入 `SEPRIL_MAX_GROUP_MEMBERS=3`（测试小上限以验证 `GROUP_LIMIT_EXCEEDED`）、`SEPRIL_BURN_GRACE_SECONDS=1`、`SEPRIL_EXPIRY_SWEEP_MS=200`。
 - 若被测服务端只覆盖 1:1 场景而尚未实现群聊，可仅运行 `--only 1,2,3,4,5,6,7,8`（默认全量会包含场景 9，在群聊未实现时按失败/未就绪报告）。
 - 子进程的 stdout/stderr 会被捕获，用于断言 `Setup token:` 输出、重启不再打印 token，以及日志不含密码/密文/Cookie。
-- 环境变量 `SEPRIL_TEST_TLS=on` 开启 TLS 测试时，请求助手使用 `rejectUnauthorized: false` 连接自签名证书，并检查 `Strict-Transport-Security` 头。
+- 黑盒测试仅通过本机 HTTP / WS 连接服务端，始终检查 `Strict-Transport-Security`。实际部署时浏览器须经外部 HTTPS 反向代理访问，登录 Cookie 始终带 `Secure`。
 
 ### 场景清单
 
@@ -103,7 +103,7 @@ node tests/blackbox/run.mjs --help
 | 5 | `05-burn.mjs` | `view_once` 历史 `envelope=null`、reveal 返回密文并写 `revealedAt`、重复 reveal 不改 `revealedAt`、destroy 幂等及 reveal 409 `MESSAGE_GONE`；`seconds` 模式 `destroyAt = revealedAt + seconds`、宽限到期强删后列表消失且 reveal 失败 |
 | 6 | `06-retention-attachments.mjs` | 二进制附件上传、0 字节 400、>1MB 413 `PAYLOAD_TOO_LARGE`、上传者与消息参与者下载一致、非参与者 404 `NOT_FOUND`、未登录 401、`Cache-Control: no-store`、重复绑定附件 400、撤回/销毁/retention 到期后附件不可下载与消息硬删除 |
 | 7 | `07-websocket.mjs` | 无 Cookie 握手拒绝（401）、在线收件人 `message.new`（无密文）、`message.recalled`、`message.destroyed`、`message.expired`、`device.key_changed`；同时记录 `presence` 与 `typing` 观察结果 |
-| 8 | `08-headers-logs.mjs` | 严格 CSP 各指令、`X-Content-Type-Options`、`X-Frame-Options`、`Referrer-Policy`、`Permissions-Policy`、TLS 下 HSTS；捕获 stdout/stderr 断言不含密码、密文、Cookie、token |
+| 8 | `08-headers-logs.mjs` | 严格 CSP 各指令、`X-Content-Type-Options`、`X-Frame-Options`、`Referrer-Policy`、`Permissions-Policy`、无条件返回 HSTS；捕获 stdout/stderr 断言不含密码、密文、Cookie、token |
 | 9 | `09-groups.mjs` | 群创建/查询/成员列表（设备信息）/仅 owner 改群名；owner 加人、超限 `400 GROUP_LIMIT_EXCEEDED`、移除成员后群/消息/会话密钥/附件均 404、主动退群、owner 退群自动转移给最早加入成员、最后一人退群 204 删群；群会话密钥信封定向分发（`group.session_key` 不含密文、按目标设备隔离、非本人设备 403/404）；群消息密文字段一致、非成员 404、`group.message.new` 不含密文、retention 到期不返回；群阅后即焚共享 `revealedAt`/`destroyAt`、seconds 宽限到期强删并广播 `group.message.expired`、view_once destroy 后他人 reveal 409 `MESSAGE_GONE`、destroy/撤回/过期级联删除附件 blob；非发送者撤回拒绝、`group.message.recalled`；`group.updated`/`group.deleted` 广播 |
 
 ### 退出码
@@ -118,7 +118,7 @@ node tests/blackbox/run.mjs --help
 
 ### 群聊场景（09）的未就绪/失败诊断
 
-- 场景 9 启动被测子进程时使用独立环境变量：`SEPRIL_MAX_GROUP_MEMBERS=3`、`SEPRIL_BURN_GRACE_SECONDS=1`、`SEPRIL_EXPIRY_SWEEP_MS=200`（其余配置沿用 harness 默认 `SEPRIL_HOST=127.0.0.1`、`SEPRIL_TLS=off`）。
+- 场景 9 启动被测子进程时使用独立环境变量：`SEPRIL_MAX_GROUP_MEMBERS=3`、`SEPRIL_BURN_GRACE_SECONDS=1`、`SEPRIL_EXPIRY_SWEEP_MS=200`（其余配置沿用 harness 默认 `SEPRIL_HOST=127.0.0.1`）。
 - 若服务端已实现阶段 1（1:1 核心）但**尚未实现群聊**（阶段 1b）：首个 `POST /api/groups` 返回 404 时，场景抛出 `ServerNotReadyError`（提示 `群聊服务端契约未就绪` 并打印服务端日志尾部）。由于进程本身仍存活，`run.mjs` 的 `isNotReady` 判定（`ServerNotReadyError` 或子进程退出）会命中，场景汇总标记 `NOT_READY`；单独运行 `--only 9` 时全部失败且均为未就绪，退出码为 `2`（若与 1–8 混跑且部分通过则退出码为 `1`），不会输出无意义堆栈或卡死。
 - 若构建产物本身缺失，`run.mjs` 预检打印 `[未就绪] 找不到服务端构建产物` 并以退出码 `2` 结束。
 - 若群路由已挂载但部分接口返回 404（例如后续成员管理/会话密钥/消息子接口缺失），则按普通黑盒断言失败报告（`FAIL`），方便在阶段 4 直接汇总为缺陷清单。
@@ -165,7 +165,7 @@ bash scripts/docker-smoke.sh --build --host-port 18443
 两个脚本执行相同步骤，退出码 `0` 为通过、`1` 为失败（`bash` 参数错误为 `2`）：
 1. 检查 Docker 可用，拉取或构建指定镜像。
 2. 创建临时命名卷（`sepril-smoke-data-<pid>`）并以 `-p 127.0.0.1:<HostPort>:8443` 启动独立命名容器（`sepril-smoke-<pid>`），不触碰正式 `sepril` 容器或卷。
-3. 校验容器运行/`healthy` 且 `curl -k https://127.0.0.1:<port>/healthz` 返回 HTTP 200。
-4. 校验容器日志包含 `Setup token:`，通过 HTTPS `POST /api/setup/admin` 完成初始化，并确认容器内 `/data/setup-token.txt` 已删除。
+3. 校验容器运行/`healthy` 且 `curl http://127.0.0.1:<port>/healthz` 返回 HTTP 200；首页也须返回 200，HTML 包含 `<title>Sepril</title>` 和 `/assets/` 资源引用。
+4. 校验容器日志包含 `Setup token:`，通过 HTTP `POST /api/setup/admin` 完成初始化（201），并确认容器内 `/data/setup-token.txt` 已删除。
 5. `docker restart` 后重新等待健康：确认日志中 `Setup token:` 次数未增加，使用管理员账号重新登录 `/api/auth/login` 200 且 `/api/auth/me` 返回该用户（证明 `/data` 持久化生效）。
-6. 无论成功或失败，`finally` / `trap EXIT` 都会强制删除本次创建的临时容器、临时卷、临时本地构建镜像与临时 Cookie 文件；失败时会额外输出已打码的容器尾部日志辅助定位。
+6. 无论成功或失败，`finally` / `trap EXIT` 都会强制删除本次创建的临时容器、临时卷、临时本地构建镜像；失败时会额外输出已打码的容器尾部日志辅助定位。

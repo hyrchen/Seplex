@@ -15,6 +15,7 @@ it('设备头、Cookie、路径编码、流与错误', async () => {
   const [path, init] = request.mock.calls[0]!;
   expect(path).toBe('/api/conversations/p%2Fq/messages?limit=3');
   expect(init?.credentials).toBe('include');
+  expect(init?.signal).toBeInstanceOf(AbortSignal);
   const h = new Headers(init?.headers);
   expect(h.get('x-sepril-client')).toBe('web');
   expect(h.get('x-sepril-device-id')).toBe('d');

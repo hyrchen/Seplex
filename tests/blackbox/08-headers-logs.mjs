@@ -43,12 +43,10 @@ export default {
       permPolicy.includes('camera=()') && permPolicy.includes('microphone=()') && permPolicy.includes('geolocation=()'),
       `Permissions-Policy 不完整: ${permPolicy}`,
     );
-    if (server.tls === 'on') {
-      assertCond(
-        String(h['strict-transport-security'] || '').includes('max-age='),
-        `TLS 开启时应返回 Strict-Transport-Security: ${h['strict-transport-security']}`,
-      );
-    }
+    assertCond(
+      h['strict-transport-security'] === 'max-age=63072000; includeSubDomains',
+      `应始终返回 Strict-Transport-Security: ${h['strict-transport-security']}`,
+    );
     log('CSP 与安全响应头检查通过');
 
     // ---------- 日志脱敏 ----------
