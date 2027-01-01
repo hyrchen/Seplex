@@ -72,12 +72,38 @@ export class HistoryRequests {
   }
 }
 
-export function merge<T extends { id: string; createdAt: string }>(
+export function filterRooms<T extends { name: string }>(items: T[], query: string) {
+  const term = query.trim().toLowerCase();
+  return term ? items.filter((item) => item.name.toLowerCase().includes(term)) : items;
+}
+
+export type Terminal = 'destroyed' | 'recalled';
+export function terminalEvent(event: Signal): { id: string; status: Terminal } | null {
+  if (event.type === 'group.message.recalled' || event.type === 'message.recalled')
+    return { id: event.data.messageId, status: 'recalled' };
+  if (
+    event.type === 'group.message.destroyed' ||
+    event.type === 'message.destroyed' ||
+    event.type === 'group.message.expired' ||
+    event.type === 'message.expired'
+  )
+    return { id: event.data.messageId, status: 'destroyed' };
+  return null;
+}
+export function tombstone<T extends { status: string }>(m: T, reason: Terminal) {
+  const status = m.status === 'recalled' ? 'recalled' : reason;
+  return 'ciphertext' in m ? { ...m, status, ciphertext: null } : { ...m, status, envelope: null };
+}
+
+export function merge<T extends { id: string; createdAt: string; status: string }>(
   old: T[],
   incoming: T[],
-  gone: Set<string>,
+  removed: ReadonlyMap<string, Terminal>,
 ) {
   const byId = new Map<string, T>();
-  for (const m of [...old, ...incoming]) if (!gone.has(m.id)) byId.set(m.id, m);
+  for (const m of [...old, ...incoming]) {
+    const reason = removed.get(m.id);
+    byId.set(m.id, reason ? tombstone(m, reason) : m);
+  }
   return [...byId.values()].sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
 }

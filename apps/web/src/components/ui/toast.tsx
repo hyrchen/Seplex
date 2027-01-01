@@ -11,7 +11,7 @@ export function Toast({ message, onClose }: { message: string; onClose: () => vo
       >
         <Primitive.Description>{message}</Primitive.Description>
       </Primitive.Root>
-      <Primitive.Viewport className="pointer-events-none fixed inset-x-4 top-[calc(1rem+env(safe-area-inset-top))] z-50 mx-auto w-fit max-w-[85vw]" />
+      <Primitive.Viewport className="pointer-events-none fixed inset-x-4 bottom-[calc(4.5rem+env(safe-area-inset-bottom))] z-50 mx-auto w-fit max-w-[85vw] md:inset-x-auto md:right-6 md:bottom-6 md:mx-0" />
     </Primitive.Provider>
   );
 }

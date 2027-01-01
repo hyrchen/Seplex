@@ -1,5 +1,47 @@
 import { expect, it } from 'vitest';
-import { dimensions, merge, deadline, duration, stamp, roomKey, HistoryRequests } from './model';
+import {
+  dimensions,
+  merge,
+  deadline,
+  duration,
+  stamp,
+  roomKey,
+  HistoryRequests,
+  filterRooms,
+  tombstone,
+  terminalEvent,
+} from './model';
+
+it('筛选忽略大小写和首尾空格，不改变会话次序', () => {
+  const rooms = [{ name: 'Dev 讨论' }, { name: '同事' }, { name: 'device' }];
+  expect(filterRooms(rooms, ' DEv ')).toEqual([rooms[0], rooms[2]]);
+  expect(filterRooms(rooms, ' ')).toEqual(rooms);
+});
+
+it('其他设备的撤回和销毁通知也留下原位置状态', () => {
+  expect(
+    terminalEvent({ type: 'group.message.recalled', data: { messageId: 'a' } } as never),
+  ).toEqual({ id: 'a', status: 'recalled' });
+  expect(
+    terminalEvent({ type: 'group.message.destroyed', data: { messageId: 'b' } } as never),
+  ).toEqual({ id: 'b', status: 'destroyed' });
+  expect(terminalEvent({ type: 'message.expired', data: { messageId: 'c' } } as never)).toEqual({
+    id: 'c',
+    status: 'destroyed',
+  });
+  expect(terminalEvent({ type: 'message.new', data: {} } as never)).toBeNull();
+});
+
+it('墓碑保留原位置与时间、剔除密文，撤回不被稍后的销毁事件覆盖', () => {
+  const m = { id: 'a', createdAt: '2026-01-01', status: 'active', ciphertext: 'secret' };
+  const recalled = tombstone(m, 'recalled');
+  expect(recalled).toEqual({ ...m, status: 'recalled', ciphertext: null });
+  expect(tombstone(recalled, 'destroyed')).toEqual(recalled);
+  expect(tombstone({ status: 'active', envelope: { ciphertext: 'secret' } }, 'destroyed')).toEqual({
+    status: 'destroyed',
+    envelope: null,
+  });
+});
 
 it('新消息请求尚未返回时先展示有效首屏，后续结果合并且不回退', () => {
   const history = new HistoryRequests();
@@ -43,7 +85,12 @@ it('同一消息取最新状态，按时间排列，迟到响应不能复活已�
   const a = { id: 'a', createdAt: '2026-01-01T00:00:00Z', status: 'active' };
   const b = { ...a, id: 'b', createdAt: '2025-12-31T23:00:00Z' };
   const viewed = { ...a, status: 'viewed' };
-  expect(merge([a], [b, viewed, { ...b, id: 'c' }], new Set(['c']))).toEqual([b, viewed]);
+  const late = { ...b, id: 'c' };
+  expect(merge([a], [b, viewed, late], new Map([['c', 'recalled']]))).toEqual([
+    b,
+    { ...late, status: 'recalled', envelope: null },
+    viewed,
+  ]);
 });
 it('群首次查看计时和自动删除取更早，未查看不启动', () => {
   const m = { burn: { mode: 'seconds' as const, seconds: 5 }, revealedAt: null, expiresAt: null };

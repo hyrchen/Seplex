@@ -15,6 +15,10 @@ export function route(hash: string, search: string) {
           : 'login';
   return { page, invite } as const;
 }
+export function authPage(page: ReturnType<typeof route>['page'], needsSetup: boolean) {
+  if (needsSetup) return 'setup';
+  return page === 'register' ? 'register' : 'login';
+}
 export function deviceName(ua: string) {
   const browser = /Edg/.test(ua)
     ? 'Edge'
@@ -55,7 +59,7 @@ export function policyFromValue(value: string): RetentionPolicy {
 }
 const reasons: Record<string, string> = {
   INVALID_CREDENTIALS: '用户名或密码错误',
-  INVITE_INVALID: '邀请码无效、已使用或已过期',
+  INVITE_INVALID: '请填写有效的邀请码，确认未过期、未吊销且仍有剩余次数',
   USERNAME_TAKEN: '用户名已被使用',
   SETUP_COMPLETED: '管理员已初始化，请直接登录',
   SETUP_TOKEN_INVALID: '初始化凭证无效，请核对容器日志',
@@ -64,6 +68,13 @@ const reasons: Record<string, string> = {
   NETWORK_ERROR: '无法连接服务器，请检查网络后重试',
   VALIDATION_ERROR: '请检查填写内容是否符合要求',
 };
+const dateTimeFormat = new Intl.DateTimeFormat('zh-CN', {
+  dateStyle: 'medium',
+  timeStyle: 'short',
+});
+export function formatDateTime(value: string | number | Date) {
+  return dateTimeFormat.format(new Date(value));
+}
 export function explain(error: unknown) {
   if (error instanceof ApiError) return reasons[error.code] ?? error.message;
   if (error instanceof DOMException) return '无法访问本地数据，请检查浏览器存储权限及可用空间';

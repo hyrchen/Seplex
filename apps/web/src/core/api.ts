@@ -4,10 +4,77 @@ const id = z.string().min(1),
   date = z.string().datetime({ offset: true }),
   nullable = date.nullable();
 const auth = z.object({ user: shared.publicUserSchema });
-const invite = z.object({ id, code: id, expiresAt: date, createdAt: date });
+const invite = z.object({
+  id,
+  code: id,
+  expiresAt: date,
+  createdAt: date,
+  maxUses: z.number().int().positive(),
+  usedCount: z.number().int().nonnegative(),
+  remainingUses: z.number().int().nonnegative(),
+});
+const adminStorageFile = z.object({
+  key: z.enum(['database', 'wal', 'shm']),
+  name: id,
+  size: z.number().int().nonnegative(),
+  exists: z.boolean(),
+});
+const adminOverview = z.object({
+  generatedAt: date,
+  system: z.object({ title: id, publicRegistration: z.boolean() }),
+  counts: z.object({
+    users: z.number().int().nonnegative(),
+    admins: z.number().int().nonnegative(),
+    devices: z.number().int().nonnegative(),
+    groups: z.number().int().nonnegative(),
+    messages: z.object({
+      private: z.number().int().nonnegative(),
+      group: z.number().int().nonnegative(),
+      active: z.number().int().nonnegative(),
+    }),
+    invitesActive: z.number().int().nonnegative(),
+    attachments: z.number().int().nonnegative(),
+  }),
+  storage: z.object({
+    totalBytes: z.number().int().nonnegative(),
+    blobsBytes: z.number().int().nonnegative(),
+    blobFiles: z.number().int().nonnegative(),
+    attachmentCount: z.number().int().nonnegative(),
+    missingFiles: z.number().int().nonnegative(),
+    orphanFiles: z.number().int().nonnegative(),
+    systemFiles: adminStorageFile.array(),
+  }),
+});
+const adminFile = z.object({
+  id,
+  ownerId: id.nullable(),
+  ownerName: id.nullable(),
+  size: z.number().int().nonnegative(),
+  recordedSize: z.number().int().nonnegative().nullable(),
+  actualSize: z.number().int().nonnegative().nullable(),
+  createdAt: date,
+  scope: z.enum(['private', 'group', 'unlinked']),
+  messageId: id.nullable(),
+  groupId: id.nullable(),
+  groupName: id.nullable(),
+  status: z.enum(['ok', 'missing', 'orphan']),
+});
+const adminFiles = z.object({
+  files: adminFile.array(),
+  total: z.number().int().nonnegative(),
+  limit: z.number().int().positive(),
+  offset: z.number().int().nonnegative(),
+});
 const device = z.object({ id, name: id, identityKey: shared.base64Key32Schema, createdAt: date });
 const devices = device.extend({ lastSeenAt: date }).array();
 const envelope = shared.messageEnvelopeInputSchema.omit({ recipientDeviceId: true });
+const prepared = z.object({
+  revealedAt: nullable,
+  burn: shared.burnPolicySchema,
+  destroyAt: nullable,
+});
+const privatePrepared = prepared.extend({ envelope });
+const groupPrepared = prepared.extend({ ciphertext: shared.base64CiphertextSchema, sessionId: id });
 const meta = z.object({
   id,
   senderId: id,
@@ -97,7 +164,9 @@ export class ApiClient {
   private async json<T>(schema: z.ZodType<T>, path: string, method = 'GET', data?: unknown) {
     // 历史、群详情和密钥读取也可能在响应体阶段挂起，不能无限占用聊天队列。
     const signal =
-      method === 'GET' && /^\/api\/(groups|conversations)\//.test(path)
+      /^\/api\/(groups|conversations|messages|users|devices\/keys|devices\/[^/]+\/one-time-keys)(\/|$)/.test(
+        path,
+      )
         ? AbortSignal.timeout(30000)
         : undefined;
     const res = await this.raw(path, method, data, signal);
@@ -111,6 +180,14 @@ export class ApiClient {
   }
   health() {
     return this.json(z.object({ status: z.literal('ok') }), '/healthz');
+  }
+  setupStatus() {
+    return this.json(shared.setupStatusSchema, '/api/setup/status');
+  }
+  setRegistration(publicRegistration: boolean) {
+    return this.json(shared.registrationSettingsSchema, '/api/settings/registration', 'PUT', {
+      publicRegistration,
+    });
   }
   setupAdmin(body: shared.SetupAdminRequest) {
     return this.json(auth, '/api/setup/admin', 'POST', body);
@@ -127,6 +204,12 @@ export class ApiClient {
   logout() {
     return this.empty('/api/auth/logout');
   }
+  adminOverview() {
+    return this.json(adminOverview, '/api/admin/overview');
+  }
+  adminFiles(limit = 50, offset = 0) {
+    return this.json(adminFiles, `/api/admin/files?limit=${limit}&offset=${offset}`);
+  }
   invites() {
     return this.json(
       z.object({
@@ -137,8 +220,8 @@ export class ApiClient {
       '/api/invites',
     );
   }
-  createInvite(expiresInSeconds?: number) {
-    return this.json(z.object({ invite }), '/api/invites', 'POST', { expiresInSeconds });
+  createInvite(expiresInSeconds?: number, maxUses?: number) {
+    return this.json(z.object({ invite }), '/api/invites', 'POST', { expiresInSeconds, maxUses });
   }
   revokeInvite(key: string) {
     return this.empty('/api/invites/' + segment(key), 'DELETE');
@@ -223,15 +306,12 @@ export class ApiClient {
       shared.createGroupMessageRequestSchema.parse(body),
     );
   }
+  prepareGroupMessage(key: string, mid: string) {
+    return this.json(groupPrepared, `${groupPath(key)}/messages/${segment(mid)}/prepare`, 'POST');
+  }
   revealGroupMessage(key: string, mid: string) {
     return this.json(
-      z.object({
-        ciphertext: shared.base64CiphertextSchema,
-        sessionId: id,
-        revealedAt: date,
-        burn: shared.burnPolicySchema,
-        destroyAt: nullable,
-      }),
+      groupPrepared.extend({ revealedAt: date }),
       `${groupPath(key)}/messages/${segment(mid)}/reveal`,
       'POST',
     );
@@ -269,9 +349,12 @@ export class ApiClient {
       shared.createMessageRequestSchema.parse(body),
     );
   }
+  prepare(key: string) {
+    return this.json(privatePrepared, `/api/messages/${segment(key)}/prepare`, 'POST');
+  }
   reveal(key: string) {
     return this.json(
-      z.object({ envelope, revealedAt: date, burn: shared.burnPolicySchema, destroyAt: nullable }),
+      privatePrepared.extend({ revealedAt: date }),
       `/api/messages/${segment(key)}/reveal`,
       'POST',
     );
@@ -290,8 +373,8 @@ export class ApiClient {
       body,
     );
   }
-  download(key: string) {
-    return this.raw('/api/attachments/' + segment(key));
+  download(key: string, signal?: AbortSignal) {
+    return this.raw('/api/attachments/' + segment(key), 'GET', undefined, signal);
   }
 }
 const frame = <T extends shared.WsEventName, D extends z.ZodTypeAny>(type: T, data: D) =>

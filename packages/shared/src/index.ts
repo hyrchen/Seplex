@@ -122,7 +122,15 @@ export const publicUserSchema = z.object({
 export type PublicUser = z.infer<typeof publicUserSchema>;
 
 // 请求 schema
+export const systemTitleSchema = z.string().trim().min(1).max(64);
+export const registrationSettingsSchema = z.object({ publicRegistration: z.boolean() });
+export const setupStatusSchema = registrationSettingsSchema.extend({
+  title: systemTitleSchema,
+  needsSetup: z.boolean(),
+});
+export type SetupStatus = z.infer<typeof setupStatusSchema>;
 export const setupAdminRequestSchema = usernamePasswordSchema.extend({
+  title: systemTitleSchema.optional(),
   token: z.string().min(1),
 });
 export type SetupAdminRequest = z.infer<typeof setupAdminRequestSchema>;
@@ -131,11 +139,13 @@ export const loginRequestSchema = usernamePasswordSchema;
 export type LoginRequest = z.infer<typeof loginRequestSchema>;
 
 export const registerRequestSchema = usernamePasswordSchema.extend({
-  inviteCode: z.string().min(1).max(128),
+  inviteCode: z.string().min(1).max(128).optional(),
 });
 export type RegisterRequest = z.infer<typeof registerRequestSchema>;
 
+export const INVITE_MAX_USES = 1000;
 export const createInviteRequestSchema = z.object({
+  maxUses: z.number().int().positive().max(INVITE_MAX_USES).default(1),
   expiresInSeconds: z
     .number()
     .int()
@@ -252,6 +262,9 @@ export interface UserWithDevices extends PublicUser {
 }
 
 export interface InviteInfo {
+  maxUses: number;
+  usedCount: number;
+  remainingUses: number;
   id: string;
   code: string;
   expiresAt: string;
@@ -298,11 +311,67 @@ export const historyQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(100).default(50),
 });
 export type HistoryQuery = z.input<typeof historyQuerySchema>;
+export const adminFilesQuerySchema = z.object({
+  limit: z.coerce.number().int().min(1).max(100).default(50),
+  offset: z.coerce.number().int().min(0).max(1_000_000).default(0),
+});
+export type AdminFilesQuery = z.input<typeof adminFilesQuerySchema>;
+
+export type AdminFileScope = 'private' | 'group' | 'unlinked';
+export type AdminFileStatus = 'ok' | 'missing' | 'orphan';
+export interface AdminStorageFile {
+  key: 'database' | 'wal' | 'shm';
+  name: string;
+  size: number;
+  exists: boolean;
+}
+export interface AdminFileInfo {
+  id: string;
+  ownerId: string | null;
+  ownerName: string | null;
+  size: number;
+  recordedSize: number | null;
+  actualSize: number | null;
+  createdAt: string;
+  scope: AdminFileScope;
+  messageId: string | null;
+  groupId: string | null;
+  groupName: string | null;
+  status: AdminFileStatus;
+}
+export interface AdminOverview {
+  generatedAt: string;
+  system: { title: string; publicRegistration: boolean };
+  counts: {
+    users: number;
+    admins: number;
+    devices: number;
+    groups: number;
+    messages: { private: number; group: number; active: number };
+    invitesActive: number;
+    attachments: number;
+  };
+  storage: {
+    totalBytes: number;
+    blobsBytes: number;
+    blobFiles: number;
+    attachmentCount: number;
+    missingFiles: number;
+    orphanFiles: number;
+    systemFiles: AdminStorageFile[];
+  };
+}
+export interface AdminFilesResponse {
+  files: AdminFileInfo[];
+  total: number;
+  limit: number;
+  offset: number;
+}
 export type AuthResponse = { user: PublicUser };
 export type UsersResponse = { users: UserWithDevices[] };
 export type InvitesResponse = { invites: InviteInfo[] };
 export type CreateInviteResponse = {
-  invite: Pick<InviteInfo, 'id' | 'code' | 'createdAt' | 'expiresAt'>;
+  invite: Omit<InviteInfo, 'usedAt' | 'usedBy' | 'revokedAt'>;
 };
 export type DevicesResponse = { devices: DeviceInfo[] };
 export type CreateDeviceResponse = { device: Omit<DeviceInfo, 'lastSeenAt'> & { userId: string } };

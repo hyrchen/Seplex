@@ -42,31 +42,40 @@ export function Verify({
   }, [id, hub]);
   return (
     <Panel
-      title={`核验设备 · ${name}`}
+      title={`核验设备 ${name}`}
       close={close}
       hint="请通过当面或可信语音通道逐项核对，指纹不符时停止发送敏感信息。"
     >
-      <p className="text-sm">
+      <p className="rounded-lg bg-primary/5 p-3 text-xs text-muted-foreground">
         本机身份公钥
-        <code className="block select-all break-all text-primary">{hub.chat.identityKey}</code>
+        <code className="mt-1 block select-all break-all text-sm text-primary">
+          {hub.chat.identityKey}
+        </code>
       </p>
-      {error ||
-        (!person
-          ? '加载设备中…'
-          : !person.devices.length
-            ? '暂无活跃设备'
-            : person.devices.map((d) => (
-                <button
-                  key={d.id}
-                  disabled={d.id === hub.chat.deviceId}
-                  aria-pressed={identity === d.identityKey}
-                  className="rounded-lg border p-3 text-left text-sm aria-pressed:border-primary aria-pressed:bg-accent"
-                  onClick={() => pick(d.identityKey)}
-                >
-                  {d.name} · {d.id === hub.chat.deviceId ? '本机' : '选择核验'}
-                  <code className="block break-all">{d.identityKey}</code>
-                </button>
-              )))}
+      {error ? (
+        <p role="alert" className="text-sm text-destructive">
+          {error}
+        </p>
+      ) : !person ? (
+        <p role="status" className="py-6 text-center text-sm text-muted-foreground">
+          加载设备中…
+        </p>
+      ) : !person.devices.length ? (
+        <p className="py-6 text-center text-sm text-muted-foreground">暂无活跃设备</p>
+      ) : (
+        person.devices.map((d) => (
+          <button
+            key={d.id}
+            disabled={d.id === hub.chat.deviceId}
+            aria-pressed={identity === d.identityKey}
+            className="min-w-0 rounded-lg border px-3 py-2 text-left text-sm enabled:hover:bg-muted disabled:text-muted-foreground aria-pressed:border-primary aria-pressed:bg-primary/5"
+            onClick={() => pick(d.identityKey)}
+          >
+            {d.name}，{d.id === hub.chat.deviceId ? '本机' : '选择核验'}
+            <code className="block break-all">{d.identityKey}</code>
+          </button>
+        ))
+      )}
       {identity && <Exchange key={identity} local={hub.chat.identityKey} remote={identity} />}
     </Panel>
   );
@@ -97,7 +106,12 @@ function Exchange({ local, remote }: { local: string; remote: string }) {
       <code className="select-all break-all rounded-lg bg-muted p-3">{sas?.getPubkey()}</code>
       {code ? (
         <>
-          <strong className="text-center font-mono text-xl text-primary">{code}</strong>
+          <strong
+            role="status"
+            className="rounded-lg bg-primary/5 p-3 text-center font-mono text-lg text-primary"
+          >
+            {code}
+          </strong>
           <p>请与对方逐组比对六组数字，全部一致才算通过。</p>
         </>
       ) : (

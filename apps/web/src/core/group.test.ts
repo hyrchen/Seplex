@@ -117,6 +117,16 @@ async function room() {
       messages.push(message);
       return { message };
     });
+    vi.spyOn(api, 'prepareGroupMessage').mockImplementation(async (_, mid) => {
+      const m = messages.find((m) => m.id === mid)!;
+      return {
+        ciphertext: m.ciphertext!,
+        sessionId: m.sessionId,
+        burn: m.burn,
+        revealedAt: m.revealedAt,
+        destroyAt: null,
+      };
+    });
     vi.spyOn(api, 'revealGroupMessage').mockImplementation(async (_, mid) => {
       const m = messages.find((m) => m.id === mid)!;
       return {
@@ -290,6 +300,16 @@ it('群策略、阅后即焚显式查看、事件清理且不持久化明文', a
   await b.syncGroupSessionKeys('g');
   expect(b.api.revealGroupMessage).not.toHaveBeenCalled();
   expect(await b.decryptGroupMessage(item)).toEqual(body.payload);
+  expect(b.api.prepareGroupMessage).toHaveBeenCalledWith('g', item.id);
+  expect(b.api.revealGroupMessage).not.toHaveBeenCalled();
+  expect(b.deadline(item.id)).toBeNull();
+  expect(await b.decryptGroupMessage(item)).toEqual(body.payload);
+  await b.confirmGroupMessage(item);
+  const end = b.deadline(item.id);
+  expect(end).toBeGreaterThan(Date.now());
+  expect(b.api.revealGroupMessage).toHaveBeenCalledTimes(1);
+  await b.decryptGroupMessage(item);
+  expect(b.deadline(item.id)).toBe(end);
   expect(JSON.stringify([messages, b.db.save.mock.calls])).not.toContain(body.payload.text);
   const event = parseWsEvent(
     JSON.stringify({

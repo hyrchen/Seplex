@@ -168,6 +168,35 @@ const MIGRATIONS: Array<{ version: number; sql: string }> = [
       CREATE INDEX IF NOT EXISTS idx_attachments_group_message ON attachments(group_message_id);
     `,
   },
+  {
+    version: 3,
+    sql: `
+      ALTER TABLE invites ADD COLUMN max_uses INTEGER NOT NULL DEFAULT 1 CHECK(max_uses > 0);
+      ALTER TABLE invites ADD COLUMN used_count INTEGER NOT NULL DEFAULT 0 CHECK(used_count BETWEEN 0 AND max_uses);
+      UPDATE invites SET used_count = 1 WHERE used_at IS NOT NULL OR used_by IS NOT NULL;
+    `,
+  },
+  {
+    version: 4,
+    sql: `
+      CREATE TABLE group_message_views (
+        message_id TEXT NOT NULL REFERENCES group_messages(id) ON DELETE CASCADE,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        revealed_at TEXT,
+        destroyed_at TEXT,
+        PRIMARY KEY (message_id, user_id)
+      );
+      CREATE INDEX idx_group_views_pending ON group_message_views(revealed_at)
+        WHERE destroyed_at IS NULL AND revealed_at IS NOT NULL;
+      -- 旧版本只记录了全群首次查看时间，沿用已有截止时间，避免重置已开始的倒计时。
+      INSERT INTO group_message_views(message_id,user_id,revealed_at,destroyed_at)
+        SELECT m.id,gm.user_id,m.revealed_at,m.destroyed_at FROM group_messages m
+        JOIN group_members gm ON gm.group_id=m.group_id AND gm.joined_at<=m.created_at
+        WHERE m.burn_mode!='off';
+      UPDATE group_messages SET status='active',revealed_at=NULL
+        WHERE burn_mode!='off' AND status='viewed';
+    `,
+  },
 ];
 
 function migrate(db: Db): void {

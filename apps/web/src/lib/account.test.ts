@@ -1,5 +1,18 @@
 import { expect, it } from 'vitest';
-import { route, deviceName, policyFromValue, retentionOptions } from './account';
+import {
+  route,
+  authPage,
+  deviceName,
+  formatDateTime,
+  policyFromValue,
+  retentionOptions,
+} from './account';
+it('未初始化时优先引导设置，完成后忽略旧设置入口且保留邀请注册', () => {
+  expect(authPage('login', true)).toBe('setup');
+  expect(authPage('register', true)).toBe('setup');
+  expect(authPage('setup', false)).toBe('login');
+  expect(authPage('register', false)).toBe('register');
+});
 it('解析邀请链接并优先使用片段邀请码', () => {
   expect(route('#/register?invite=A%2BB', '?invite=C')).toEqual({
     page: 'register',
@@ -8,6 +21,12 @@ it('解析邀请链接并优先使用片段邀请码', () => {
   expect(route('', '?invite=abc').page).toBe('register');
   expect(route('#/settings', '').page).toBe('settings');
   expect(route('#/unknown', '').page).toBe('login');
+});
+it('日期统一显示到分钟，不暴露 ISO 原文', () => {
+  const text = formatDateTime('2026-01-02T03:04:05.000Z');
+  expect(text).toMatch(/2026/);
+  expect(text).not.toContain('T');
+  expect(text.length).toBeLessThan(30);
 });
 it('浏览器名称不包含完整用户代理信息', () => {
   expect(deviceName('Windows NT Chrome/133 Edg/133')).toBe('Edge · Windows');

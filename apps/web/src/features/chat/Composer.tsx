@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { ImagePlus, Send, Timer, Flame } from 'lucide-react';
+import { ImagePlus, Send, Smile, Timer, Flame } from 'lucide-react';
+import { Popover } from 'radix-ui';
 import { Button } from '@/components/ui/button';
 import { Textarea } from '@/components/ui/textarea';
 import { resolveRetention } from '@/core/policy';
@@ -81,6 +82,12 @@ export function Composer({
       if (!file && live.current) input.current?.focus();
     }
   }
+  function updateDraft(field: HTMLTextAreaElement) {
+    edit(field.value);
+    field.style.height = 'auto';
+    field.style.height = field.scrollHeight + 'px';
+  }
+  const inserted = useRef(false);
   const disabled = !!busy || !options;
   return (
     <div
@@ -96,29 +103,110 @@ export function Composer({
       }}
     >
       {children}
-      <footer className="shrink-0 border-t bg-card px-3 pb-[max(.75rem,env(safe-area-inset-bottom))] md:px-5">
-        <div className="mx-auto max-w-3xl">
-          <div className="flex min-h-11 flex-wrap items-center justify-between gap-x-2 text-sm text-muted-foreground">
+      <footer className="shrink-0 bg-background px-2 pt-1 pb-[max(.5rem,env(safe-area-inset-bottom))] md:px-6 md:pb-5">
+        <div className="mx-auto max-w-4xl rounded-2xl border border-border bg-card p-1.5 transition-colors focus-within:border-primary/50 focus-within:ring-2 focus-within:ring-primary/10">
+          <div className="flex items-center text-sm text-muted-foreground">
+            <Popover.Root>
+              <Popover.Trigger asChild>
+                <Button
+                  variant="ghost"
+                  aria-label="插入表情"
+                  title="插入表情"
+                  disabled={!!busy}
+                  className="px-0 text-muted-foreground transition-colors hover:bg-muted hover:text-primary md:min-h-9 md:min-w-9"
+                >
+                  <Smile />
+                </Button>
+              </Popover.Trigger>
+              <Popover.Portal>
+                <Popover.Content
+                  aria-label="常用表情"
+                  side="top"
+                  align="start"
+                  sideOffset={8}
+                  collisionPadding={8}
+                  className="z-50 grid max-h-[var(--radix-popover-content-available-height)] w-[min(17.5rem,92vw)] grid-cols-6 overflow-y-auto rounded-xl border bg-card p-2 shadow-lg"
+                  onCloseAutoFocus={(e) => {
+                    if (!inserted.current) return;
+                    inserted.current = false;
+                    e.preventDefault();
+                    input.current?.focus();
+                  }}
+                >
+                  {[
+                    '😀',
+                    '😂',
+                    '🥰',
+                    '😉',
+                    '😎',
+                    '🤔',
+                    '🥹',
+                    '😭',
+                    '😅',
+                    '😮',
+                    '😴',
+                    '🤗',
+                    '👍',
+                    '👏',
+                    '🙏',
+                    '👌',
+                    '❤️',
+                    '🎉',
+                  ].map((emoji) => (
+                    <Popover.Close
+                      key={emoji}
+                      className="min-h-11 rounded-lg text-xl hover:bg-accent"
+                      disabled={!!busy}
+                      onClick={() => {
+                        const field = input.current;
+                        if (!field) return;
+                        field.setRangeText(emoji, field.selectionStart, field.selectionEnd, 'end');
+                        updateDraft(field);
+                        inserted.current = true;
+                      }}
+                    >
+                      {emoji}
+                    </Popover.Close>
+                  ))}
+                </Popover.Content>
+              </Popover.Portal>
+            </Popover.Root>
+            <Button
+              variant="ghost"
+              aria-label="发送图片或视频"
+              title="发送图片或视频"
+              className="px-0 text-muted-foreground transition-colors hover:bg-muted hover:text-primary md:min-h-9 md:min-w-9"
+              disabled={disabled}
+              onClick={() => picker.current?.click()}
+            >
+              <ImagePlus />
+            </Button>
             <Button
               variant="ghost"
               aria-label="发送选项"
-              className="min-w-0 px-1 text-xs"
+              title="发送选项"
+              aria-haspopup="dialog"
+              className="ml-auto min-w-0 gap-1 px-2 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-primary md:min-h-9 [&_svg]:size-4 [&_svg]:shrink-0"
               disabled={disabled}
               onClick={() => show(true)}
             >
               <Timer />
-              {options && retentionLabel(options.single ?? options.pref ?? options.global)}
-              {options?.burn.mode === 'off'
-                ? ' · 阅后即焚关闭'
-                : options && (
-                    <span className="flex items-center gap-1 text-primary">
-                      <Flame />
-                      {burnLabel(options.burn)}
-                    </span>
-                  )}
+              <span className="truncate">
+                {options && retentionLabel(options.single ?? options.pref ?? options.global)}
+              </span>
+              {options && options.burn.mode !== 'off' && (
+                <span className="flex shrink-0 items-center gap-1 text-primary">
+                  <Flame />
+                  {burnLabel(options.burn)}
+                </span>
+              )}
             </Button>
-            {busy && <span role="status">{busy}</span>}
           </div>
+          {busy && (
+            <p role="status" className="px-2 text-xs text-muted-foreground">
+              {busy}
+            </p>
+          )}
           {error && (
             <p role="alert" className="pb-2 text-sm text-destructive">
               {error}
@@ -147,29 +235,15 @@ export function Composer({
                 if (file) void send(file);
               }}
             />
-            <Button
-              variant="ghost"
-              aria-label="发送图片或视频"
-              title="发送图片或视频"
-              className="px-0"
-              disabled={disabled}
-              onClick={() => picker.current?.click()}
-            >
-              <ImagePlus />
-            </Button>
             <Textarea
               ref={input}
               rows={1}
               aria-label="消息内容"
               placeholder="输入消息…"
-              className="max-h-[22dvh] min-h-11 min-w-0 resize-none py-2.5"
+              className="max-h-[22dvh] min-h-11 min-w-0 resize-none border-0 bg-transparent px-2.5 py-2.5 leading-6 focus-visible:outline-none md:text-sm"
               value={text}
               readOnly={!!busy}
-              onChange={(e) => {
-                edit(e.target.value);
-                e.target.style.height = 'auto';
-                e.target.style.height = e.target.scrollHeight + 2 + 'px';
-              }}
+              onChange={(e) => updateDraft(e.currentTarget)}
               onKeyDown={(e) => {
                 if (
                   e.key === 'Enter' &&
@@ -184,7 +258,7 @@ export function Composer({
             />
             <Button
               aria-label="发送"
-              className="shrink-0 whitespace-nowrap px-3"
+              className="shrink-0 rounded-xl px-3 whitespace-nowrap disabled:opacity-45 md:min-h-9"
               disabled={disabled || !text.trim()}
               onClick={() => void send()}
             >

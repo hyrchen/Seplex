@@ -12,7 +12,7 @@ import { ApiClient, type WsEvent } from './api.js';
 import { OlmDevice } from './olm.js';
 import { createGroupMessaging } from './group.js';
 import { openStorage, type Storage, type LocalDevice } from './storage.js';
-import { burnState, resolveRetention, scheduleExpiry } from './policy.js';
+import { burnDeadline, resolveRetention, scheduleExpiry } from './policy.js';
 import { encryptStream, decryptStream } from './attachments.js';
 
 // 服务端仅在上传成功后返回 attachmentId，aadId 是本端预先分配的逻辑附件 ID。
@@ -53,8 +53,12 @@ export async function uploadEncrypted(
     filename,
   };
 }
-export async function downloadEncrypted(api: ApiClient, file: z.infer<typeof ref>) {
-  const r = await api.download(file.attachmentId);
+export async function downloadEncrypted(
+  api: ApiClient,
+  file: z.infer<typeof ref>,
+  signal?: AbortSignal,
+) {
+  const r = await api.download(file.attachmentId, signal);
   if (!r.body) throw new Error('缺少附件流');
   return decryptStream(r.body, file.aadId, file.key);
 }
@@ -232,26 +236,24 @@ export async function openMessaging(
         if (cached) return dead(m) ? null : cached.payload;
         if (direction === 'out' || !envelope) return null;
       } else if (!reveal || direction === 'out') return null;
-      if (visible.has(id)) return visible.get(id)!;
-      const identity = await sender(m);
-      if (dead(m)) return null;
       let env = envelope;
       if (m.burn.mode !== 'off') {
-        const response = await api.reveal(id);
+        const response = await api.prepare(id);
+        if (JSON.stringify(response.burn) !== JSON.stringify(m.burn))
+          throw new Error('消息策略不匹配');
         env = response.envelope;
-        const state = burnState(m.burn, Date.parse(response.revealedAt));
-        const end = Math.min(
-          expiry ?? Infinity,
-          state.deadline ?? Infinity,
-          response.destroyAt ? Date.parse(response.destroyAt) : Infinity,
-        );
-        if (dead(m) || end <= Date.now()) {
+        const end = burnDeadline(m, response, deadlines.get(id));
+        if (dead(m) || (end !== null && end <= Date.now())) {
           await remove(id);
           return null;
         }
-        watch(id, end, true);
+        if (end !== null) watch(id, end, true);
+        // Olm 信封只能消费一次，媒体失败重试须先验证服务端授权，再复用内存中的结果。
+        if (visible.has(id)) return visible.get(id)!;
       }
       if (!env) return null;
+      const identity = await sender(m);
+      if (dead(m)) return null;
       const decoded = z
         .object({ payload: payloadSchema, burn: burnPolicySchema, retention: z.unknown() })
         .parse(JSON.parse(olm.decrypt(identity, env)));
@@ -303,7 +305,17 @@ export async function openMessaging(
       deadline: (id: string) => deadlines.get(id) ?? null,
       send: (...args: Parameters<typeof send>) => run(() => send(...args)),
       receive: (m: MessageListItem) => run(() => receive(m, false)),
-      reveal: (m: MessageListItem) => run(() => receive(m, true)),
+      prepare: (m: MessageListItem) => run(() => receive(m, true)),
+      async confirm(m: MessageListItem) {
+        if (dead(m) || !visible.has(m.id)) return null;
+        const result = await api.reveal(m.id);
+        if (dead(m)) return null;
+        if (JSON.stringify(result.burn) !== JSON.stringify(m.burn))
+          throw new Error('消息策略不匹配');
+        const end = burnDeadline(m, result, deadlines.get(m.id))!;
+        watch(m.id, end, true);
+        return dead(m) ? null : end;
+      },
       async destroy(id: string) {
         await Promise.all([remove(id), api.destroy(id)]);
       },

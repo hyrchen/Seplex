@@ -6,7 +6,7 @@ import {
   type RetentionPolicy,
 } from '@sepril/shared';
 import { resolveRetention, expiresAt } from '@/core/policy';
-import { retentionOptions } from '@/lib/account';
+import { formatDateTime, retentionOptions } from '@/lib/account';
 import { Input } from '@/components/ui/input';
 import { Panel } from './Panel';
 import { duration } from './model';
@@ -21,7 +21,7 @@ export const retentionLabel = (p: RetentionPolicy) =>
   p.mode === 'forever'
     ? '永久保留'
     : p.mode === 'at'
-      ? new Date(p.at).toLocaleString()
+      ? formatDateTime(p.at)
       : (retentionOptions.find((o) => o.seconds === p.seconds)?.label ?? `${p.seconds} 秒`);
 export const burnLabel = (p: BurnPolicy) =>
   p.mode === 'view_once'
@@ -29,7 +29,8 @@ export const burnLabel = (p: BurnPolicy) =>
     : p.mode === 'seconds'
       ? `查看后 ${p.seconds} 秒销毁`
       : '关闭';
-const selectStyle = 'min-h-11 w-full rounded-lg border border-input bg-card px-3';
+const selectStyle =
+  'min-h-11 min-w-0 w-full rounded-lg border border-input bg-card px-3 text-base font-normal md:min-h-10 md:text-sm';
 function useChoice(p?: RetentionPolicy | BurnPolicy) {
   const seconds = p && (p.mode === 'duration' || p.mode === 'seconds') ? p.seconds : 0;
   const [value, set] = useState(
@@ -178,11 +179,11 @@ export function OptionsPanel({
       close={close}
       label="保存"
     >
-      {pref.field('会话默认保留', '跟随全局 · ' + retentionLabel(options.global))}
+      {pref.field('会话默认保留', '跟随全局：' + retentionLabel(options.global))}
       {single.field('下一条保留', '跟随会话默认', cap)}
       {burn.field('阅后即焚', '', Infinity, true)}
-      <p className="text-xs text-muted-foreground">
-        自定义阅后即焚：1–86400 秒。群内首人查看后，全群共享计时或销毁。
+      <p className="rounded-lg bg-muted px-3 py-2 text-xs leading-5 text-muted-foreground">
+        按账号独立计时，媒体加载完成后开始计时。
       </p>
     </Panel>
   );

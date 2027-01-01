@@ -19,6 +19,7 @@ import {
   RETENTION_MAX_DURATION_SECONDS,
   SESSION_COOKIE_NAME,
   WS_EVENTS,
+  adminFilesQuerySchema,
   burnPolicySchema,
   claimKeysRequestSchema,
   createDeviceRequestSchema,
@@ -27,9 +28,12 @@ import {
   historyQuerySchema,
   loginRequestSchema,
   registerRequestSchema,
+  registrationSettingsSchema,
   replenishOneTimeKeysRequestSchema,
   retentionPolicySchema,
   setupAdminRequestSchema,
+  type AdminFileInfo,
+  type AdminStorageFile,
   type BurnPolicy,
   type MessageMeta,
   type RetentionPolicy,
@@ -428,9 +432,9 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     db.prepare('DELETE FROM sessions WHERE expires_at <= ?').run(toIso(now));
     const rows = db
       .prepare(
-        `SELECT * FROM messages WHERE expires_at <= ? OR
+        `SELECT * FROM messages WHERE status IN ('active','viewed') AND (expires_at <= ? OR
        (burn_mode='view_once' AND revealed_at <= ?) OR
-       (burn_mode='seconds' AND revealed_at <= ?)`,
+       (burn_mode='seconds' AND revealed_at <= ?))`,
       )
       .all(
         toIso(now),
@@ -448,7 +452,11 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       };
       const tx = db.transaction(() => {
         deleteAttachmentsForMessage(row.id);
-        db.prepare('DELETE FROM messages WHERE id = ?').run(row.id);
+        db.prepare('DELETE FROM message_envelopes WHERE message_id=?').run(row.id);
+        db.prepare("UPDATE messages SET status='destroyed',destroyed_at=? WHERE id=?").run(
+          toIso(now),
+          row.id,
+        );
       });
       tx();
       hub.sendToUser(row.sender_id, WS_EVENTS.MESSAGE_EXPIRED, payload);
@@ -513,6 +521,21 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   app.get('/healthz', async () => ({ status: 'ok' }));
 
   // ---------- 初始化、认证、邀请 ----------
+  const readSetting = db.prepare('SELECT value FROM meta WHERE key = ?').pluck();
+  const writeSetting = db.prepare('INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)');
+  const registrationOpen = () => readSetting.get('public_registration') === '1';
+  app.get('/api/setup/status', async () => ({
+    needsSetup: !hasAdmin(),
+    title: readSetting.get('system_title') ?? 'Sepril',
+    publicRegistration: registrationOpen(),
+  }));
+  app.put('/api/settings/registration', async (req) => {
+    requireAdmin(req);
+    const settings = parseBody(registrationSettingsSchema, req.body);
+    writeSetting.run('public_registration', settings.publicRegistration ? '1' : '0');
+    return settings;
+  });
+
   app.post(
     '/api/setup/admin',
     {
@@ -537,9 +560,10 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         db.prepare(
           "INSERT INTO users(id, username, password_hash, role, created_at) VALUES (?, ?, ?, 'admin', ?)",
         ).run(id, body.username, passwordHash, createdAt);
+        writeSetting.run('system_title', body.title ?? 'Sepril');
         db.prepare('DELETE FROM meta WHERE key = ?').run('bootstrap_token_printed');
       });
-      tx();
+      tx.immediate();
       bootstrapToken = null;
       fs.rmSync(setupTokenPath, { force: true });
       createSession(id, reply);
@@ -597,31 +621,30 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       const body = parseBody(registerRequestSchema, req.body);
       const passwordHash = await hashPassword(body.password);
       const id = crypto.randomUUID();
-      const createdAt = toIso(nowMs());
-      const nowIso = toIso(nowMs());
       const tx = db.transaction(() => {
-        const invite = db.prepare('SELECT * FROM invites WHERE code = ?').get(body.inviteCode) as
-          | { id: string; expires_at: string; used_at: string | null; revoked_at: string | null }
-          | undefined;
-        if (!invite || invite.used_at || invite.revoked_at || invite.expires_at <= nowIso) {
-          throw new AppError(400, API_ERROR_CODES.INVITE_INVALID, '邀请码无效、已使用或已过期');
-        }
-        const exists = db.prepare('SELECT 1 FROM users WHERE username = ?').get(body.username);
-        if (exists) throw new AppError(409, API_ERROR_CODES.USERNAME_TAKEN, '用户名已存在');
-        const claimed = db
-          .prepare(
-            'UPDATE invites SET used_at = ?, used_by = ? WHERE id = ? AND used_at IS NULL AND revoked_at IS NULL',
-          )
-          .run(nowIso, id, invite.id);
-        if (claimed.changes !== 1) {
-          throw new AppError(400, API_ERROR_CODES.INVITE_INVALID, '邀请码已被使用');
+        const createdAt = toIso(nowMs());
+        // 持有写锁后再检查开关和有效期；重名等插入失败时一并回滚额度。
+        if (body.inviteCode) {
+          const claimed = db
+            .prepare(
+              `
+            UPDATE invites SET used_count = used_count + 1, used_at = ?, used_by = ?
+            WHERE code = ? AND revoked_at IS NULL AND expires_at > ? AND used_count < max_uses
+          `,
+            )
+            .run(createdAt, id, body.inviteCode, createdAt);
+          if (claimed.changes !== 1) {
+            throw new AppError(400, API_ERROR_CODES.INVITE_INVALID, '邀请码无效、已用完或已过期');
+          }
+        } else if (!registrationOpen()) {
+          throw new AppError(400, API_ERROR_CODES.INVITE_INVALID, '公开注册已关闭，请填写邀请码');
         }
         db.prepare(
           "INSERT INTO users(id, username, password_hash, role, created_at) VALUES (?, ?, ?, 'user', ?)",
         ).run(id, body.username, passwordHash, createdAt);
       });
       try {
-        tx();
+        tx.immediate();
       } catch (err) {
         if (err instanceof AppError) throw err;
         if ((err as { code?: string }).code === 'SQLITE_CONSTRAINT_UNIQUE') {
@@ -651,11 +674,14 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       const code = randomToken(24);
       const createdAt = toIso(nowMs());
       const expiresAt = toIso(nowMs() + expiresIn * 1000);
+      const { maxUses } = body;
       db.prepare(
-        'INSERT INTO invites(id, code, created_by, expires_at, created_at) VALUES (?, ?, ?, ?, ?)',
-      ).run(id, code, admin.id, expiresAt, createdAt);
+        'INSERT INTO invites(id, code, created_by, expires_at, created_at, max_uses) VALUES (?, ?, ?, ?, ?, ?)',
+      ).run(id, code, admin.id, expiresAt, createdAt, maxUses);
       reply.code(201);
-      return { invite: { id, code, expiresAt, createdAt } };
+      return {
+        invite: { id, code, expiresAt, createdAt, maxUses, usedCount: 0, remainingUses: maxUses },
+      };
     },
   );
 
@@ -663,7 +689,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     requireAdmin(req);
     const rows = db
       .prepare(
-        'SELECT id, code, expires_at, used_at, used_by, created_at, revoked_at FROM invites ORDER BY created_at DESC',
+        'SELECT id, code, expires_at, used_at, used_by, created_at, revoked_at, max_uses, used_count FROM invites ORDER BY created_at DESC',
       )
       .all() as Array<{
       id: string;
@@ -671,6 +697,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       expires_at: string;
       used_at: string | null;
       used_by: string | null;
+      max_uses: number;
+      used_count: number;
       created_at: string;
       revoked_at: string | null;
     }>;
@@ -681,6 +709,9 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         expiresAt: r.expires_at,
         usedAt: r.used_at,
         usedBy: r.used_by,
+        maxUses: r.max_uses,
+        usedCount: r.used_count,
+        remainingUses: r.max_uses - r.used_count,
         createdAt: r.created_at,
         revokedAt: r.revoked_at,
       })),
@@ -689,14 +720,182 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
 
   app.delete<{ Params: { id: string } }>('/api/invites/:id', async (req, reply) => {
     requireAdmin(req);
-    const inv = db.prepare('SELECT id, used_at FROM invites WHERE id = ?').get(req.params.id) as
-      { id: string; used_at: string | null } | undefined;
+    const inv = db.prepare('SELECT 1 FROM invites WHERE id = ?').get(req.params.id);
     if (!inv) throw new AppError(404, API_ERROR_CODES.NOT_FOUND, '邀请码不存在');
-    db.prepare('UPDATE invites SET revoked_at = ? WHERE id = ? AND used_at IS NULL').run(
-      toIso(nowMs()),
-      req.params.id,
-    );
+    db.prepare(
+      'UPDATE invites SET revoked_at = ? WHERE id = ? AND used_count < max_uses AND revoked_at IS NULL',
+    ).run(toIso(nowMs()), req.params.id);
     reply.code(204).send();
+  });
+
+  // ---------- 管理员概览与服务器文件 ----------
+  const systemFiles = [
+    { key: 'database', name: 'sepril.db' },
+    { key: 'wal', name: 'sepril.db-wal' },
+    { key: 'shm', name: 'sepril.db-shm' },
+  ] as const;
+  function readSystemFiles(): AdminStorageFile[] {
+    return systemFiles.map(({ key, name }) => {
+      try {
+        const stat = fs.statSync(path.join(config.dataDir, name));
+        if (stat.isFile()) return { key, name, size: stat.size, exists: true };
+      } catch {
+        // 文件尚未创建，按不存在返回。
+      }
+      return { key, name, size: 0, exists: false };
+    });
+  }
+  function readBlobFiles(): Map<string, { size: number; createdAt: string }> {
+    const files = new Map<string, { size: number; createdAt: string }>();
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(blobsDir, { withFileTypes: true });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return files;
+      throw error;
+    }
+    for (const entry of entries) {
+      if (!entry.isFile() || entry.name.startsWith('.')) continue;
+      try {
+        const stat = fs.statSync(path.join(blobsDir, entry.name));
+        if (stat.isFile())
+          files.set(entry.name, { size: stat.size, createdAt: toIso(stat.mtimeMs) });
+      } catch {
+        // 文件在扫描时可能被清理，下一轮刷新会反映实际状态。
+      }
+    }
+    return files;
+  }
+  function adminStorage() {
+    const blobFiles = readBlobFiles();
+    const attachmentIds = db.prepare('SELECT id FROM attachments').pluck().all() as string[];
+    const known = new Set(attachmentIds);
+    let blobsBytes = 0;
+    let orphanFiles = 0;
+    for (const [id, file] of blobFiles) {
+      blobsBytes += file.size;
+      if (!known.has(id)) orphanFiles += 1;
+    }
+    const missingFiles = attachmentIds.filter((id) => !blobFiles.has(id)).length;
+    const files = readSystemFiles();
+    return {
+      totalBytes: files.reduce((sum, file) => sum + file.size, 0) + blobsBytes,
+      blobsBytes,
+      blobFiles: blobFiles.size,
+      attachmentCount: attachmentIds.length,
+      missingFiles,
+      orphanFiles,
+      systemFiles: files,
+    };
+  }
+  app.get('/api/admin/overview', async (req) => {
+    requireAdmin(req);
+    sweepExpired();
+    const count = (sql: string, ...params: unknown[]) =>
+      Number(
+        db
+          .prepare(sql)
+          .pluck()
+          .get(...params) ?? 0,
+      );
+    const privateMessages = count('SELECT COUNT(*) FROM messages');
+    const groupMessages = count('SELECT COUNT(*) FROM group_messages');
+    const activeMessages =
+      count("SELECT COUNT(*) FROM messages WHERE status IN ('active','viewed')") +
+      count("SELECT COUNT(*) FROM group_messages WHERE status IN ('active','viewed')");
+    const storage = adminStorage();
+    return {
+      generatedAt: toIso(nowMs()),
+      system: {
+        title: readSetting.get('system_title') ?? 'Sepril',
+        publicRegistration: registrationOpen(),
+      },
+      counts: {
+        users: count('SELECT COUNT(*) FROM users'),
+        admins: count("SELECT COUNT(*) FROM users WHERE role = 'admin'"),
+        devices: count('SELECT COUNT(*) FROM devices'),
+        groups: count('SELECT COUNT(*) FROM groups'),
+        messages: { private: privateMessages, group: groupMessages, active: activeMessages },
+        invitesActive: count(
+          'SELECT COUNT(*) FROM invites WHERE revoked_at IS NULL AND used_count < max_uses AND expires_at > ?',
+          toIso(nowMs()),
+        ),
+        attachments: storage.attachmentCount,
+      },
+      storage,
+    };
+  });
+  app.get('/api/admin/files', async (req) => {
+    requireAdmin(req);
+    sweepExpired();
+    const { limit, offset } = parseBody(adminFilesQuerySchema, req.query);
+    const blobFiles = readBlobFiles();
+    const rows = db
+      .prepare(
+        `SELECT a.id, a.owner_id, u.username AS owner_name, a.size, a.created_at,
+                a.message_id, a.group_message_id, gm.group_id, g.name AS group_name
+         FROM attachments a
+         LEFT JOIN users u ON u.id = a.owner_id
+         LEFT JOIN group_messages gm ON gm.id = a.group_message_id
+         LEFT JOIN groups g ON g.id = gm.group_id`,
+      )
+      .all() as Array<{
+      id: string;
+      owner_id: string;
+      owner_name: string | null;
+      size: number;
+      created_at: string;
+      message_id: string | null;
+      group_message_id: string | null;
+      group_id: string | null;
+      group_name: string | null;
+    }>;
+    const files: AdminFileInfo[] = [];
+    const known = new Set<string>();
+    for (const row of rows) {
+      known.add(row.id);
+      const blob = blobFiles.get(row.id);
+      files.push({
+        id: row.id,
+        ownerId: row.owner_id,
+        ownerName: row.owner_name ?? null,
+        size: blob?.size ?? row.size,
+        recordedSize: row.size,
+        actualSize: blob?.size ?? null,
+        createdAt: row.created_at,
+        scope: row.group_message_id ? 'group' : row.message_id ? 'private' : 'unlinked',
+        messageId: row.group_message_id ?? row.message_id ?? null,
+        groupId: row.group_id ?? null,
+        groupName: row.group_name ?? null,
+        status: blob ? 'ok' : 'missing',
+      });
+    }
+    for (const [id, blob] of blobFiles) {
+      if (known.has(id)) continue;
+      files.push({
+        id,
+        ownerId: null,
+        ownerName: null,
+        size: blob.size,
+        recordedSize: null,
+        actualSize: blob.size,
+        createdAt: blob.createdAt,
+        scope: 'unlinked',
+        messageId: null,
+        groupId: null,
+        groupName: null,
+        status: 'orphan',
+      });
+    }
+    files.sort(
+      (a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt) || a.id.localeCompare(b.id),
+    );
+    return {
+      files: files.slice(offset, offset + limit),
+      total: files.length,
+      limit,
+      offset,
+    };
   });
 
   // ---------- 用户与设备 ----------
@@ -935,7 +1134,9 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
               `SELECT 1 FROM group_message_attachments ga
           JOIN group_messages m ON m.id=ga.group_message_id
           JOIN group_members gm ON gm.group_id=m.group_id
-          WHERE ga.attachment_id=? AND gm.user_id=?`,
+          LEFT JOIN group_message_views v ON v.message_id=m.id AND v.user_id=gm.user_id
+          WHERE ga.attachment_id=? AND gm.user_id=? AND m.status='active'
+            AND (m.burn_mode='off' OR (v.user_id IS NOT NULL AND v.destroyed_at IS NULL))`,
             )
             .get(att.id, user.id),
         );
@@ -1147,78 +1348,68 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     },
   );
 
-  app.post<{ Params: { id: string } }>(
-    '/api/messages/:id/reveal',
-    {
-      config: { rateLimit: { max: config.rateLimitGeneral, timeWindow: config.rateLimitWindowMs } },
-    },
-    async (req) => {
-      const user = requireUser(req);
-      const deviceId = requireDevice(user, req);
-      const row = db.prepare('SELECT * FROM messages WHERE id = ?').get(req.params.id) as
-        MessageRow | undefined;
-      if (!row) throw new AppError(409, 'MESSAGE_GONE', '消息已过期或不存在');
-      if (row.recipient_id !== user.id) {
-        throw new AppError(404, API_ERROR_CODES.NOT_FOUND, '消息不存在');
-      }
-      // 先判定过期（硬删除并广播），再按契约返回 409 MESSAGE_GONE
-      if (isMessageExpired(row, nowMs())) {
-        const payload = {
-          id: row.id,
-          messageId: row.id,
-          senderId: row.sender_id,
-          recipientId: row.recipient_id,
+  const registerBurnAction = (action: 'prepare' | 'reveal') =>
+    app.post<{ Params: { id: string } }>(
+      `/api/messages/:id/${action}`,
+      {
+        config: {
+          rateLimit: { max: config.rateLimitGeneral, timeWindow: config.rateLimitWindowMs },
+        },
+      },
+      async (req) => {
+        const user = requireUser(req);
+        const deviceId = requireDevice(user, req);
+        sweepExpired();
+        const row = db.prepare('SELECT * FROM messages WHERE id = ?').get(req.params.id) as
+          MessageRow | undefined;
+        if (!row) throw new AppError(409, 'MESSAGE_GONE', '消息已过期或不存在');
+        if (row.recipient_id !== user.id) {
+          throw new AppError(404, API_ERROR_CODES.NOT_FOUND, '消息不存在');
+        }
+        if (row.status === 'destroyed' || row.status === 'recalled') {
+          throw new AppError(409, API_ERROR_CODES.MESSAGE_GONE, '消息已销毁或撤回');
+        }
+        const env = db
+          .prepare(
+            'SELECT olm_type, ciphertext FROM message_envelopes WHERE message_id = ? AND recipient_device_id = ?',
+          )
+          .get(row.id, deviceId) as { olm_type: 0 | 1; ciphertext: string } | undefined;
+        if (row.burn_mode === 'off') {
+          throw new AppError(400, API_ERROR_CODES.VALIDATION_ERROR, '非阅后即焚消息无需 reveal');
+        }
+        if (!env) {
+          throw new AppError(403, API_ERROR_CODES.FORBIDDEN, '当前设备无该消息信封');
+        }
+        let revealedAt = row.revealed_at;
+        if (action === 'reveal' && !revealedAt) {
+          revealedAt = toIso(nowMs());
+          db.prepare("UPDATE messages SET revealed_at = ?, status = 'viewed' WHERE id = ?").run(
+            revealedAt,
+            row.id,
+          );
+          hub.sendToUser(row.sender_id, WS_EVENTS.MESSAGE_REVEALED, {
+            id: row.id,
+            messageId: row.id,
+            recipientId: row.recipient_id,
+            revealedAt,
+          });
+        }
+        const burn = rowToBurn(row);
+        const destroyAt =
+          revealedAt && burn.mode === 'seconds'
+            ? toIso(new Date(revealedAt).getTime() + burn.seconds * 1000)
+            : null;
+        return {
+          envelope: { olmType: env.olm_type, ciphertext: env.ciphertext },
+          revealedAt,
+          burn,
+          destroyAt,
         };
-        const tx = db.transaction(() => {
-          deleteAttachmentsForMessage(row.id);
-          db.prepare('DELETE FROM messages WHERE id = ?').run(row.id);
-        });
-        tx();
-        hub.sendToUser(row.sender_id, WS_EVENTS.MESSAGE_EXPIRED, payload);
-        hub.sendToUser(row.recipient_id, WS_EVENTS.MESSAGE_EXPIRED, payload);
-        throw new AppError(409, API_ERROR_CODES.MESSAGE_GONE, '消息已销毁或过期');
-      }
-      const env = db
-        .prepare(
-          'SELECT olm_type, ciphertext FROM message_envelopes WHERE message_id = ? AND recipient_device_id = ?',
-        )
-        .get(row.id, deviceId) as { olm_type: 0 | 1; ciphertext: string } | undefined;
-      if (row.burn_mode === 'off') {
-        throw new AppError(400, API_ERROR_CODES.VALIDATION_ERROR, '非阅后即焚消息无需 reveal');
-      }
-      if (row.status === 'destroyed' || row.status === 'recalled') {
-        throw new AppError(409, API_ERROR_CODES.MESSAGE_GONE, '消息已销毁或撤回');
-      }
-      if (!env) {
-        throw new AppError(403, API_ERROR_CODES.FORBIDDEN, '当前设备无该消息信封');
-      }
-      let revealedAt = row.revealed_at;
-      if (!revealedAt) {
-        revealedAt = toIso(nowMs());
-        db.prepare("UPDATE messages SET revealed_at = ?, status = 'viewed' WHERE id = ?").run(
-          revealedAt,
-          row.id,
-        );
-        hub.sendToUser(row.sender_id, WS_EVENTS.MESSAGE_REVEALED, {
-          id: row.id,
-          messageId: row.id,
-          recipientId: row.recipient_id,
-          revealedAt,
-        });
-      }
-      const burn = rowToBurn(row);
-      const destroyAt =
-        burn.mode === 'seconds'
-          ? toIso(new Date(revealedAt).getTime() + burn.seconds * 1000)
-          : null;
-      return {
-        envelope: { olmType: env.olm_type, ciphertext: env.ciphertext },
-        revealedAt,
-        burn,
-        destroyAt,
-      };
-    },
-  );
+      },
+    );
+
+  registerBurnAction('prepare');
+  registerBurnAction('reveal');
 
   app.post<{ Params: { id: string } }>(
     '/api/messages/:id/destroy',

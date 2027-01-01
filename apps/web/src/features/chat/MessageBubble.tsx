@@ -5,7 +5,7 @@ import { ApiError } from '@/core/api';
 import { GroupError } from '@/core/megolm';
 import type { Payload } from '@/core/messaging';
 import { scheduleExpiry } from '@/core/policy';
-import { explain } from '@/lib/account';
+import { explain, formatDateTime } from '@/lib/account';
 import { cn } from '@/lib/utils';
 import { Panel } from './Panel';
 import { Content } from './Media';
@@ -19,9 +19,10 @@ type Props = {
   name: string;
   initial?: Payload;
   revision: number;
-  gone: (id: string) => void;
+  gone: (id: string, status?: 'destroyed' | 'recalled') => void;
   reload: () => void;
 };
+type Phase = 'closed' | 'preparing' | 'media' | 'confirming' | 'visible' | 'failed';
 export const MessageBubble = memo(function MessageBubble({
   hub,
   m,
@@ -39,105 +40,68 @@ export const MessageBubble = memo(function MessageBubble({
     [failed, fail] = useState(false),
     [busy, wait] = useState(false),
     [recall, ask] = useState(false),
-    [open, show] = useState(false),
+    [phase, show] = useState<Phase>('closed'),
+    [error, report] = useState(''),
     [attempt, retry] = useState(0);
-  const alive = useRef(true),
+  const generation = useRef(0),
     viewing = useRef(false),
-    pending = useRef(false),
-    retryAfterRead = useRef(false),
+    confirming = useRef(false),
     hold = useRef<ReturnType<typeof setTimeout>>(undefined);
   const end = group ? chat.groups.deadline(id) : chat.deadline(id);
+  const limit = Math.min(deadline(m), end ?? Infinity);
   function destroy() {
     viewing.current = false;
-    gone(id);
+    gone(id, 'destroyed');
     void (group ? chat.groups.destroyGroupMessage(m.groupId, id) : chat.destroy(id)).catch((e) => {
       if (!(e instanceof ApiError && e.code === 'MESSAGE_GONE'))
         hub.notify('销毁请求失败：' + explain(e));
     });
   }
-  function close() {
-    show(false);
+  function cancel() {
+    generation.current++;
     if (viewing.current && burn.mode === 'view_once') destroy();
+    viewing.current = false;
   }
-  useEffect(() => {
-    alive.current = true;
-    return () => {
-      alive.current = false;
+  function close() {
+    cancel();
+    show('closed');
+    set(undefined);
+  }
+  useEffect(
+    () => () => {
       clearTimeout(hold.current);
-      if (viewing.current && burn.mode === 'view_once') destroy();
-    };
-  }, []);
+      cancel();
+    },
+    [],
+  );
   useEffect(() => {
-    // 已解密消息由内核安排精确销毁；未查看、自己发送及共享计时也要在本地到期。
-    const limit = Math.min(deadline(m), end ?? Infinity);
     if (!Number.isFinite(limit) || end === limit) return;
-    return scheduleExpiry(limit, () => {
-      if (!alive.current) return;
-      if (burn.mode !== 'off' && viewing.current) destroy();
-      else gone(id);
-    });
-  }, [m, end]);
-  async function read(reveal = false) {
-    if (pending.current) return;
-    if (payload || initial) {
-      if (reveal) show(true);
-      return;
-    }
-    pending.current = true;
-    wait(true);
-    fail(false);
-    try {
-      const result = group
-        ? await chat.groups.decryptGroupMessage(m)
-        : reveal
-          ? await chat.reveal(m)
-          : await chat.receive(m);
-      if (!result) {
-        if (reveal) {
-          gone(id);
-          hub.notify('已销毁或已过期');
-          reload();
-        } else fail(true);
-        return;
-      }
-      if (reveal) {
-        viewing.current = true;
-        if (!alive.current) {
-          if (burn.mode === 'view_once') destroy();
-          return;
-        }
-        show(true);
-      }
-      set(result);
-    } catch (e) {
-      if ((e instanceof ApiError || e instanceof GroupError) && e.code === 'MESSAGE_GONE') {
-        gone(id);
-        hub.notify('已销毁或已过期');
-        reload();
-      } else {
-        fail(true);
-        if (reveal) hub.notify(explain(e));
-      }
-    } finally {
-      pending.current = false;
-      wait(false);
-      if (retryAfterRead.current) {
-        retryAfterRead.current = false;
-        if (alive.current) retry((n) => n + 1);
-      }
-    }
-  }
+    return scheduleExpiry(limit, () => gone(id, 'destroyed'));
+  }, [limit, end]);
+
   useEffect(() => {
     if (burn.mode !== 'off' || initial || payload) return;
-    // 同步完成时若上次解密尚未结束，保留一次重试，避免丢掉 revision。
-    if (pending.current) retryAfterRead.current = true;
-    else void read();
-  }, [attempt, revision]);
+    let active = true;
+    fail(false);
+    const read = group ? chat.groups.decryptGroupMessage(m) : chat.receive(m);
+    void read.then(
+      (result) => {
+        if (!active) return;
+        if (result) set(result);
+        else fail(true);
+      },
+      () => {
+        if (active) fail(true);
+      },
+    );
+    return () => {
+      active = false;
+    };
+  }, [attempt, revision, initial, payload]);
   async function sync() {
     wait(true);
     try {
       if (group) await chat.groups.syncGroupSessionKeys(m.groupId);
-      fail(false);
       retry((n) => n + 1);
     } catch (e) {
       hub.notify(explain(e));
@@ -145,20 +109,100 @@ export const MessageBubble = memo(function MessageBubble({
       wait(false);
     }
   }
+  function unavailable() {
+    gone(id, 'destroyed');
+    hub.notify('已销毁或已过期');
+    reload();
+  }
+  function failure(e: unknown) {
+    if ((e instanceof ApiError || e instanceof GroupError) && e.code === 'MESSAGE_GONE') {
+      unavailable();
+      return;
+    }
+    report(explain(e));
+    show('failed');
+  }
+  async function confirm(token: number) {
+    if (generation.current !== token || confirming.current || viewing.current) return;
+    confirming.current = true;
+    show('confirming');
+    try {
+      const until = group ? await chat.groups.confirmGroupMessage(m) : await chat.confirm(m);
+      // 确认已发出后关闭，服务端仍可能成功；查看一次不能遗留已开启的会话。
+      if (generation.current !== token) {
+        if (until !== null && burn.mode === 'view_once') destroy();
+        return;
+      }
+      if (until === null || until <= Date.now()) return unavailable();
+      viewing.current = true;
+      show('visible');
+    } catch (e) {
+      if (generation.current === token) failure(e);
+    } finally {
+      confirming.current = false;
+      wait(false);
+    }
+  }
+  async function prepare() {
+    const token = ++generation.current;
+    set(undefined);
+    show('preparing');
+    try {
+      if (group && phase === 'failed') await chat.groups.syncGroupSessionKeys(m.groupId);
+      if (generation.current !== token) return;
+      const result = group ? await chat.groups.decryptGroupMessage(m) : await chat.prepare(m);
+      if (generation.current !== token) return;
+      if (!result) return unavailable();
+      set(result);
+      if (result.type === 'text') await confirm(token);
+      else show('media');
+    } catch (e) {
+      if (generation.current === token) failure(e);
+    }
+  }
   const body = initial ?? payload;
+  const token = generation.current;
+  const timed =
+    burn.mode === 'seconds' && Number.isFinite(limit) && (end !== null || !!m.revealedAt);
   return (
-    <article className={cn('group flex min-w-0 items-center gap-1', mine && 'flex-row-reverse')}>
-      <div className={cn('min-w-0 max-w-[82%] md:max-w-[76%]', mine && 'text-right')}>
-        <div className="mb-1 text-xs text-muted-foreground">
-          {name} ·{' '}
-          <time dateTime={m.createdAt} title={new Date(m.createdAt).toLocaleString()}>
+    <article className="group flex min-w-0 items-start gap-3 rounded-xl px-1 py-1.5 transition-colors hover:bg-muted/35 md:px-2">
+      <span
+        aria-hidden
+        className={cn(
+          'grid size-9 shrink-0 place-items-center rounded-full text-sm font-medium',
+          mine ? 'bg-primary text-primary-foreground' : 'bg-muted text-foreground',
+        )}
+      >
+        {Array.from(name)[0]}
+      </span>
+      <div className="min-w-0 flex-1">
+        <header className="mb-1 flex min-w-0 items-baseline gap-2">
+          <strong className="truncate text-[13px] font-medium text-foreground">{name}</strong>
+          <time
+            className="shrink-0 text-xs tabular-nums text-muted-foreground/85"
+            dateTime={m.createdAt}
+            title={formatDateTime(m.createdAt)}
+          >
             {stamp(m.createdAt)}
           </time>
-        </div>
+          {mine && (
+            <Button
+              className="size-8 min-h-8 min-w-8 shrink-0 p-0 text-muted-foreground md:opacity-0 md:group-hover:opacity-100 md:focus:opacity-100 md:focus-visible:opacity-100"
+              variant="ghost"
+              aria-label="撤回消息"
+              onClick={() => ask(true)}
+            >
+              <Ellipsis size={17} />
+            </Button>
+          )}
+        </header>
         <div
           className={cn(
-            'inline-block max-w-full rounded-2xl px-3.5 py-2.5 text-left shadow-xs',
-            mine ? 'rounded-tr-sm bg-accent' : 'rounded-tl-sm bg-card',
+            'w-fit max-w-full text-[15px] leading-6',
+            burn.mode === 'off' && body && 'rounded-2xl rounded-tl-md border px-3.5 py-2.5',
+            burn.mode === 'off' &&
+              body &&
+              (mine ? 'border-primary/15 bg-accent' : 'border-border/70 bg-card'),
           )}
           onContextMenu={(e) => {
             if (mine) {
@@ -175,35 +219,27 @@ export const MessageBubble = memo(function MessageBubble({
         >
           {burn.mode !== 'off' ? (
             <button
-              className="block min-h-11 text-left"
+              className="grid max-w-full gap-1 rounded-2xl rounded-tl-md border border-primary/20 bg-primary/5 px-4 py-3 text-left transition-colors enabled:hover:bg-primary/10"
               disabled={busy || (!group && mine)}
-              onClick={() => void read(true)}
+              onClick={() => void prepare()}
             >
               <span className="flex items-center gap-2 font-medium text-primary">
-                <Flame size={18} />
+                <Flame size={17} />
                 阅后即焚消息
               </span>
-              <span className="mt-1 block text-xs text-muted-foreground">
-                {group ? '全群共享 · ' : ''}
-                {burnLabel(burn)}
+              <span className="text-xs text-muted-foreground">
+                {timed ? <Countdown end={limit} /> : burnLabel(burn)}
               </span>
-              <span className="mt-2 block text-sm">
-                {!group && mine
-                  ? m.revealedAt
-                    ? '对方已查看'
-                    : '等待对方查看'
-                  : busy
-                    ? '正在解密…'
-                    : '点击查看'}
+              <span className="text-sm">
+                {!group && mine ? (m.revealedAt ? '对方已查看' : '等待对方查看') : '点击查看'}
               </span>
             </button>
           ) : body ? (
             <Content payload={body} />
           ) : !failed ? (
             <span className="text-sm text-muted-foreground">正在解密…</span>
-          ) : null}
-          {failed && !body && (
-            <div className="text-sm">
+          ) : (
+            <div className="text-sm text-muted-foreground">
               {group ? '无法解密，密钥可能未同步' : '本机无法解密此消息'}
               <Button disabled={busy} variant="link" onClick={() => void sync()}>
                 {group ? '同步密钥' : '重试'}
@@ -212,68 +248,93 @@ export const MessageBubble = memo(function MessageBubble({
           )}
         </div>
       </div>
-      {mine && (
-        <Button
-          className="mt-4 shrink-0 px-0 text-muted-foreground md:opacity-0 md:group-hover:opacity-100 md:focus-visible:opacity-100"
-          variant="ghost"
-          aria-label="撤回消息"
-          onClick={() => ask(true)}
-        >
-          <Ellipsis />
-        </Button>
-      )}
       {recall && (
         <Panel
           title="撤回这条消息？"
-          hint="其他设备也将收到删除通知。"
+          hint="其他设备也将收到撤回通知。"
           close={() => ask(false)}
           danger
           label="撤回"
           submit={async () => {
             if (group) await chat.groups.recallGroupMessage(m.groupId, id);
             else await chat.recall(id);
+            gone(id, 'recalled');
             hub.refresh();
           }}
         />
       )}
-      {open && payload && (
-        <Viewer payload={payload} close={close} end={burn.mode === 'seconds' ? end : null} />
+      {phase !== 'closed' && (
+        <Viewer close={close}>
+          {timed && (
+            <strong className="text-center text-lg text-destructive">
+              <Countdown end={limit} />
+            </strong>
+          )}
+          {phase === 'failed' ? (
+            <>
+              <p role="alert" className="text-sm text-destructive">
+                {error}
+              </p>
+              <Button onClick={() => void prepare()}>重试</Button>
+            </>
+          ) : (
+            <>
+              {phase !== 'visible' && (
+                <p role="status" className="text-center text-sm text-muted-foreground">
+                  {phase === 'preparing'
+                    ? '正在解密…'
+                    : phase === 'media'
+                      ? '正在准备媒体…'
+                      : '正在确认查看…'}
+                </p>
+              )}
+              {phase === 'visible' && burn.mode === 'view_once' && (
+                <strong className="text-center text-destructive">关闭后立即销毁</strong>
+              )}
+              {payload && (payload.type !== 'text' || phase === 'visible') && (
+                <Content
+                  payload={payload}
+                  concealed={phase !== 'visible'}
+                  onReady={() => {
+                    if (phase === 'media') void confirm(token);
+                  }}
+                />
+              )}
+            </>
+          )}
+          <Button variant="outline" onClick={close}>
+            {phase !== 'visible' ? '取消' : burn.mode === 'view_once' ? '关闭并销毁' : '关闭'}
+          </Button>
+        </Viewer>
       )}
     </article>
   );
 });
-function Viewer({
-  payload,
-  close,
-  end,
-}: {
-  payload: Payload;
-  close: () => void;
-  end: number | null;
-}) {
+function Countdown({ end }: { end: number }) {
   const [now, tick] = useState(Date.now);
   useEffect(() => {
-    const timer = end ? setInterval(() => tick(Date.now()), 250) : undefined;
-    // 仅压入不含消息信息的历史项，让系统返回键和侧滑也触发关闭。
+    const timer = setInterval(() => tick(Date.now()), 250);
+    return () => clearInterval(timer);
+  }, []);
+  return (
+    <span className="tabular-nums">{Math.max(0, Math.ceil((end - now) / 1000))} 秒后销毁</span>
+  );
+}
+function Viewer({ close, children }: { close: () => void; children: React.ReactNode }) {
+  useEffect(() => {
     const marker = crypto.randomUUID();
     history.pushState({ viewer: marker }, '');
     window.addEventListener('popstate', close);
     window.addEventListener('pagehide', close);
     return () => {
-      clearInterval(timer);
       window.removeEventListener('popstate', close);
       window.removeEventListener('pagehide', close);
       if (history.state?.viewer === marker) history.back();
     };
   }, []);
-  const remaining = end ? Math.max(0, Math.ceil((end - now) / 1000)) : null;
   return (
     <Panel title="阅后即焚消息" hint="无法阻止截图或录屏，请保护消息内容。" close={close}>
-      <strong className="text-center text-xl tabular-nums text-destructive">
-        {remaining === null ? '关闭后立即销毁' : `${remaining} 秒后销毁`}
-      </strong>
-      {remaining !== 0 && <Content payload={payload} burn />}
-      <Button onClick={close}>{remaining === null ? '关闭并销毁' : '关闭'}</Button>
+      {children}
     </Panel>
   );
 }

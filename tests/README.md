@@ -100,11 +100,11 @@ node tests/blackbox/run.mjs --help
 | 2 | `02-auth.mjs` | 登录/me/logout、错误密码 401、Cookie 属性、缺少 `x-sepril-client` 403 `CSRF_REJECTED`、邀请创建/列表 `revokedAt`、邀请注册、二次使用 400、吊销后 400、非管理员 403、登录限流 429 |
 | 3 | `03-devices.mjs` | 注册/列表设备、claim 与补充 OTPK 缺/错 `x-sepril-device-id` 403 `DEVICE_MISMATCH`、OTPK 单次领取与耗尽返回 `null`、补足 OTPK、非本人设备拒绝、删除设备及删除后上下文失效 |
 | 4 | `04-messages.mjs` | 多设备信封定向隔离、发送方及同账号其他设备 `envelope=null`、越权拉取/撤回限制、`recipientId` 字段、会话列表、撤回后 `status='recalled'` 且 `envelope=null` |
-| 5 | `05-burn.mjs` | `view_once` 历史 `envelope=null`、reveal 返回密文并写 `revealedAt`、重复 reveal 不改 `revealedAt`、destroy 幂等及 reveal 409 `MESSAGE_GONE`；`seconds` 模式 `destroyAt = revealedAt + seconds`、宽限到期强删后列表消失且 reveal 失败 |
-| 6 | `06-retention-attachments.mjs` | 二进制附件上传、0 字节 400、>1MB 413 `PAYLOAD_TOO_LARGE`、上传者与消息参与者下载一致、非参与者 404 `NOT_FOUND`、未登录 401、`Cache-Control: no-store`、重复绑定附件 400、撤回/销毁/retention 到期后附件不可下载与消息硬删除 |
+| 5 | `05-burn.mjs` | `view_once` 历史 `envelope=null`、reveal 返回密文并写 `revealedAt`、重复 reveal 不改 `revealedAt`、destroy 幂等及 reveal 409 `MESSAGE_GONE`；`seconds` 模式 `destroyAt = revealedAt + seconds`、到期后列表留痕且 reveal 失败 |
+| 6 | `06-retention-attachments.mjs` | 二进制附件上传、0 字节 400、>1MB 413 `PAYLOAD_TOO_LARGE`、上传者与消息参与者下载一致、非参与者 404 `NOT_FOUND`、未登录 401、`Cache-Control: no-store`、重复绑定附件 400、撤回/销毁/retention 到期后附件不可下载与消息留痕 |
 | 7 | `07-websocket.mjs` | 无 Cookie 握手拒绝（401）、在线收件人 `message.new`（无密文）、`message.recalled`、`message.destroyed`、`message.expired`、`device.key_changed`；同时记录 `presence` 与 `typing` 观察结果 |
 | 8 | `08-headers-logs.mjs` | 严格 CSP 各指令、`X-Content-Type-Options`、`X-Frame-Options`、`Referrer-Policy`、`Permissions-Policy`、无条件返回 HSTS；捕获 stdout/stderr 断言不含密码、密文、Cookie、token |
-| 9 | `09-groups.mjs` | 群创建/查询/成员列表（设备信息）/仅 owner 改群名；owner 加人、超限 `400 GROUP_LIMIT_EXCEEDED`、移除成员后群/消息/会话密钥/附件均 404、主动退群、owner 退群自动转移给最早加入成员、最后一人退群 204 删群；群会话密钥信封定向分发（`group.session_key` 不含密文、按目标设备隔离、非本人设备 403/404）；群消息密文字段一致、非成员 404、`group.message.new` 不含密文、retention 到期不返回；群阅后即焚共享 `revealedAt`/`destroyAt`、seconds 宽限到期强删并广播 `group.message.expired`、view_once destroy 后他人 reveal 409 `MESSAGE_GONE`、destroy/撤回/过期级联删除附件 blob；非发送者撤回拒绝、`group.message.recalled`；`group.updated`/`group.deleted` 广播 |
+| 9 | `09-groups.mjs` | 群创建/查询/成员列表（设备信息）/仅 owner 改群名；owner 加人、超限 `400 GROUP_LIMIT_EXCEEDED`、移除成员后群/消息/会话密钥/附件均 404、主动退群、owner 退群自动转移给最早加入成员、最后一人退群 204 删群；群会话密钥信封定向分发（`group.session_key` 不含密文、按目标设备隔离、非本人设备 403/404）；群消息密文字段一致、非成员 404、`group.message.new` 不含密文、retention 到期留痕；群阅后即焚按账号独立 `revealedAt`/`destroyAt`、prepare 不启动计时、seconds 到期通知本人、view_once destroy 不影响其他人、失效后禁止本人下载附件；非发送者撤回拒绝、`group.message.recalled`；`group.updated`/`group.deleted` 广播 |
 
 ### 退出码
 
@@ -125,7 +125,7 @@ node tests/blackbox/run.mjs --help
 
 ### 未做耗时测试的契约项
 
-- `view_once` 兜底清理条件（`revealedAt + 1800s <= now` 时硬删除并广播 `message.expired`）：因为需真实等待 30 分钟，未在黑盒脚本内计时验证，建议由服务端单元测试（可注入时钟）覆盖。
+- `view_once` 兜底清理条件（`revealedAt + 1800s <= now` 时清理内容并通知 `message.expired`）：因为需真实等待 30 分钟，未在黑盒脚本内计时验证，建议由服务端单元测试（可注入时钟）覆盖。
 
 ## 三、Docker 冒烟脚本
 

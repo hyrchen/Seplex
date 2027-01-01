@@ -187,6 +187,28 @@ export function registerGroups<User extends { id: string }>(
   function removeAttachments(messageId: string) {
     for (const id of removeFiles.all(messageId) as string[]) ctx.unlinkBlob(id);
   }
+  function purge(messageId: string, status: 'destroyed' | 'recalled', time: string) {
+    db.prepare(`UPDATE group_messages SET status=?,${status}_at=?,ciphertext=NULL WHERE id=?`).run(
+      status,
+      time,
+      messageId,
+    );
+    removeAttachments(messageId);
+  }
+  const pending = db.prepare(
+    'SELECT 1 FROM group_message_views WHERE message_id=? AND destroyed_at IS NULL LIMIT 1',
+  );
+  // 在同一事务内标记账号销毁，并在最后一位有资格的成员退出或销毁后清除共享内容。
+  const destroyView = db.transaction((messageId: string, userId: string, time: string) => {
+    const result = db
+      .prepare(
+        'UPDATE group_message_views SET destroyed_at=? WHERE message_id=? AND user_id=? AND destroyed_at IS NULL',
+      )
+      .run(time, messageId, userId);
+    if (!result.changes) return false;
+    if (!pending.get(messageId)) purge(messageId, 'destroyed', time);
+    return true;
+  });
   app.delete<{ Params: { id: string; userId: string } }>(
     groupPath + '/members/:userId',
     async (req, reply) => {
@@ -215,6 +237,14 @@ export function registerGroups<User extends { id: string }>(
           for (const file of files) ctx.unlinkBlob(file);
           return true;
         }
+        const outstanding = db
+          .prepare(
+            `SELECT m.id FROM group_messages m JOIN group_message_views v ON v.message_id=m.id
+           WHERE m.group_id=? AND m.status='active' AND v.user_id=? AND v.destroyed_at IS NULL`,
+          )
+          .pluck()
+          .all(id, userId) as string[];
+        for (const messageId of outstanding) destroyView(messageId, userId, iso(nowMs()));
         if (role === 'owner') {
           db.prepare("UPDATE group_members SET role='owner' WHERE group_id=? AND user_id=?").run(
             id,
@@ -305,7 +335,7 @@ export function registerGroups<User extends { id: string }>(
       revealedAt: m.revealed_at,
       destroyedAt: m.destroyed_at,
       recalledAt: m.recalled_at,
-      hasAttachments: Boolean(attachment.get(m.id)),
+      hasAttachments: !m.destroyed_at && !m.recalled_at && Boolean(attachment.get(m.id)),
     };
   }
   const read = db.prepare('SELECT * FROM group_messages WHERE group_id=? AND id=?');
@@ -344,6 +374,12 @@ export function registerGroups<User extends { id: string }>(
         burn.mode,
         burn.mode === 'seconds' ? burn.seconds : null,
       );
+      if (burn.mode !== 'off') {
+        db.prepare(
+          `INSERT INTO group_message_views(message_id,user_id)
+           SELECT ?,user_id FROM group_members WHERE group_id=?`,
+        ).run(id, groupId);
+      }
       for (const aid of new Set(body.attachmentIds)) {
         const result = db
           .prepare(
@@ -362,51 +398,72 @@ export function registerGroups<User extends { id: string }>(
     return { message };
   });
   app.get<GroupRoute>(messages, async (req) => {
-    const { groupId } = device(req);
+    const { groupId, user } = device(req);
     sweepExpired();
     const { limit, before } = parseBody(historyQuerySchema, req.query);
     const rows = db
       .prepare(
-        `SELECT * FROM group_messages WHERE group_id=? AND created_at<? ORDER BY created_at DESC,rowid DESC LIMIT ?`,
+        `SELECT m.*,v.revealed_at AS viewed,v.destroyed_at AS destroyed
+         FROM group_messages m LEFT JOIN group_message_views v ON v.message_id=m.id AND v.user_id=?
+         WHERE m.group_id=? AND m.created_at<? AND (m.burn_mode='off' OR v.user_id IS NOT NULL)
+         ORDER BY m.created_at DESC,m.rowid DESC LIMIT ?`,
       )
       .all(
+        user.id,
         groupId,
         before ? iso(Date.parse(before)) : '9999-12-31T23:59:59.999Z',
         limit,
-      ) as GroupMessageRow[];
+      ) as (GroupMessageRow & { viewed: string | null; destroyed: string | null })[];
     return {
-      messages: rows.map((m) => ({
-        ...metadata(m),
-        ciphertext: m.burn_mode === 'off' ? m.ciphertext : null,
-      })),
+      messages: rows.map((m) => {
+        m.revealed_at = m.viewed;
+        m.destroyed_at = m.destroyed ?? m.destroyed_at;
+        if (m.status === 'active') {
+          if (m.destroyed) m.status = 'destroyed';
+          else if (m.viewed) m.status = 'viewed';
+        }
+        return {
+          ...metadata(m),
+          ciphertext: m.status === 'active' && m.burn_mode === 'off' ? m.ciphertext : null,
+        };
+      }),
     };
   });
   function ids(groupId: string, id: string) {
     return { groupId, id, messageId: id };
   }
-  app.post<MessageRoute>(item + '/reveal', async (req) => {
-    const { groupId } = device(req);
-    sweepExpired();
-    const m = read.get(groupId, req.params.messageId) as GroupMessageRow | undefined;
-    if (!m?.ciphertext) throw gone();
-    const burn = ctx.rowToBurn(m);
-    if (burn.mode === 'off') throw invalid('非阅后即焚消息无需 reveal');
-    const revealedAt = m.revealed_at ?? iso(nowMs());
-    const destroyAt =
-      burn.mode === 'seconds' ? iso(Date.parse(revealedAt) + burn.seconds * 1000) : null;
-    if (!m.revealed_at) {
-      db.prepare("UPDATE group_messages SET status='viewed',revealed_at=? WHERE id=?").run(
-        revealedAt,
-        m.id,
-      );
-      notify(members(groupId), 'group.message.revealed', {
-        ...ids(groupId, m.id),
-        revealedAt,
-        destroyAt,
-      });
-    }
-    return { ciphertext: m.ciphertext, sessionId: m.session_id, revealedAt, burn, destroyAt };
-  });
+  const view = db.prepare(
+    'SELECT revealed_at,destroyed_at FROM group_message_views WHERE message_id=? AND user_id=?',
+  );
+  for (const action of ['prepare', 'reveal']) {
+    app.post<MessageRoute>(item + '/' + action, async (req) => {
+      const { groupId, user } = device(req);
+      sweepExpired();
+      const m = read.get(groupId, req.params.messageId) as GroupMessageRow | undefined;
+      if (!m?.ciphertext || m.status !== 'active') throw gone();
+      const burn = ctx.rowToBurn(m);
+      if (burn.mode === 'off') throw invalid('非阅后即焚消息无需 reveal');
+      const state = view.get(m.id, user.id) as
+        Pick<GroupMessageRow, 'revealed_at' | 'destroyed_at'> | undefined;
+      if (!state || state.destroyed_at) throw gone();
+      const revealedAt = state.revealed_at ?? (action === 'reveal' ? iso(nowMs()) : null);
+      const destroyAt =
+        revealedAt && burn.mode === 'seconds'
+          ? iso(Date.parse(revealedAt) + burn.seconds * 1000)
+          : null;
+      if (revealedAt && !state.revealed_at) {
+        db.prepare(
+          'UPDATE group_message_views SET revealed_at=? WHERE message_id=? AND user_id=?',
+        ).run(revealedAt, m.id, user.id);
+        hub.sendToUser(user.id, 'group.message.revealed', {
+          ...ids(groupId, m.id),
+          revealedAt,
+          destroyAt,
+        });
+      }
+      return { ciphertext: m.ciphertext, sessionId: m.session_id, revealedAt, burn, destroyAt };
+    });
+  }
   function clearMessage(req: FastifyRequest<MessageRoute>, status: 'destroyed' | 'recalled') {
     const user = status === 'destroyed' ? device(req).user : member(req);
     sweepExpired();
@@ -417,18 +474,17 @@ export function registerGroups<User extends { id: string }>(
       throw new AppError(403, 'FORBIDDEN', '仅发送者可撤回消息');
     if (status === 'destroyed' && m.burn_mode === 'off') throw invalid('非阅后即焚消息不可销毁');
     if (m.status === status) return;
-    if (m.status === 'recalled') throw gone();
+    if (m.status !== 'active') throw gone();
     const time = iso(nowMs());
-    db.transaction(() => {
-      db.prepare(
-        `UPDATE group_messages SET status=?,${status}_at=?,ciphertext=NULL WHERE id=?`,
-      ).run(status, time, messageId);
-      removeAttachments(messageId);
-    })();
     const data = ids(groupId, messageId);
-    if (status === 'destroyed')
-      notify(members(groupId), 'group.message.destroyed', { ...data, destroyedAt: time });
-    else notify(members(groupId), 'group.message.recalled', { ...data, recalledAt: time });
+    if (status === 'destroyed') {
+      if (!view.get(messageId, user.id)) throw gone();
+      if (destroyView(messageId, user.id, time))
+        hub.sendToUser(user.id, 'group.message.destroyed', { ...data, destroyedAt: time });
+    } else {
+      db.transaction(() => purge(messageId, status, time))();
+      notify(members(groupId), 'group.message.recalled', { ...data, recalledAt: time });
+    }
   }
   app.post<MessageRoute>(item + '/destroy', async (req, reply) => {
     clearMessage(req, 'destroyed');
@@ -440,23 +496,38 @@ export function registerGroups<User extends { id: string }>(
   });
 
   // 清扫只读取计时信息，避免将大批群密文加载到内存。
-  const candidates =
-    db.prepare(`SELECT id,group_id,expires_at,burn_mode,burn_seconds,revealed_at FROM group_messages WHERE expires_at<=?
-    OR (burn_mode='view_once' AND revealed_at<=?) OR (burn_mode='seconds' AND revealed_at<=?)`);
+  const retention = db.prepare(
+    `SELECT id,group_id FROM group_messages WHERE status='active' AND expires_at<=?`,
+  );
+  const candidates = db.prepare(
+    `SELECT m.id,m.group_id,m.expires_at,m.burn_mode,m.burn_seconds,v.revealed_at,v.user_id
+     FROM group_message_views v JOIN group_messages m ON m.id=v.message_id
+     WHERE v.destroyed_at IS NULL AND v.revealed_at<=? AND m.status='active'`,
+  );
+  // 旧库可能只剩后来入群的成员，不能继续保留无人有权查看的内容。
+  const inaccessible = db
+    .prepare(
+      `SELECT id FROM group_messages m WHERE m.status='active' AND burn_mode!='off'
+     AND NOT EXISTS (SELECT 1 FROM group_message_views v WHERE v.message_id=m.id)`,
+    )
+    .pluck()
+    .all() as string[];
+  for (const id of inaccessible) db.transaction(() => purge(id, 'destroyed', iso(nowMs())))();
   return function sweepGroups(now: number): number {
+    const time = iso(now);
+    const expired = retention.all(time) as { id: string; group_id: string }[];
+    for (const row of expired) {
+      db.transaction(() => purge(row.id, 'destroyed', time))();
+      notify(members(row.group_id), 'group.message.expired', ids(row.group_id, row.id));
+    }
     const rows = candidates.all(
-      iso(now),
-      iso(now - ctx.viewOnceFallbackMs),
-      iso(now - config.burnGraceSeconds * 1000),
-    ) as (ExpiryRow & { id: string; group_id: string })[];
-    let count = 0;
+      iso(now - Math.min(ctx.viewOnceFallbackMs, config.burnGraceSeconds * 1000)),
+    ) as (ExpiryRow & { id: string; group_id: string; user_id: string })[];
+    let count = expired.length;
     for (const row of rows) {
       if (!ctx.isMessageExpired(row, now)) continue;
-      db.transaction(() => {
-        removeAttachments(row.id);
-        db.prepare('DELETE FROM group_messages WHERE id=?').run(row.id);
-      })();
-      notify(members(row.group_id), 'group.message.expired', ids(row.group_id, row.id));
+      if (!destroyView(row.id, row.user_id, time)) continue;
+      hub.sendToUser(row.user_id, 'group.message.expired', ids(row.group_id, row.id));
       count++;
     }
     return count;

@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { once } from 'node:events';
 import WebSocket from 'ws';
+import { openDatabase } from './db.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { loadConfig } from './config.js';
 import {
@@ -193,7 +194,66 @@ describe('群聊服务端', () => {
     await call(b, 'POST', msg + '/reveal', 409);
     expect(s.logs.join('')).not.toContain('c2VjcmV0');
   });
-  it('共享查看时间、幂等销毁、宽限/兜底/保留到期硬删除和群通知', async () => {
+  it('旧库迁移不重置已开始的计时，也不恢复已销毁内容', async () => {
+    const msg = await send({ burn: { mode: 'view_once' } });
+    const other = await send({ burn: { mode: 'view_once' } });
+    await call(a, 'DELETE', other, 204);
+    const time = new Date(now).toISOString();
+    const db = openDatabase(s.dataDir);
+    try {
+      db.exec('DROP TABLE group_message_views; PRAGMA user_version=3');
+      db.prepare("UPDATE group_messages SET status='viewed',revealed_at=? WHERE id=?").run(
+        time,
+        msg.split('/').pop(),
+      );
+    } finally {
+      db.close();
+    }
+    openDatabase(s.dataDir).close();
+    now += 1000;
+    for (const who of [a, b]) {
+      expect(await call(who, 'POST', msg + '/prepare', 200)).toMatchObject({ revealedAt: time });
+      await call(who, 'POST', other + '/prepare', 409);
+    }
+    await call(a, 'POST', msg + '/destroy', 204);
+    await call(b, 'POST', msg + '/prepare', 200);
+  });
+  it('准备不计时，同账号跨设备共享，个人销毁后不影响其他账号，退群清理最后一份', async () => {
+    const id = await upload();
+    const msg = await send({ burn: { mode: 'seconds', seconds: 5 }, attachmentIds: [id] });
+    await call(c, 'POST', msg + '/prepare', 404);
+    await call(a, 'POST', url + '/members', 200, { userIds: [c.id] });
+    await call(c, 'POST', msg + '/prepare', 409);
+    await call(c, 'GET', '/api/attachments/' + id, 404);
+    const prepared = await call(b, 'POST', msg + '/prepare', 200);
+    expect(prepared).toMatchObject({ ciphertext: 'c2VjcmV0', revealedAt: null, destroyAt: null });
+    now += 10000;
+    expect(await call(b, 'POST', msg + '/prepare', 200)).toEqual(prepared);
+    await call(b, 'GET', '/api/attachments/' + id, 200);
+    const first = await call(b, 'POST', msg + '/reveal', 200);
+    const original = { 'x-sepril-device-id': b.deviceId };
+    const { device } = await call(b, 'POST', '/api/devices', 201, {
+      name: '另一设备',
+      identityKey: randomKeyB64(22),
+      oneTimeKeys: [{ keyId: '1', key: randomKeyB64(23) }],
+    });
+    b.deviceId = (device as { id: string }).id;
+    now++;
+    expect(await call(b, 'POST', msg + '/reveal', 200)).toEqual(first);
+    await call(b, 'POST', msg + '/destroy', 204);
+    await call(b, 'POST', msg + '/prepare', 409, undefined, original);
+    await call(b, 'GET', '/api/attachments/' + id, 404);
+    expect(await call(b, 'GET', url + '/messages', 200)).toMatchObject({
+      messages: [{ status: 'destroyed', ciphertext: null, hasAttachments: false }],
+    });
+    expect(await call(a, 'GET', url + '/messages', 200)).toMatchObject({
+      messages: [{ status: 'active', revealedAt: null, hasAttachments: true }],
+    });
+    await call(a, 'GET', '/api/attachments/' + id, 200);
+    await call(a, 'DELETE', url + '/members/' + a.id, 200);
+    expect(blob(id)).toBe(false);
+  });
+  it('账号独立计时和通知、幂等销毁、宽限/兜底/保留到期留痕', async () => {
     const events = await listen(b);
     const burn = { mode: 'view_once' };
     const id = await upload();
@@ -205,8 +265,7 @@ describe('群聊服务端', () => {
     for (const who of [b, a]) await call(who, 'POST', msg + '/destroy', 204);
     expect(blob(id)).toBe(false);
     await call(b, 'POST', msg + '/reveal', 409);
-    // 已手动销毁的占位行也会在 1800 秒后硬删除。
-    const expiredIds = [msg.split('/').pop()];
+    const expiredIds = [];
     for (const [extra, ms] of [
       [{ burn: { mode: 'seconds', seconds: 1 } }, 2000],
       [{ burn }, 1800000],
@@ -214,15 +273,20 @@ describe('群聊服务端', () => {
     ] as const) {
       const aid = await upload();
       const m = await send({ ...extra, attachmentIds: [aid] });
-      expiredIds.push(m.split('/').pop());
+      if (ms === 1000) expiredIds.push(m.split('/').pop());
       const first = await call(a, 'POST', m + '/reveal', 200);
       if (ms === 2000) expect(first.destroyAt).toBe(new Date(now + 1000).toISOString());
       now += ms - 1;
-      expect(await call(b, 'POST', m + '/reveal', 200)).toEqual(first);
+      expect(await call(b, 'POST', m + '/reveal', 200)).not.toEqual(first);
       now++;
       expect(await call(a, 'POST', m + '/reveal', 409)).toMatchObject({
         error: { code: 'MESSAGE_GONE' },
       });
+      if (ms !== 1000) {
+        await call(a, 'GET', '/api/attachments/' + aid, 404);
+        await call(b, 'GET', '/api/attachments/' + aid, 200);
+        await call(b, 'POST', m + '/destroy', 204);
+      }
       expect(blob(aid)).toBe(false);
     }
     await call(a, 'DELETE', await send(), 204);
@@ -233,7 +297,14 @@ describe('群聊服务端', () => {
         .map((e) => (e.data as { messageId: string }).messageId)
         .sort(),
     ).toEqual(expiredIds.sort());
-    for (const [type, count] of Object.entries({ new: 5, revealed: 4, destroyed: 1 }))
+    expect(await call(b, 'GET', url + '/messages', 200)).toMatchObject({
+      messages: [
+        { status: 'recalled', ciphertext: null },
+        { status: 'destroyed', expiresAt: expect.any(String), ciphertext: null },
+        ...Array(3).fill({ status: 'destroyed', ciphertext: null }),
+      ],
+    });
+    for (const [type, count] of Object.entries({ new: 5, revealed: 3, destroyed: 3 }))
       expect(events.filter((e) => e.type === 'group.message.' + type)).toHaveLength(count);
     expect(JSON.stringify(events)).not.toContain('c2VjcmV0');
   });

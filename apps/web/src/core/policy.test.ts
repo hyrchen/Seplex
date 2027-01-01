@@ -1,5 +1,19 @@
 import { expect, it, vi, afterEach } from 'vitest';
-import { expiresAt, resolveRetention, burnState, scheduleExpiry } from './policy.js';
+import { expiresAt, resolveRetention, burnState, burnDeadline, scheduleExpiry } from './policy.js';
+it('刷新、乱序 prepare 与清理宽限均不延后展示截止时间', () => {
+  const m = { burn: { mode: 'seconds', seconds: 5 }, expiresAt: null, revealedAt: null } as const;
+  const pending = { revealedAt: null, destroyAt: null };
+  const clock = {
+    revealedAt: new Date(3000).toISOString(),
+    destroyAt: new Date(38000).toISOString(),
+  };
+  expect(burnDeadline(m, pending)).toBeNull();
+  expect(burnDeadline(m, clock)).toBe(8000);
+  expect(burnDeadline(m, pending, 8000)).toBe(8000);
+  expect(burnDeadline({ ...m, revealedAt: new Date(1000).toISOString() }, clock)).toBe(6000);
+  expect(burnDeadline(m, clock, 5000)).toBe(5000);
+  expect(burnDeadline({ ...m, expiresAt: new Date(4000).toISOString() }, clock)).toBe(4000);
+});
 afterEach(() => vi.useRealTimers());
 it('会话优先、单条不可超过上限，校验时间范围', () => {
   const global = { mode: 'duration', seconds: 60 } as const,

@@ -1,6 +1,6 @@
 services:
   sepril:
-    image: ghcr.io/hyrchen/sepril:1.0.0
+    image: ghcr.io/hyrchen/sepril:2.0.0
     container_name: sepril
     restart: unless-stopped
     ports:

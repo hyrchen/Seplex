@@ -1,30 +1,35 @@
 import { useState, type FormEvent } from 'react';
-import type { PublicUser } from '@sepril/shared';
-import { ArrowRight, Eye, EyeOff, ShieldCheck } from 'lucide-react';
+import type { PublicUser, SetupStatus } from '@sepril/shared';
+import { Eye, EyeOff, ShieldCheck } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Card } from '@/components/ui/card';
 import { api } from '@/lib/device';
-import { explain, type route } from '@/lib/account';
+import { authPage, explain, type route } from '@/lib/account';
 
-export function Brand() {
+export function Brand({ title = 'Sepril' }: { title?: string }) {
   return (
-    <div className="flex items-center gap-2.5 text-2xl font-semibold tracking-tight">
-      <img src="/icon-192.png" width="40" height="40" className="rounded-xl" alt="" />
-      Sepril
+    <div className="flex items-center gap-2.5 text-2xl font-semibold">
+      <span className="grid size-11 shrink-0 place-items-center rounded-[14px] bg-primary text-primary-foreground">
+        <ShieldCheck size={25} aria-hidden />
+      </span>
+      <span className="min-w-0 [overflow-wrap:anywhere]">{title}</span>
     </div>
   );
 }
 export function Auth({
   location,
+  status,
   onSuccess,
 }: {
   location: ReturnType<typeof route>;
-  onSuccess: (user: PublicUser) => void;
+  status: SetupStatus;
+  onSuccess: (user: PublicUser, title?: string) => void;
 }) {
-  const register = location.page === 'register',
-    setup = location.page === 'setup',
+  const page = authPage(location.page, status.needsSetup);
+  const register = page === 'register',
+    setup = page === 'setup',
     login = !register && !setup;
   const [error, setError] = useState(''),
     [busy, setBusy] = useState(false),
@@ -38,42 +43,55 @@ export function Auth({
       password: String(data.get('password')),
     };
     const code = String(data.get('code') ?? '').trim();
+    const title = String(data.get('title') ?? '').trim();
+    if (setup && !title) return setError('请填写系统标题');
     setBusy(true);
     setError('');
     try {
       const { user } = setup
-        ? await api.setupAdmin({ ...credentials, token: code })
+        ? await api.setupAdmin({ ...credentials, token: code, title })
         : register
-          ? await api.register({ ...credentials, inviteCode: code })
+          ? await api.register({ ...credentials, inviteCode: code || undefined })
           : await api.login(credentials);
-      onSuccess(user);
+      onSuccess(user, setup ? title : undefined);
     } catch (e) {
       setError(explain(e));
       setBusy(false);
     }
   }
   return (
-    <main className="m-auto min-w-0 w-full max-w-[30rem] px-4 py-8 md:px-6">
-      <div className="mb-7 flex justify-center">
-        <Brand />
+    <main className="m-auto w-full min-w-0 max-w-[28rem] px-4 py-10 md:px-6">
+      <div className="mb-8 flex justify-center">
+        <Brand title={status.title} />
       </div>
-      <Card className="p-6 sm:p-9 shadow-[0_12px_42px_-24px_#164c4940]">
+      <Card className="bg-card p-6 shadow-none sm:p-9">
         <h1 className="text-2xl font-semibold">
-          {setup ? '初始化管理员' : register ? '邀请注册' : '登录'}
-        </h1>
-        <p className="mt-2 text-sm text-muted-foreground">
           {setup
-            ? '首次部署时，请从容器日志复制 Setup token。'
+            ? '初始化管理员'
             : register
-              ? '使用管理员发放的一次性邀请码创建账号。'
-              : '使用你的私域账号登录 Sepril。'}
-        </p>
-        <form onSubmit={submit} className="mt-6 grid min-w-0 gap-5">
+              ? status.publicRegistration
+                ? '创建账号'
+                : '邀请注册'
+              : '登录'}
+        </h1>
+        {setup && <p className="mt-2 text-sm text-muted-foreground">从容器日志复制初始化凭证。</p>}
+        <form
+          onSubmit={submit}
+          className={setup ? 'mt-6 grid min-w-0 gap-5' : 'mt-5 grid min-w-0 gap-5'}
+        >
+          {setup && (
+            <div className="space-y-2">
+              <Label htmlFor="title">系统标题</Label>
+              <Input id="title" name="title" required maxLength={64} defaultValue={status.title} />
+            </div>
+          )}
           {!login && (
             <div className="space-y-2">
-              <Label htmlFor="code">{setup ? '初始化凭证' : '邀请码'}</Label>
+              <Label htmlFor="code">
+                {setup ? '初始化凭证' : status.publicRegistration ? '邀请码（选填）' : '邀请码'}
+              </Label>
               <Input
-                required
+                required={setup || !status.publicRegistration}
                 id="code"
                 name="code"
                 type={setup ? 'password' : 'text'}
@@ -128,31 +146,27 @@ export function Auth({
               {error}
             </p>
           )}
-          <Button disabled={busy} className="mt-1 h-12 text-base">
+          <Button disabled={busy} className="mt-1 h-12 text-base font-medium">
             {busy ? '正在提交…' : setup ? '创建管理员' : register ? '注册并登录' : '登录'}
-            <ArrowRight />
           </Button>
         </form>
         <div className="mt-3 flex flex-wrap justify-between">
           {login ? (
-            <>
-              <Button variant="link" className="px-0" asChild>
-                <a href="#/register">邀请注册</a>
-              </Button>
-              <Button variant="link" className="px-0 text-muted-foreground" asChild>
-                <a href="#/setup">初始化管理员</a>
-              </Button>
-            </>
-          ) : (
             <Button variant="link" className="px-0" asChild>
-              <a href="#/login">返回登录</a>
+              <a href="#/register">{status.publicRegistration ? '注册账号' : '邀请注册'}</a>
             </Button>
+          ) : (
+            !setup && (
+              <Button variant="link" className="px-0" asChild>
+                <a href="#/login">返回登录</a>
+              </Button>
+            )
           )}
         </div>
       </Card>
       <p className="mt-6 flex items-center justify-center gap-2 text-sm text-muted-foreground">
         <ShieldCheck size={17} />
-        端到端加密 · 密钥仅保存在本机
+        端到端加密，密钥仅保存在本机
       </p>
     </main>
   );

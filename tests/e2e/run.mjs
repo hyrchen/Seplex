@@ -87,7 +87,8 @@ async function account(user, code, width, setup = false) {
     if (url?.endsWith('/api/auth/me') && m.text().includes('401')) expected.push(entry);
     else errors.push(entry);
   });
-  await p.goto(setup ? '/#/setup' : '/#/register');
+  await p.goto(setup ? '/' : '/#/register');
+  if (setup) await p.getByLabel('系统标题').fill('Sepril QA');
   await p.locator('#code').fill(code);
   await layout(p, user + ' form');
   await p.locator('#username').fill(user);
@@ -231,14 +232,24 @@ try {
     await send(a, 'recall-qa', b, c);
     await button(message(a, 'recall-qa'), '撤回消息').click();
     await submit(a, '撤回');
-    await Promise.all([a, b, c].map((p) => gone(message(p, 'recall-qa'))));
+    await Promise.all(
+      [a, b, c].map(async (p) => {
+        await gone(message(p, 'recall-qa'));
+        await visible(p.locator('article[data-status=recalled]').last());
+      }),
+    );
   });
   // 四个上下文共用一个回环 IP；将密集 UI 操作分到三个默认限流窗口。
   if (!process.argv.includes('--burst')) await delay(61000);
   await check('retention', async () => {
     await option(a, 'custom');
     await send(a, 'short-qa', b, c);
-    await Promise.all([a, b, c].map((p) => gone(message(p, 'short-qa'))));
+    await Promise.all(
+      [a, b, c].map(async (p) => {
+        await gone(message(p, 'short-qa'));
+        await visible(message(p, '消息已过期'));
+      }),
+    );
   });
   for (const mode of ['view_once', '3'])
     await check('burn-' + mode, async () => {
@@ -250,14 +261,20 @@ try {
       );
       await button(a, '发送').click();
       const { message: m } = await (await posted).json();
-      await Promise.all([a, b, c].map((p) => visible(burn(p))));
+      await Promise.all([a, b, c].map((p) => visible(burn(p).last())));
       assert.ok(!(await b.locator('body').textContent()).includes(secret));
       await burn(b).getByText('点击查看').click();
       await visible(dialog(b).getByText(secret));
       if (mode === 'view_once') await button(b, '关闭并销毁').click();
       else await visible(dialog(b).getByText(/秒后销毁/));
       await gone(dialog(b));
-      await Promise.all([a, b, c].map((p) => gone(burn(p))));
+      await gone(burn(b));
+      await visible(message(b, '消息已销毁').last());
+      await visible(burn(a).last());
+      await burn(c).last().getByText('点击查看').click();
+      await visible(dialog(c).getByText(secret));
+      if (mode === 'view_once') await button(c, '关闭并销毁').click();
+      await gone(dialog(c));
       if (mode === '3') {
         await delay(1600); // 超过服务端 1 秒宽限及两个扫描周期
         const device = (await posted).request().headers()['x-sepril-device-id'];
@@ -266,11 +283,9 @@ try {
           headers: { 'x-sepril-device-id': device },
         });
         assert.equal(res.status(), 200);
-        assert.ok(m.id && !(await res.json()).messages.some((x) => x.id === m.id));
-        assert.ok(
-          expired.some((frame) => frame.includes(m.id)),
-          '未收到对应的服务端过期事件',
-        );
+        const unread = (await res.json()).messages.find((x) => x.id === m.id);
+        assert.equal(unread.status, 'active');
+        assert.equal(unread.revealedAt, null);
         await reload(b, 'SeprilQA');
         await visible(message(b, 'group-alpha'));
         assert.equal(await burn(b).count(), 0);
@@ -280,7 +295,7 @@ try {
   await check('rename', async () => {
     await menu(a, '修改群名');
     await a.getByLabel('群名', { exact: true }).fill('NewQA');
-    await submit(a, '确认');
+    await submit(a, '保存');
     await visible(room(c, 'NewQA'));
   });
   await check('remove', async () => {

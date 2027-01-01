@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react';
 import type { GroupDetail } from '@sepril/shared';
-import { ShieldCheck, Ellipsis } from 'lucide-react';
+import { ShieldCheck, Ellipsis, Pencil, UserPlus, LogOut, Users } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import {
@@ -15,6 +15,17 @@ import { add, createGroup, remove, rename } from './groups';
 import type { Hub, Room, Person } from './model';
 import { Panel } from './Panel';
 import { Verify } from './Verify';
+
+function Avatar({ name }: { name: string }) {
+  return (
+    <span
+      aria-hidden="true"
+      className="grid size-8 shrink-0 place-items-center rounded-full bg-primary/10 text-sm font-semibold text-primary"
+    >
+      {Array.from(name)[0]?.toUpperCase()}
+    </span>
+  );
+}
 
 type Picker = { self: string; close: () => void } & (
   | { mode: 'create' | 'direct'; enter: (room: Room) => void }
@@ -51,7 +62,7 @@ export function People(props: Picker) {
       title={title}
       label={title}
       close={props.close}
-      hint={props.mode === 'direct' ? '选择聊天对象' : `选择成员 · 已选 ${ids.length} 人`}
+      hint={props.mode === 'direct' ? '选择聊天对象' : `选择成员，已选 ${ids.length} 人`}
       disabled={props.mode === 'create' ? !name.trim() : !ids.length}
       submit={
         props.mode === 'direct'
@@ -75,7 +86,7 @@ export function People(props: Picker) {
           required
         />
       )}
-      <div className="max-h-[45dvh] divide-y overflow-y-auto overscroll-contain">
+      <div className="max-h-[45dvh] min-w-0 divide-y overflow-y-auto overscroll-contain text-sm">
         {error ? (
           <p role="alert">
             {error}
@@ -91,31 +102,42 @@ export function People(props: Picker) {
             </Button>
           </p>
         ) : !list ? (
-          '正在加载用户…'
+          <p role="status" className="py-6 text-center text-sm text-muted-foreground">
+            正在加载用户…
+          </p>
         ) : !list.length ? (
-          '暂无可选用户'
+          <p className="py-6 text-center text-sm text-muted-foreground">暂无可选用户</p>
         ) : (
           list.map((u) =>
             props.mode === 'direct' ? (
               <Button
                 key={u.id}
-                className="w-full justify-start"
+                className="min-h-12 w-full justify-start gap-3 px-2"
                 variant="ghost"
                 onClick={() => props.enter({ group: false, id: u.id, name: u.username })}
               >
-                {u.username}
+                <Avatar name={u.username} />
+                <span className="min-w-0 truncate" title={u.username}>
+                  {u.username}
+                </span>
               </Button>
             ) : (
-              <label className="flex min-h-12 items-center gap-3" key={u.id}>
+              <label
+                className="flex min-h-12 cursor-pointer items-center gap-3 rounded-lg px-2 hover:bg-muted has-checked:bg-primary/5"
+                key={u.id}
+              >
                 <input
-                  className="size-5 accent-primary"
+                  className="order-last ml-auto size-4 shrink-0 accent-primary"
                   type="checkbox"
                   checked={ids.includes(u.id)}
                   onChange={(e) =>
                     pick(e.target.checked ? [...ids, u.id] : ids.filter((id) => id !== u.id))
                   }
                 />
-                {u.username}
+                <Avatar name={u.username} />
+                <span className="min-w-0 truncate" title={u.username}>
+                  {u.username}
+                </span>
               </label>
             ),
           )
@@ -143,6 +165,10 @@ export function Management({
   const owner = group.ownerId === self,
     member = group.members.find((m) => m.userId === target),
     close = () => show(undefined);
+  function editName() {
+    change(group.name);
+    show('rename');
+  }
   return (
     <>
       <DropdownMenu>
@@ -152,49 +178,73 @@ export function Management({
           </Button>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end">
-          <DropdownMenuItem onSelect={() => show('members')}>查看成员</DropdownMenuItem>
+          <DropdownMenuItem onSelect={() => show('members')}>
+            <Users size={16} />
+            查看成员
+          </DropdownMenuItem>
           {owner && (
             <>
-              <DropdownMenuItem
-                onSelect={() => {
-                  change(group.name);
-                  show('rename');
-                }}
-              >
+              <DropdownMenuItem onSelect={editName}>
+                <Pencil size={16} />
                 修改群名
               </DropdownMenuItem>
-              <DropdownMenuItem onSelect={() => show('add')}>添加成员</DropdownMenuItem>
+              <DropdownMenuItem onSelect={() => show('add')}>
+                <UserPlus size={16} />
+                添加成员
+              </DropdownMenuItem>
             </>
           )}
           <DropdownMenuItem className="text-destructive" onSelect={() => show('leave')}>
+            <LogOut size={16} />
             退出群聊
           </DropdownMenuItem>
         </DropdownMenuContent>
       </DropdownMenu>
       {panel === 'members' && (
         <Panel
-          title={`群成员 · ${group.members.length}`}
+          drawer
+          title={group.name}
           close={close}
-          hint="选择成员核验设备安全码"
+          hint={`${group.members.length} 名成员，点击成员核验设备`}
         >
-          <ul className="divide-y">
+          {owner && (
+            <div className="grid grid-cols-2 gap-2">
+              <Button variant="outline" onClick={editName}>
+                <Pencil />
+                修改群名
+              </Button>
+              <Button onClick={() => show('add')}>
+                <UserPlus />
+                添加成员
+              </Button>
+            </div>
+          )}
+          <ul className="min-w-0 divide-y text-sm">
             {group.members.map((m) => (
-              <li key={m.userId} className="flex items-center py-2">
+              <li key={m.userId} className="flex items-center gap-1 py-1">
                 <button
-                  className="flex min-h-12 min-w-0 flex-1 items-center gap-2 text-left"
+                  className="flex min-h-12 min-w-0 flex-1 items-center gap-2 rounded-lg px-1 text-left hover:bg-muted"
                   onClick={() => {
                     choose(m.userId);
                     show('verify');
                   }}
                 >
-                  <ShieldCheck size={18} className="text-primary" />
-                  <span>
-                    {m.username}
-                    {m.userId === self ? '（我）' : ''}
+                  <Avatar name={m.username} />
+                  <span className="min-w-0">
+                    <span className="block truncate font-medium" title={m.username}>
+                      {m.username}
+                      {m.userId === self ? '（我）' : ''}
+                    </span>
                     <small className="block text-muted-foreground">
-                      {m.role === 'owner' ? '群主' : '成员'} · {m.devices.length} 台设备
+                      {m.role === 'owner' ? '群主' : '成员'}，{m.devices.length} 台设备
                     </small>
                   </span>
+                  <ShieldCheck
+                    aria-hidden="true"
+                    size={16}
+                    className="ml-auto shrink-0 text-primary"
+                  />
+                  <span className="sr-only">核验设备</span>
                 </button>
                 {owner && m.userId !== self && (
                   <Button
@@ -211,7 +261,16 @@ export function Management({
               </li>
             ))}
           </ul>
-          {owner && <Button onClick={() => show('add')}>添加成员</Button>}
+          <div className="border-t pt-3">
+            <Button
+              variant="ghost"
+              className="w-full text-destructive"
+              onClick={() => show('leave')}
+            >
+              <LogOut />
+              退出群聊
+            </Button>
+          </div>
         </Panel>
       )}
       {panel === 'verify' && member && (
@@ -220,6 +279,7 @@ export function Management({
       {owner && panel === 'rename' && (
         <Panel
           title="修改群名"
+          label="保存"
           close={close}
           disabled={!name.trim()}
           submit={async () => {

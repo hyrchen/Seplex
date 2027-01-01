@@ -102,7 +102,9 @@ describe('配置与 HTTP 启动', () => {
     expect(res.headers.get('x-frame-options')).toBe('DENY');
     expect(res.headers.get('referrer-policy')).toBe('no-referrer');
     expect(res.headers.get('permissions-policy')).toContain('camera=()');
-    expect(res.headers.get('strict-transport-security')).toBe('max-age=63072000; includeSubDomains');
+    expect(res.headers.get('strict-transport-security')).toBe(
+      'max-age=63072000; includeSubDomains',
+    );
     expect(fs.existsSync(path.join(s.dataDir, 'certs'))).toBe(false);
   });
 
@@ -126,6 +128,113 @@ describe('配置与 HTTP 启动', () => {
 });
 
 describe('Bootstrap、认证、邀请与安全基线', () => {
+  it('初始化状态与标题持久化，公开注册默认关闭且仅管理员可切换', async () => {
+    const s = await tracked();
+    const admin = createApiClient(s.baseUrl);
+    const guest = createApiClient(s.baseUrl);
+    const status = '/api/setup/status';
+    const settings = '/api/settings/registration';
+    expect((await guest.request('GET', status)).data).toEqual({
+      needsSetup: true,
+      title: 'Sepril',
+      publicRegistration: false,
+    });
+    const token = s.stdoutLines.find((l) => l.startsWith('Setup token: '))!.slice(13);
+    expect(
+      (await admin.request('POST', '/api/setup/admin', { ...ADMIN, token, title: '  ' })).status,
+    ).toBe(400);
+    expect(
+      (await admin.request('POST', '/api/setup/admin', { ...ADMIN, token, title: ' 小组 ' }))
+        .status,
+    ).toBe(201);
+    expect((await guest.request('POST', '/api/auth/register', ALICE)).status).toBe(400);
+    expect((await admin.request('PUT', settings, { publicRegistration: true })).status).toBe(200);
+    expect((await guest.request('POST', '/api/auth/register', ALICE)).data).toMatchObject({
+      user: { role: 'user' },
+    });
+    expect((await guest.request('PUT', settings, { publicRegistration: false })).status).toBe(403);
+    await s.app.close();
+    const restarted = await tracked({ dataDir: s.dataDir });
+    const client = createApiClient(restarted.baseUrl, admin.cookie);
+    expect((await client.request('GET', status)).data).toEqual({
+      needsSetup: false,
+      title: '小组',
+      publicRegistration: true,
+    });
+    expect((await client.request('PUT', settings, { publicRegistration: false })).status).toBe(200);
+    expect((await client.request('POST', '/api/auth/register', BOB)).status).toBe(400);
+  });
+
+  it('v2 历史邀请保持单次额度，已使用的邀请码不会重新生效', async () => {
+    const s = await tracked();
+    const { client } = await setupAdmin(s);
+    const { inviteCode } = await makeUser(s, client, ALICE);
+    await client.request('POST', '/api/invites', {});
+    await s.app.close();
+    // 仅在测试临时目录还原 v2 的表结构及版本号。
+    const db = new Database(path.join(s.dataDir, 'sepril.db'));
+    try {
+      db.exec(`
+        DROP TABLE IF EXISTS group_message_views;
+        ALTER TABLE invites DROP COLUMN used_count;
+        ALTER TABLE invites DROP COLUMN max_uses;
+        PRAGMA user_version = 2;
+      `);
+    } finally {
+      db.close();
+    }
+    const restarted = await tracked({ dataDir: s.dataDir });
+    const admin = createApiClient(restarted.baseUrl, client.cookie);
+    const result = await admin.request('GET', '/api/invites');
+    expect(result.data).toMatchObject({
+      invites: expect.arrayContaining([
+        expect.objectContaining({ code: inviteCode, maxUses: 1, remainingUses: 0 }),
+        expect.objectContaining({ maxUses: 1, remainingUses: 1 }),
+      ]),
+    });
+    const guest = createApiClient(restarted.baseUrl);
+    expect((await guest.request('POST', '/api/auth/register', { ...BOB, inviteCode })).status).toBe(
+      400,
+    );
+  });
+
+  it('多次邀请原子扣减，重名回滚，部分使用后可撤销', async () => {
+    const s = await tracked();
+    const { client } = await setupAdmin(s);
+    const create = async () => {
+      const result = await client.request('POST', '/api/invites', {
+        maxUses: 2,
+        expiresInSeconds: 3600,
+      });
+      expect(result.data).toMatchObject({ invite: { maxUses: 2, usedCount: 0, remainingUses: 2 } });
+      return (result.data as { invite: { id: string; code: string } }).invite;
+    };
+    const register = async (inviteCode: string, username: string) =>
+      (
+        await createApiClient(s.baseUrl).request('POST', '/api/auth/register', {
+          ...ALICE,
+          inviteCode,
+          username,
+        })
+      ).status;
+    expect((await client.request('POST', '/api/invites', { maxUses: 0 })).status).toBe(400);
+    const first = await create();
+    expect(await register(first.code, ADMIN.username)).toBe(409);
+    expect(
+      (await Promise.all(['one', 'two', 'three'].map((name) => register(first.code, name)))).sort(),
+    ).toEqual([201, 201, 400]);
+    const second = await create();
+    expect(await register(second.code, 'four')).toBe(201);
+    expect((await client.request('GET', '/api/invites')).data).toMatchObject({
+      invites: expect.arrayContaining([
+        expect.objectContaining({ id: first.id, remainingUses: 0, usedCount: 2 }),
+        expect.objectContaining({ id: second.id, remainingUses: 1, usedCount: 1 }),
+      ]),
+    });
+    expect((await client.request('DELETE', `/api/invites/${second.id}`)).status).toBe(204);
+    expect(await register(second.code, 'five')).toBe(400);
+  });
+
   it('bootstrap token 仅首次输出、setup 成功、错误 token 403、二次 setup 409、重启不再输出', async () => {
     const s = await tracked();
     const setupLines = s.stdoutLines.filter((l) => l.startsWith('Setup token:'));
@@ -488,6 +597,16 @@ describe('消息、阅后即焚、过期清扫与附件', () => {
         })
       ).status,
     ).toBe(403);
+    const prepare = `/api/messages/${burnId}/prepare`;
+    expect((await alice.request('POST', prepare)).status).toBe(404);
+    expect(
+      (await bob.request('POST', prepare, undefined, { 'x-sepril-device-id': devB2 })).status,
+    ).toBe(403);
+    expect((await bob.request('POST', prepare)).data).toMatchObject({
+      envelope: { ciphertext: burnCipher },
+      revealedAt: null,
+      destroyAt: null,
+    });
     const rev1 = await bob.request('POST', `/api/messages/${burnId}/reveal`);
     expect(rev1.status).toBe(200);
     const revData1 = rev1.data as {
@@ -537,9 +656,17 @@ describe('消息、阅后即焚、过期清扫与附件', () => {
     recipient.close();
     expect(fs.existsSync(path.join(s.dataDir, 'blobs', up2.id))).toBe(false);
     expect((await bob.request('GET', `/api/attachments/${up2.id}`)).status).toBe(404);
+    expect((await bob.request('POST', prepare)).status).toBe(409);
+    const history = await bob.request('GET', `/api/conversations/${aliceId}/messages`);
+    expect(history.data).toMatchObject({
+      messages: expect.arrayContaining([
+        expect.objectContaining({ id: burnId, status: 'destroyed', envelope: null }),
+        expect.objectContaining({ id: m2.message.id, status: 'recalled', envelope: null }),
+      ]),
+    });
   });
 
-  it('定时清扫硬删除保留期到期的消息、信封及孤儿附件', async () => {
+  it('保留期到期后定时清扫信封及附件，保留消息墓碑', async () => {
     let now = Date.now();
     const s = await tracked({ clock: () => now, overrides: { expirySweepMs: 25 } });
     const { client: admin } = await setupAdmin(s);
@@ -572,7 +699,10 @@ describe('消息、阅后即焚、过期清扫与附件', () => {
     expect((await admin.request('GET', `/api/attachments/${orphan.id}`)).status).toBe(404);
     const db = new Database(path.join(s.dataDir, 'sepril.db'), { readonly: true });
     try {
-      for (const table of ['messages', 'message_envelopes', 'message_attachments', 'attachments'])
+      expect(db.prepare('SELECT status, expires_at FROM messages').all()).toEqual([
+        { status: 'destroyed', expires_at: expect.any(String) },
+      ]);
+      for (const table of ['message_envelopes', 'message_attachments', 'attachments'])
         expect(db.prepare(`SELECT count(*) FROM ${table}`).pluck().get()).toBe(0);
       expect(db.prepare('SELECT password_hash FROM users LIMIT 1').pluck().get()).toMatch(
         /^\$argon2id\$v=19\$m=19456,t=2,p=1/,
@@ -585,7 +715,7 @@ describe('消息、阅后即焚、过期清扫与附件', () => {
     }
   });
 
-  it('过期策略与 view_once 兜底硬删除并广播 message.expired', async () => {
+  it('计时和 view_once 兜底过期后留痕并广播 message.expired', async () => {
     let now = Date.now();
     const s = await tracked({
       clock: () => now,
@@ -645,7 +775,10 @@ describe('消息、阅后即焚、过期清扫与附件', () => {
     const remaining = (await bob.request('GET', `/api/conversations/${aliceId}/messages`)).data as {
       messages: unknown[];
     };
-    expect(remaining.messages).toHaveLength(0);
+    expect(remaining.messages).toMatchObject([
+      { id: r2.message.id, status: 'destroyed', envelope: null, hasAttachments: false },
+      { id: r1.message.id, status: 'destroyed', envelope: null, expiresAt: expect.any(String) },
+    ]);
     wsB.close();
     expect(s.logs.length).toBeGreaterThan(0);
   });

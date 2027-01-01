@@ -3,12 +3,16 @@ import type { GroupDetail } from '@sepril/shared';
 import { ArrowLeft, ShieldCheck, LockKeyhole } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { api } from '@/lib/device';
-import { explain } from '@/lib/account';
+import { explain, formatDateTime } from '@/lib/account';
 import { ApiError } from '@/core/api';
 import type { Payload } from '@/core/messaging';
 import {
   HistoryRequests,
   merge,
+  stamp,
+  tombstone,
+  terminalEvent,
+  type Terminal,
   deadline,
   type Message,
   type Room,
@@ -40,7 +44,7 @@ export function Conversation({
     [ready, loaded] = useState(false),
     [cursor, older] = useState<string>(),
     [loading, busy] = useState(false);
-  const removed = useRef(new Set<string>()),
+  const removed = useRef(new Map<string, Terminal>()),
     local = useRef(new Map<string, Payload>()),
     active = useRef(true);
   const box = useRef<HTMLDivElement>(null),
@@ -53,10 +57,13 @@ export function Conversation({
   const visibleError = historyError || error;
   // 群详情、密钥同步和消息请求独立完成，不互相清除失败提示。
   const syncVersion = useRef(0);
-  const gone = useCallback((id: string) => {
-    removed.current.add(id);
+  const gone = useCallback((id: string, status: Terminal = 'destroyed') => {
+    if (removed.current.get(id) === 'recalled' || removed.current.get(id) === status) return;
+    removed.current.set(id, status);
     local.current.delete(id);
-    set((old) => (old.some((m) => m.id === id) ? old.filter((m) => m.id !== id) : old));
+    set((old) =>
+      old.some((m) => m.id === id) ? old.map((m) => (m.id === id ? tombstone(m, status) : m)) : old,
+    );
   }, []);
   function leave() {
     if (!active.current) return;
@@ -98,9 +105,10 @@ export function Conversation({
         const valid: Message[] = [];
         for (const m of page) {
           if (m.status === 'recalled' || m.status === 'destroyed' || deadline(m) <= Date.now()) {
-            gone(m.id);
+            gone(m.id, m.status === 'recalled' ? 'recalled' : 'destroyed');
             if (!room.group) void chat.store.deleteMessage(m.id).catch(report);
-          } else valid.push(m);
+          }
+          valid.push(m);
         }
         valid.reverse();
         if (replace) {
@@ -152,6 +160,11 @@ export function Conversation({
   useEffect(() => {
     active.current = true;
     function event(e: Signal) {
+      const terminal = terminalEvent(e);
+      if (terminal) {
+        gone(terminal.id, terminal.status);
+        return;
+      }
       switch (e.type) {
         case 'remove':
           gone(e.id);
@@ -183,6 +196,7 @@ export function Conversation({
           break;
         case 'group.message.revealed':
         case 'message.revealed':
+          if (removed.current.has(e.data.messageId)) break;
           set((old) =>
             old.map((m) =>
               m.id === e.data.messageId
@@ -230,8 +244,11 @@ export function Conversation({
   }
   const names = new Map(group?.members.map((m) => [m.userId, m.username]));
   return (
-    <section className="flex min-h-0 min-w-0 flex-1 flex-col" aria-label={group?.name ?? room.name}>
-      <header className="flex min-h-[4.25rem] shrink-0 items-center gap-2 border-b bg-card px-2 md:px-5">
+    <section
+      className="flex min-h-0 min-w-0 flex-1 flex-col bg-background"
+      aria-label={group?.name ?? room.name}
+    >
+      <header className="flex min-h-16 shrink-0 items-center gap-2 border-b border-border/70 bg-card px-2 md:pr-5">
         <Button
           aria-label="返回会话列表"
           variant="ghost"
@@ -242,10 +259,10 @@ export function Conversation({
           <ArrowLeft />
         </Button>
         <div className="min-w-0 flex-1">
-          <h2 className="truncate font-semibold">{group?.name ?? room.name}</h2>
+          <h2 className="truncate text-[15px] font-semibold">{group?.name ?? room.name}</h2>
           <p className="flex items-center gap-1 text-xs text-muted-foreground">
             <LockKeyhole size={13} />
-            {group && `${group.members.length} 人 · `}端到端加密
+            {group && `${group.members.length} 人，`}端到端加密
           </p>
         </div>
         {group && (
@@ -289,7 +306,7 @@ export function Conversation({
             pinned.current = el.scrollHeight - el.scrollTop - el.clientHeight < 60;
           }}
         >
-          <div ref={list} className="mx-auto max-w-3xl space-y-4 p-4 md:p-6">
+          <div ref={list} className="mx-auto max-w-4xl space-y-3 px-3 py-5 md:px-0">
             {cursor && (
               <Button
                 className="mx-auto flex"
@@ -305,28 +322,76 @@ export function Conversation({
                 {ready ? '还没有消息，发送第一条消息吧' : '正在加载消息…'}
               </p>
             )}
-            {messages.map((m) => (
-              <MessageBubble
-                key={m.id}
-                hub={hub}
-                m={m}
-                name={
-                  m.senderId === self
-                    ? '我'
-                    : room.group
-                      ? (names.get(m.senderId) ?? '已离群成员')
-                      : room.name
-                }
-                mine={m.senderId === self}
-                initial={local.current.get(m.id)}
-                revision={revision}
-                gone={gone}
-                reload={load}
-              />
-            ))}
+            {messages.map((m) => {
+              const name =
+                m.senderId === self
+                  ? '我'
+                  : room.group
+                    ? (names.get(m.senderId) ?? '已离群成员')
+                    : room.name;
+              return m.status === 'recalled' || m.status === 'destroyed' ? (
+                <TombstoneBubble key={m.id} m={m} name={name} mine={m.senderId === self} />
+              ) : (
+                <MessageBubble
+                  key={m.id}
+                  hub={hub}
+                  m={m}
+                  name={name}
+                  mine={m.senderId === self}
+                  initial={local.current.get(m.id)}
+                  revision={revision}
+                  gone={gone}
+                  reload={load}
+                />
+              );
+            })}
           </div>
         </div>
       </Composer>
     </section>
+  );
+}
+
+function TombstoneBubble({ m, name, mine }: { m: Message; name: string; mine: boolean }) {
+  const expired =
+    m.status === 'destroyed' && !!m.expiresAt && Date.parse(m.expiresAt) <= Date.now();
+  const notice =
+    m.status === 'recalled'
+      ? mine
+        ? '你撤回了一条消息'
+        : '消息已撤回'
+      : expired
+        ? '消息已过期'
+        : '消息已销毁';
+  return (
+    <article
+      data-status={m.status}
+      className="group flex min-w-0 items-start gap-3 rounded-xl px-1 py-1.5 md:px-2"
+    >
+      <span
+        aria-hidden
+        className="grid size-9 shrink-0 place-items-center rounded-full bg-muted text-sm font-medium text-muted-foreground"
+      >
+        {Array.from(name)[0]}
+      </span>
+      <div className="min-w-0 flex-1">
+        <header className="mb-1 flex min-w-0 items-baseline gap-2">
+          <strong className="truncate text-[13px] font-medium text-muted-foreground">{name}</strong>
+          <time
+            className="shrink-0 text-xs tabular-nums text-muted-foreground/85"
+            dateTime={m.createdAt}
+            title={formatDateTime(m.createdAt)}
+          >
+            {stamp(m.createdAt)}
+          </time>
+        </header>
+        <div
+          role="status"
+          className="w-fit max-w-full rounded-2xl rounded-tl-md border border-border/70 bg-muted/70 px-3.5 py-2.5 text-sm text-muted-foreground"
+        >
+          {notice}
+        </div>
+      </div>
+    </article>
   );
 }

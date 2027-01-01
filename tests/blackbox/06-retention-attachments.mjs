@@ -97,7 +97,9 @@ export default {
         senderDeviceId: a1.id,
         burn: { mode: 'off' },
         retention: { mode: 'forever' },
-        envelopes: [{ recipientDeviceId: b1.id, olmType: 0, ciphertext: textB64('ATTACHMENT-MSG-1') }],
+        envelopes: [
+          { recipientDeviceId: b1.id, olmType: 0, ciphertext: textB64('ATTACHMENT-MSG-1') },
+        ],
         attachmentIds: [att1],
       },
       deviceId: a1.id,
@@ -123,7 +125,9 @@ export default {
         senderDeviceId: a1.id,
         burn: { mode: 'off' },
         retention: { mode: 'forever' },
-        envelopes: [{ recipientDeviceId: b1.id, olmType: 0, ciphertext: textB64('ATTACHMENT-MSG-DUP') }],
+        envelopes: [
+          { recipientDeviceId: b1.id, olmType: 0, ciphertext: textB64('ATTACHMENT-MSG-DUP') },
+        ],
         attachmentIds: [att1],
       },
       deviceId: a1.id,
@@ -142,7 +146,10 @@ export default {
       path: `/api/attachments/${att1}`,
       deviceId: b1.id,
     });
-    assertCond([404, 410].includes(dlAfterRecall.status), `撤回后附件应不可下载(404)，实际 ${dlAfterRecall.status}`);
+    assertCond(
+      [404, 410].includes(dlAfterRecall.status),
+      `撤回后附件应不可下载(404)，实际 ${dlAfterRecall.status}`,
+    );
     log('参与者下载内容一致、非参与者 404、撤回后附件级联删除');
 
     // ---------- 阅后即焚消息销毁后附件不可下载 ----------
@@ -164,7 +171,9 @@ export default {
           senderDeviceId: a1.id,
           burn,
           retention,
-          envelopes: [{ recipientDeviceId: b1.id, olmType: 0, ciphertext: textB64('LIFECYCLE-MSG') }],
+          envelopes: [
+            { recipientDeviceId: b1.id, olmType: 0, ciphertext: textB64('LIFECYCLE-MSG') },
+          ],
           attachmentIds: [up.json.id],
         },
         deviceId: a1.id,
@@ -185,7 +194,10 @@ export default {
       path: `/api/attachments/${burnAtt.attachmentId}`,
       deviceId: b1.id,
     });
-    assertCond([404, 410].includes(dlAfterDestroy.status), `销毁后附件应不可下载(404)，实际 ${dlAfterDestroy.status}`);
+    assertCond(
+      [404, 410].includes(dlAfterDestroy.status),
+      `销毁后附件应不可下载(404)，实际 ${dlAfterDestroy.status}`,
+    );
 
     // ---------- retention.duration 短时到期硬删除 ----------
     const retMsg = await uploadAndBind({ mode: 'off' }, { mode: 'duration', seconds: 2 });
@@ -213,15 +225,20 @@ export default {
     });
     expectStatus(afterExpire, 200);
     assertCond(
-      !afterExpire.json.messages.some((m) => m.id === retMsg.messageId),
-      'retention.duration 到期后消息仍出现在历史列表（应硬删除）',
+      afterExpire.json.messages.some(
+        (m) => m.id === retMsg.messageId && m.status === 'destroyed' && m.envelope === null,
+      ),
+      'retention.duration 到期后应留痕且不再返回信封',
     );
     const dlAfterExpire = await bob.client.request({
       method: 'GET',
       path: `/api/attachments/${retMsg.attachmentId}`,
       deviceId: b1.id,
     });
-    assertCond([404, 410].includes(dlAfterExpire.status), `过期后附件应不可下载(404)，实际 ${dlAfterExpire.status}`);
+    assertCond(
+      [404, 410].includes(dlAfterExpire.status),
+      `过期后附件应不可下载(404)，实际 ${dlAfterExpire.status}`,
+    );
     log('阅后即焚销毁与 retention.duration 到期后，消息与附件均已级联删除');
   },
 };

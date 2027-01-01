@@ -33,7 +33,7 @@ function assertGroupsImplemented(res, label) {
 }
 
 export default {
-  name: '9. 群聊（CRUD/成员与上限/会话密钥信封/群消息/共享阅后即焚/撤回/附件/WS 事件）',
+  name: '9. 群聊（CRUD/成员与上限/会话密钥信封/群消息/独立阅后即焚/撤回/附件/WS 事件）',
   env: {
     SEPRIL_MAX_GROUP_MEMBERS: '3',
     ...BURN_ENV,
@@ -119,12 +119,22 @@ export default {
       });
     }
 
-    async function postSessionKeys(client, groupId, senderDeviceId, envelopes, deviceHeader = senderDeviceId) {
+    async function postSessionKeys(
+      client,
+      groupId,
+      senderDeviceId,
+      envelopes,
+      deviceHeader = senderDeviceId,
+    ) {
       return client.request({
         method: 'POST',
         path: `/api/groups/${groupId}/session-keys`,
         deviceId: deviceHeader,
-        body: { senderDeviceId, sessionId: b64(`session-${crypto.randomBytes(4).toString('hex')}`), envelopes },
+        body: {
+          senderDeviceId,
+          sessionId: b64(`session-${crypto.randomBytes(4).toString('hex')}`),
+          envelopes,
+        },
       });
     }
 
@@ -165,13 +175,20 @@ export default {
       const detail = await getGroup(alice.client, gMain.id);
       expectStatus(detail, 200, 'GET /api/groups/:id (成员)');
       const gDetail = detail.json.group;
-      assertCond(Array.isArray(gDetail.members) && gDetail.members.length === 2, 'members 应含 2 人');
+      assertCond(
+        Array.isArray(gDetail.members) && gDetail.members.length === 2,
+        'members 应含 2 人',
+      );
       const bobMember = gDetail.members.find((m) => m.userId === bob.user.id);
-      assertCond(bobMember && bobMember.role === 'member', `Bob 应为普通 member: ${JSON.stringify(bobMember)}`);
+      assertCond(
+        bobMember && bobMember.role === 'member',
+        `Bob 应为普通 member: ${JSON.stringify(bobMember)}`,
+      );
       const aliceMember = gDetail.members.find((m) => m.userId === alice.user.id);
       assertCond(aliceMember?.role === 'owner', `Alice 应为 owner: ${JSON.stringify(aliceMember)}`);
       assertCond(
-        Array.isArray(bobMember.devices) && bobMember.devices.some((d) => d.id === b1.id && d.identityKey),
+        Array.isArray(bobMember.devices) &&
+          bobMember.devices.some((d) => d.id === b1.id && d.identityKey),
         `群成员列表应包含设备信息: ${JSON.stringify(bobMember)}`,
       );
 
@@ -181,7 +198,10 @@ export default {
         path: `/api/groups/${gMain.id}`,
         body: { name: 'Bob 改名' },
       });
-      assertCond([403, 404].includes(patchBob.status), `普通成员改群名应被拒绝，实际 ${patchBob.status}`);
+      assertCond(
+        [403, 404].includes(patchBob.status),
+        `普通成员改群名应被拒绝，实际 ${patchBob.status}`,
+      );
       const patchCarol = await carol.client.request({
         method: 'PATCH',
         path: `/api/groups/${gMain.id}`,
@@ -225,7 +245,10 @@ export default {
         path: `/api/groups/${gMain.id}/members`,
         body: { userIds: [carol.user.id] },
       });
-      assertCond([403, 404].includes(addByBob.status), `非 owner 加人应拒绝，实际 ${addByBob.status}`);
+      assertCond(
+        [403, 404].includes(addByBob.status),
+        `非 owner 加人应拒绝，实际 ${addByBob.status}`,
+      );
 
       // owner 加 Carol → 3 人（达到上限）
       const addCarol = await alice.client.request({
@@ -264,16 +287,28 @@ export default {
 
       expectStatus(await getGroup(carol.client, gMain.id, c1.id), 404, '被移除成员读群 404');
       expectStatus(
-        await carol.client.request({ method: 'GET', path: `/api/groups/${gMain.id}/messages`, deviceId: c1.id }),
+        await carol.client.request({
+          method: 'GET',
+          path: `/api/groups/${gMain.id}/messages`,
+          deviceId: c1.id,
+        }),
         404,
         '被移除成员读群消息 404',
       );
       expectStatus(
-        await carol.client.request({ method: 'GET', path: `/api/groups/${gMain.id}/session-keys`, deviceId: c1.id }),
+        await carol.client.request({
+          method: 'GET',
+          path: `/api/groups/${gMain.id}/session-keys`,
+          deviceId: c1.id,
+        }),
         404,
         '被移除成员读会话密钥 404',
       );
-      expectStatus(await downloadAttachment(carol.client, carolAtt.id, c1.id), 404, '被移除成员下载群附件 404');
+      expectStatus(
+        await downloadAttachment(carol.client, carolAtt.id, c1.id),
+        404,
+        '被移除成员下载群附件 404',
+      );
       // 非发送者（且已被移除）不可撤回该消息，应 404（不泄露群/消息存在性）
       const carolRecallRemoved = await carol.client.request({
         method: 'DELETE',
@@ -334,7 +369,9 @@ export default {
       } catch {
         groupDeletedSeen = false;
       }
-      log(`owner 退群自动转移给最早加入成员、最后一人退群 204 且群不可查（group.deleted 广播: ${groupDeletedSeen ? '收到' : '未收到'}）`);
+      log(
+        `owner 退群自动转移给最早加入成员、最后一人退群 204 且群不可查（group.deleted 广播: ${groupDeletedSeen ? '收到' : '未收到'}）`,
+      );
       assertCond(groupDeletedSeen, '最后一人退群删群后，在线成员连接应收到 group.deleted 事件');
 
       // ==================================================================
@@ -351,7 +388,11 @@ export default {
       ]);
       expectStatus(davePostKey, [403, 404], '非成员发会话密钥应 403/404');
       expectStatus(
-        await dave.client.request({ method: 'GET', path: `/api/groups/${gKey.id}/session-keys`, deviceId: d1.id }),
+        await dave.client.request({
+          method: 'GET',
+          path: `/api/groups/${gKey.id}/session-keys`,
+          deviceId: d1.id,
+        }),
         404,
         '非成员 GET 会话密钥 404',
       );
@@ -369,7 +410,10 @@ export default {
         { recipientDeviceId: c1.id, olmType: 1, ciphertext: keyCipherC },
       ]);
       expectStatus(postSk, 201, '成员设备提交群会话密钥信封');
-      assertCond(postSk.json.stored === 2 || typeof postSk.json.stored === 'number', `stored 字段异常: ${postSk.text}`);
+      assertCond(
+        postSk.json.stored === 2 || typeof postSk.json.stored === 'number',
+        `stored 字段异常: ${postSk.text}`,
+      );
 
       const bGetKeys = await bob.client.request({
         method: 'GET',
@@ -386,7 +430,10 @@ export default {
 
       // group.session_key 广播给目标设备所属用户且不含密文
       const skEvt = await bobWs.waitFor('group.session_key', 5000, skMark);
-      assertCond(!skEvt._raw.includes(keyCipherB) && !skEvt._raw.includes(keyCipherC), 'group.session_key 事件不得包含会话密钥密文');
+      assertCond(
+        !skEvt._raw.includes(keyCipherB) && !skEvt._raw.includes(keyCipherC),
+        'group.session_key 事件不得包含会话密钥密文',
+      );
       log('群会话密钥信封按目标设备隔离、字段一致、非成员 404；group.session_key 广播不含密文');
 
       // 被移除成员不再能领取会话密钥（移除 Carol）
@@ -396,7 +443,11 @@ export default {
       });
       expectStatus(rmCarolK, [200, 204]);
       expectStatus(
-        await carol.client.request({ method: 'GET', path: `/api/groups/${gKey.id}/session-keys`, deviceId: c1.id }),
+        await carol.client.request({
+          method: 'GET',
+          path: `/api/groups/${gKey.id}/session-keys`,
+          deviceId: c1.id,
+        }),
         404,
         '被移除成员领取会话密钥 404',
       );
@@ -425,10 +476,16 @@ export default {
       assertCond(m1InHist, '群成员 Bob 应读取到群消息历史');
       assertCond(m1InHist.ciphertext === msgCipher, '非阅后即焚群消息 ciphertext 应与提交一致');
       assertCond(m1InHist.sessionId === 'megolm-session-abc', 'sessionId 应与提交一致');
-      assertCond(m1InHist.senderId === alice.user.id && m1InHist.groupId === gMsg.id, 'senderId/groupId 字段不符');
+      assertCond(
+        m1InHist.senderId === alice.user.id && m1InHist.groupId === gMsg.id,
+        'senderId/groupId 字段不符',
+      );
 
       const aliceHist = await listGroupMessages(alice.client, gMsg.id, a1.id);
-      assertCond(aliceHist.json.messages.some((m) => m.id === m1.id), '发送者自己也可查群消息历史');
+      assertCond(
+        aliceHist.json.messages.some((m) => m.id === m1.id),
+        '发送者自己也可查群消息历史',
+      );
 
       const carolGetMsg = await carol.client.request({
         method: 'GET',
@@ -441,7 +498,10 @@ export default {
 
       const newEvt = await bobWs.waitFor('group.message.new', 5000, newMark);
       assertCond(!newEvt._raw.includes(msgCipher), 'group.message.new 事件不得包含密文');
-      assertCond(JSON.stringify(newEvt.data || {}).includes(m1.id), 'group.message.new 事件应包含消息元数据 id');
+      assertCond(
+        JSON.stringify(newEvt.data || {}).includes(m1.id),
+        'group.message.new 事件应包含消息元数据 id',
+      );
       log('群消息发送/成员历史读取密文字段一致、非成员 404、group.message.new 广播不含密文');
 
       // retention.duration 到期后不返回 + 附件级联删除
@@ -454,17 +514,29 @@ export default {
         attachmentIds: [expAtt.id],
       });
       const expBefore = await listGroupMessages(bob.client, gMsg.id, b1.id);
-      assertCond(expBefore.json.messages.some((m) => m.id === mExp.id), 'retention 到期前群消息应可见');
+      assertCond(
+        expBefore.json.messages.some((m) => m.id === mExp.id),
+        'retention 到期前群消息应可见',
+      );
       const expMark = bobWs.mark();
       await sleep(2000 + Number(server.env.SEPRIL_EXPIRY_SWEEP_MS || 200) * 3 + 1800);
       const expAfter = await listGroupMessages(bob.client, gMsg.id, b1.id);
-      assertCond(!expAfter.json.messages.some((m) => m.id === mExp.id), 'retention 到期后群消息不应再返回');
-      expectStatus(await downloadAttachment(bob.client, expAtt.id, b1.id), 404, 'retention 过期后群附件 404');
+      assertCond(
+        expAfter.json.messages.some(
+          (m) => m.id === mExp.id && m.status === 'destroyed' && m.ciphertext === null,
+        ),
+        '群消息到期应留痕且不含密文',
+      );
+      expectStatus(
+        await downloadAttachment(bob.client, expAtt.id, b1.id),
+        404,
+        'retention 过期后群附件 404',
+      );
       await bobWs.waitFor('group.message.expired', 3000, expMark);
-      log('retention 到期群消息硬删除、附件 404，并收到 group.message.expired');
+      log('retention 到期群消息留痕、附件 404，并收到 group.message.expired');
 
       // ==================================================================
-      // 5. 群阅后即焚共享语义：seconds 共享计时 + 宽限强删；view_once destroy 共享
+      // 5. 群阅后即焚：按账号独立计时与销毁
       // ==================================================================
       const secAtt = await uploadAttachment(alice.client, a1.id, 'seconds 阅后即焚附件');
       const secMsg = await sendGroupMessage(alice.client, gMsg.id, a1.id, {
@@ -476,8 +548,14 @@ export default {
       });
       const secHist0 = await listGroupMessages(bob.client, gMsg.id, b1.id);
       const secItem0 = secHist0.json.messages.find((m) => m.id === secMsg.id);
-      assertCond(secItem0 && secItem0.ciphertext === null, `seconds 模式历史 ciphertext 应为 null: ${JSON.stringify(secItem0)}`);
-      assertCond(!secHist0.text.includes(b64('GROUP-BURN-SECONDS-CIPHERTEXT')), 'seconds 历史响应泄露密文');
+      assertCond(
+        secItem0 && secItem0.ciphertext === null,
+        `seconds 模式历史 ciphertext 应为 null: ${JSON.stringify(secItem0)}`,
+      );
+      assertCond(
+        !secHist0.text.includes(b64('GROUP-BURN-SECONDS-CIPHERTEXT')),
+        'seconds 历史响应泄露密文',
+      );
 
       const revA = await alice.client.request({
         method: 'POST',
@@ -485,7 +563,10 @@ export default {
         deviceId: a1.id,
       });
       expectStatus(revA, 200, '首位成员 Alice reveal');
-      assertCond(revA.json.ciphertext === b64('GROUP-BURN-SECONDS-CIPHERTEXT'), 'reveal 返回 ciphertext 应与密文一致');
+      assertCond(
+        revA.json.ciphertext === b64('GROUP-BURN-SECONDS-CIPHERTEXT'),
+        'reveal 返回 ciphertext 应与密文一致',
+      );
       assertCond(revA.json.revealedAt, 'reveal 应返回 revealedAt');
       assertCond(revA.json.destroyAt, 'seconds 模式 reveal 应返回 destroyAt');
       assertCond(
@@ -493,14 +574,30 @@ export default {
         'destroyAt 应约为 revealedAt + 2000ms',
       );
 
+      const prepB = await bob.client.request({
+        method: 'POST',
+        path: `/api/groups/${gMsg.id}/messages/${secMsg.id}/prepare`,
+        deviceId: b1.id,
+      });
+      expectStatus(prepB, 200);
+      assertCond(
+        prepB.json.revealedAt === null && prepB.json.destroyAt === null,
+        '准备解密不能启动计时或继承他人计时',
+      );
       const revB = await bob.client.request({
         method: 'POST',
         path: `/api/groups/${gMsg.id}/messages/${secMsg.id}/reveal`,
         deviceId: b1.id,
       });
       expectStatus(revB, 200, '第二成员 Bob reveal');
-      assertCond(toMs(revB.json.revealedAt) === toMs(revA.json.revealedAt), '共享阅后即焚：第二人 reveal 的 revealedAt 必须相同');
-      assertCond(toMs(revB.json.destroyAt) === toMs(revA.json.destroyAt), '共享阅后即焚：第二人 reveal 的 destroyAt 不变');
+      assertCond(
+        toMs(revB.json.revealedAt) > toMs(revA.json.revealedAt),
+        '第二人应有独立的开始时间',
+      );
+      assertCond(
+        toMs(revB.json.destroyAt) === toMs(revB.json.revealedAt) + 2000,
+        '第二人应有完整的阅读时间',
+      );
       assertCond(revB.json.ciphertext === revA.json.ciphertext, '第二人 reveal 也应取得相同密文');
 
       const graceS = Number(server.env.SEPRIL_BURN_GRACE_SECONDS || 1);
@@ -511,13 +608,25 @@ export default {
         path: `/api/groups/${gMsg.id}/messages/${secMsg.id}/reveal`,
         deviceId: b1.id,
       });
-      assertCond([404, 409].includes(revAfterGrace.status), `seconds 宽限到期后 reveal 应 409/404，实际 ${revAfterGrace.status}`);
+      assertCond(
+        [404, 409].includes(revAfterGrace.status),
+        `seconds 宽限到期后 reveal 应 409/404，实际 ${revAfterGrace.status}`,
+      );
       if (revAfterGrace.status === 409) expectErrorCode(revAfterGrace, 409, 'MESSAGE_GONE');
       const secHistAfter = await listGroupMessages(bob.client, gMsg.id, b1.id);
-      assertCond(!secHistAfter.json.messages.some((m) => m.id === secMsg.id), 'seconds 宽限到期后消息应被硬删除');
-      expectStatus(await downloadAttachment(bob.client, secAtt.id, b1.id), 404, 'seconds 强删后附件 404');
+      assertCond(
+        secHistAfter.json.messages.some(
+          (m) => m.id === secMsg.id && m.status === 'destroyed' && m.ciphertext === null,
+        ),
+        'seconds 到期后显示已销毁',
+      );
+      expectStatus(
+        await downloadAttachment(bob.client, secAtt.id, b1.id),
+        404,
+        'seconds 强删后附件 404',
+      );
       await bobWs.waitFor('group.message.expired', 3000, burnExpMark);
-      log('群 seconds 阅后即焚共享 revealedAt/destroyAt，宽限到期强删、附件删除并广播 group.message.expired');
+      log('群 seconds 阅后即焚独立计时，到期留痕并通知本人');
 
       const voMsg = await sendGroupMessage(alice.client, gMsg.id, a1.id, {
         sessionId: 'megolm-session-burn-vo',
@@ -545,7 +654,13 @@ export default {
         deviceId: b1.id,
       });
       expectErrorCode(voRevAfter, 409, 'MESSAGE_GONE');
-      log('群 view_once 任一成员 destroy 后其他成员 reveal 返回 409 MESSAGE_GONE');
+      const stillOpen = await alice.client.request({
+        method: 'POST',
+        path: `/api/groups/${gMsg.id}/messages/${voMsg.id}/reveal`,
+        deviceId: a1.id,
+      });
+      expectStatus(stillOpen, 200, 'Bob 销毁不影响 Alice');
+      log('群 view_once 销毁只对本人生效');
 
       // view_once destroy 删除附件 blob
       const voAtt = await uploadAttachment(alice.client, a1.id, 'view_once 附件级联');
@@ -562,7 +677,11 @@ export default {
         deviceId: b1.id,
       });
       expectStatus(voAttDestroy, 204);
-      expectStatus(await downloadAttachment(bob.client, voAtt.id, b1.id), 404, 'view_once destroy 后附件应 404');
+      expectStatus(
+        await downloadAttachment(bob.client, voAtt.id, b1.id),
+        404,
+        'view_once destroy 后附件应 404',
+      );
 
       // ==================================================================
       // 6. 群撤回：非发送者拒绝、发送者撤回删密文与附件、广播 group.message.recalled
@@ -594,12 +713,18 @@ export default {
 
       const histAfterRec = await listGroupMessages(bob.client, gMsg.id, b1.id);
       const recItem = histAfterRec.json.messages.find((m) => m.id === recMsg.id);
-      assertCond(!recItem || recItem.status === 'recalled', `撤回后消息若保留应为 recalled: ${JSON.stringify(recItem)}`);
+      assertCond(
+        !recItem || recItem.status === 'recalled',
+        `撤回后消息若保留应为 recalled: ${JSON.stringify(recItem)}`,
+      );
       assertCond(!histAfterRec.text.includes(recCipher), '撤回后历史响应仍含密文');
       if (recItem) assertCond(recItem.ciphertext === null, '撤回后 ciphertext 应为 null');
       expectStatus(await downloadAttachment(bob.client, recAtt.id, b1.id), 404, '撤回后附件应 404');
       const recEvt = await bobWs.waitFor('group.message.recalled', 5000, recMark);
-      assertCond(JSON.stringify(recEvt.data || {}).includes(recMsg.id), 'group.message.recalled 应包含消息 id');
+      assertCond(
+        JSON.stringify(recEvt.data || {}).includes(recMsg.id),
+        'group.message.recalled 应包含消息 id',
+      );
       log('群撤回权限与级联删除密文/附件验证通过，广播 group.message.recalled');
 
       // 群附件基础校验：成员下载内容一致 + 非成员 404（用仍存在的 carolAtt 绑定在 gMain，当前 Carol 已退群）

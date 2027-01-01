@@ -46,6 +46,24 @@ export function burnState(
           : 'visible';
   return { state, remaining, deadline };
 }
+// 历史、prepare、reveal 可能交错返回；重试只能缩短已有时限，不能把清理宽限当作展示时间。
+export function burnDeadline(
+  m: { burn: BurnPolicy; revealedAt: string | null; expiresAt: string | null },
+  result: { revealedAt: string | null; destroyAt: string | null },
+  previous?: number,
+) {
+  const start = Math.min(
+    m.revealedAt ? Date.parse(m.revealedAt) : Infinity,
+    result.revealedAt ? Date.parse(result.revealedAt) : Infinity,
+  );
+  if (!Number.isFinite(start)) return previous ?? null;
+  return Math.min(
+    previous ?? Infinity,
+    burnState(m.burn, start).deadline ?? Infinity,
+    m.expiresAt ? Date.parse(m.expiresAt) : Infinity,
+    result.destroyAt ? Date.parse(result.destroyAt) : Infinity,
+  );
+}
 // 长期限分段安排，避免浏览器定时器 32 位溢出。
 export function scheduleExpiry(end: number | null, cb: () => void) {
   let handle: ReturnType<typeof setTimeout> | undefined;

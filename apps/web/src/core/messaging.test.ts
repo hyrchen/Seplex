@@ -4,7 +4,7 @@ import { openMessaging } from './messaging.js';
 import type { Storage } from './storage.js';
 import type { CreateDeviceRequest, CreateMessageRequest, MessageMeta } from '@sepril/shared';
 
-it('两台收件设备都能接收，阅后即焚只在 reveal 后解密、撤回事件阻止再次查看', async () => {
+it('两台收件设备可准备、确认失败可重试，沿用账号时钟且撤回后拒绝查看', async () => {
   const users = ['a', 'b'].map((id) => ({ id, username: id, role: 'user' as const }));
   const devices = new Map<string, CreateDeviceRequest>();
   const now = new Date().toISOString();
@@ -60,14 +60,18 @@ it('两台收件设备都能接收，阅后即焚只在 reveal 后解密、撤�
       };
       return { message: meta };
     });
-    const reveal = vi
-      .spyOn(api, 'reveal')
-      .mockImplementation(async () => ({
-        envelope: body.envelopes.find((e) => e.recipientDeviceId === id)!,
-        revealedAt: now,
-        burn: body.burn,
-        destroyAt: null,
-      }));
+    vi.spyOn(api, 'prepare').mockImplementation(async () => ({
+      envelope: body.envelopes.find((e) => e.recipientDeviceId === id)!,
+      revealedAt: meta.revealedAt,
+      burn: body.burn,
+      destroyAt: null,
+    }));
+    const reveal = vi.spyOn(api, 'reveal').mockImplementation(async () => ({
+      envelope: body.envelopes.find((e) => e.recipientDeviceId === id)!,
+      revealedAt: now,
+      burn: body.burn,
+      destroyAt: null,
+    }));
     const db = {
       cleanup: vi.fn(),
       load: vi.fn(),
@@ -112,7 +116,18 @@ it('两台收件设备都能接收，阅后即焚只在 reveal 后解密、撤�
   b.db.save.mockClear();
   expect(await b.chat.receive(item)).toBeNull();
   expect(b.reveal).not.toHaveBeenCalled();
-  expect(await b.chat.reveal(item)).toEqual(payload);
+  expect(await b.chat.prepare(item)).toEqual(payload);
+  expect(b.chat.deadline(item.id)).toBeNull();
+  expect(b.reveal).not.toHaveBeenCalled();
+  b.reveal.mockRejectedValueOnce(new Error('离线'));
+  await expect(b.chat.confirm(item)).rejects.toThrow('离线');
+  expect(await b.chat.prepare(item)).toEqual(payload);
+  await b.chat.confirm(item);
+  expect(b.chat.deadline(item.id)).toBe(Date.parse(now) + 1800000);
+  meta!.revealedAt = now;
+  expect(await c.chat.prepare(item)).toEqual(payload);
+  expect(c.chat.deadline(item.id)).toBe(Date.parse(now) + 1800000);
+  expect(c.reveal).not.toHaveBeenCalled();
   expect(b.db.save.mock.calls.every((call) => !call[1])).toBe(true);
   expect(a.db.put).toHaveBeenCalledTimes(1);
   await b.chat.handleEvent({
@@ -120,6 +135,6 @@ it('两台收件设备都能接收，阅后即焚只在 reveal 后解密、撤�
     data: { id: item.id, messageId: item.id, recalledAt: now },
   });
   expect(b.removed).toHaveBeenCalledWith(item.id);
-  expect(await b.chat.reveal(item)).toBeNull();
+  expect(await b.chat.prepare(item)).toBeNull();
   for (const client of [a, b, c]) await client.chat.dispose();
 });

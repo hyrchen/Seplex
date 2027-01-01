@@ -14,7 +14,7 @@ import type { OlmDevice } from './olm.js';
 import type { Envelope } from './types.js';
 import type { Storage, LocalDevice, GroupUpdate } from './storage.js';
 import { Megolm, GroupError, memberDevice, type Outbound, type Inbound } from './megolm.js';
-import { burnState, resolveRetention, scheduleExpiry } from './policy.js';
+import { burnDeadline, resolveRetention, scheduleExpiry } from './policy.js';
 
 export type GroupPayload = Payload;
 export interface GroupSend {
@@ -108,6 +108,7 @@ export async function createGroupMessaging(ctx: {
   const megolm = await Megolm.open(self.snapshot.deviceKey);
   const senderDeviceId = self.deviceId;
   const deadlines = new Map<string, number>();
+  const prepared = new Set<string>();
   const timers = new Map<string, () => void>(),
     gone = new Set<string>();
   let closed = false;
@@ -115,6 +116,7 @@ export async function createGroupMessaging(ctx: {
     timers.get(id)?.();
     timers.delete(id);
     deadlines.delete(id);
+    prepared.delete(id);
     if (!gone.has(id)) {
       gone.add(id);
       ctx.onRemove(id);
@@ -255,6 +257,7 @@ export async function createGroupMessaging(ctx: {
     const { id, groupId, sessionId, senderDeviceId: sender } = m;
     const burn = m.burn.mode !== 'off';
     let end = m.expiresAt ? Date.parse(m.expiresAt) : Infinity;
+    let started = false;
     function check() {
       if (
         closed ||
@@ -280,19 +283,18 @@ export async function createGroupMessaging(ctx: {
     let ciphertext = m.ciphertext;
     check();
     if (burn) {
-      const result = await api.revealGroupMessage(groupId, id);
+      const result = await api.prepareGroupMessage(groupId, id);
       if (result.sessionId !== sessionId || JSON.stringify(result.burn) !== JSON.stringify(m.burn))
         throw new GroupError('INVALID_PAYLOAD');
       ciphertext = result.ciphertext;
-      end = Math.min(
-        end,
-        burnState(m.burn, Date.parse(result.revealedAt)).deadline ?? Infinity,
-        result.destroyAt ? Date.parse(result.destroyAt) : Infinity,
-      );
+      const limit = burnDeadline(m, result, deadlines.get(id));
+      started = limit !== null;
+      end = limit ?? end;
       check();
     }
     if (!ciphertext) throw new GroupError('DECRYPT_FAILED');
-    const { plaintext, session } = megolm.decrypt(inbound, ciphertext, burn ? undefined : id);
+    // 每次查看仍先向服务器验证权限；只允许同一消息 ID 重试，不允许跨消息重放。
+    const { plaintext, session } = megolm.decrypt(inbound, ciphertext, id);
     const decoded = content.parse(JSON.parse(plaintext));
     if (
       decoded.groupId !== groupId ||
@@ -303,19 +305,34 @@ export async function createGroupMessaging(ctx: {
       throw new GroupError('INVALID_PAYLOAD');
     await saveGroup({ inbound: session });
     check();
-    if (Number.isFinite(end)) {
-      timers.get(id)?.();
-      deadlines.set(id, end);
-      const destroy = burn && m.burn.mode === 'seconds';
-      timers.set(
-        id,
-        scheduleExpiry(end, () => {
-          remove(id);
-          if (destroy) api.destroyGroupMessage(groupId, id).catch(onError);
-        }),
-      );
-    }
+    if (burn) prepared.add(id);
+    if (!burn || started) watch(m, end);
     return decoded.payload;
+  }
+  function watch(m: GroupMessageListItem, end: number) {
+    const { id, groupId } = m;
+    if (!Number.isFinite(end)) return;
+    timers.get(id)?.();
+    deadlines.set(id, end);
+    timers.set(
+      id,
+      scheduleExpiry(end, () => {
+        remove(id);
+        if (m.burn.mode === 'seconds') api.destroyGroupMessage(groupId, id).catch(onError);
+      }),
+    );
+  }
+  async function confirmGroupMessage(m: GroupMessageListItem) {
+    const { id, groupId } = m;
+    if (closed || !prepared.has(id)) throw new GroupError('MESSAGE_GONE');
+    const result = await api.revealGroupMessage(groupId, id);
+    if (closed || gone.has(id)) throw new GroupError('MESSAGE_GONE');
+    if (result.sessionId !== m.sessionId || JSON.stringify(result.burn) !== JSON.stringify(m.burn))
+      throw new GroupError('INVALID_PAYLOAD');
+    const end = burnDeadline(m, result, deadlines.get(id))!;
+    watch(m, end);
+    if (gone.has(id)) throw new GroupError('MESSAGE_GONE');
+    return end;
   }
   return {
     sendGroupMessage: (input: GroupSend) => run(() => send(input)),
@@ -323,6 +340,7 @@ export async function createGroupMessaging(ctx: {
     rotateOutboundSession: (id: string) =>
       run(async () => (await rotate(await current(id))).sessionId),
     decryptGroupMessage: (m: GroupMessageListItem) => run(() => decrypt(m)),
+    confirmGroupMessage,
     deadline: (id: string) => deadlines.get(id) ?? null,
     removeGroupMessage: remove,
     async destroyGroupMessage(groupId: string, id: string) {

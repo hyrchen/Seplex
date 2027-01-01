@@ -44,10 +44,14 @@ function Asset({
   media,
   preview = false,
   expand,
+  onReady,
+  concealed = false,
 }: {
   media: MediaPayload;
   preview?: boolean;
   expand?: () => void;
+  onReady?: () => void;
+  concealed?: boolean;
 }) {
   const file =
     (preview && media.type === 'image' && media.attachment.thumbnail) || media.attachment;
@@ -59,22 +63,25 @@ function Asset({
     let active = true,
       objectUrl = '';
     const controller = new AbortController();
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (!entries.some((e) => e.isIntersecting)) return;
-        observer.disconnect();
-        void load();
-      },
-      { rootMargin: '150px' },
-    );
+    const observer = preview
+      ? new IntersectionObserver(
+          (entries) => {
+            if (!entries.some((e) => e.isIntersecting)) return;
+            observer?.disconnect();
+            void load();
+          },
+          { rootMargin: '150px' },
+        )
+      : null;
     async function load() {
       try {
-        const stream = await downloadEncrypted(api, file);
+        const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(120000)]);
+        const stream = await downloadEncrypted(api, file, signal);
         if (!active) {
           await stream.cancel();
           return;
         }
-        const body = stream.pipeThrough(new TransformStream(), { signal: controller.signal });
+        const body = stream.pipeThrough(new TransformStream(), { signal });
         const blob = await new Response(body).blob();
         if (!active) return;
         if (!/^(image\/(jpeg|png|webp|gif|avif)|video\/[a-z0-9.+-]+)$/i.test(file.mime))
@@ -85,17 +92,30 @@ function Asset({
         if (active) fail(true);
       }
     }
-    observer.observe(box.current!);
+    if (observer) observer.observe(box.current!);
+    else void load();
     return () => {
       active = false;
       controller.abort();
-      observer.disconnect();
+      observer?.disconnect();
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
   }, [file, attempt]);
+  const [decoded, ready] = useState('');
+  useEffect(() => {
+    if (!url || decoded === url || !onReady) return;
+    const timer = setTimeout(() => fail(true), 30000);
+    return () => clearTimeout(timer);
+  }, [url, decoded, !!onReady]);
+  function loaded() {
+    ready(url);
+    onReady?.();
+  }
   const style = preview
-    ? 'max-h-64 max-w-full rounded-lg'
-    : 'max-h-[72dvh] max-w-full object-contain';
+    ? 'max-h-64 max-w-full rounded-xl border object-contain'
+    : concealed
+      ? 'invisible absolute size-px'
+      : 'max-h-[58dvh] max-w-full rounded-lg object-contain';
   return (
     <div ref={box} className="grid min-h-16 min-w-0 place-items-center text-sm">
       {error ? (
@@ -118,22 +138,37 @@ function Asset({
             <img src={url} alt="图片消息" className={style} onError={() => fail(true)} />
           </button>
         ) : (
-          <img src={url} alt="图片消息" className={style} onError={() => fail(true)} />
+          <img
+            src={url}
+            alt="图片消息"
+            className={style}
+            onLoad={loaded}
+            onError={() => fail(true)}
+          />
         )
       ) : (
         <video
           className={style}
           src={url}
-          controls
+          controls={!concealed}
           playsInline
-          preload="metadata"
+          preload={onReady ? 'auto' : 'metadata'}
+          onLoadedData={loaded}
           onError={() => fail(true)}
         />
       )}
     </div>
   );
 }
-export function Content({ payload, burn = false }: { payload: Payload; burn?: boolean }) {
+export function Content({
+  payload,
+  onReady,
+  concealed = false,
+}: {
+  payload: Payload;
+  onReady?: () => void;
+  concealed?: boolean;
+}) {
   const [open, show] = useState(false);
   if (payload.type === 'text')
     return (
@@ -141,11 +176,15 @@ export function Content({ payload, burn = false }: { payload: Payload; burn?: bo
         {payload.text}
       </p>
     );
-  if (burn) return <Asset media={payload} />;
+  if (onReady) return <Asset media={payload} onReady={onReady} concealed={concealed} />;
   return (
-    <div className="relative w-64 max-w-full">
+    <div className="relative grid w-fit max-w-full justify-items-start gap-1">
       <Asset media={payload} preview expand={() => show(true)} />
-      <Button variant="ghost" className="w-full" onClick={() => show(true)}>
+      <Button
+        variant="link"
+        className="h-auto min-h-0 px-0 py-1 text-xs text-muted-foreground"
+        onClick={() => show(true)}
+      >
         {payload.type === 'image' ? '查看原图' : '全屏播放'}
       </Button>
       {open && (
