@@ -12,6 +12,7 @@ import {
 import {
   adminSettingsSchema,
   burnPolicySchema,
+  passwordSchema,
   retentionPolicySchema,
   historyQuerySchema,
   base64Key32Schema,
@@ -19,6 +20,12 @@ import {
 } from './index.js';
 
 describe('协议校验', () => {
+  it('密码仅要求非空，不限制长度与复杂度', () => {
+    expect(passwordSchema.safeParse('').success).toBe(false);
+    expect(passwordSchema.safeParse('1').success).toBe(true);
+    expect(passwordSchema.safeParse('123456').success).toBe(true);
+    expect(passwordSchema.safeParse('a'.repeat(256)).success).toBe(true);
+  });
   it('后台系统设置范围校验', () => {
     expect(
       adminSettingsSchema.safeParse({

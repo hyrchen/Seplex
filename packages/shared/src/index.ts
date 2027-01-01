@@ -73,7 +73,7 @@ export type UserRole = z.infer<typeof userRoleSchema>;
 export const usernameSchema = z
   .string()
   .regex(/^[A-Za-z0-9_]{3,32}$/, '用户名须为 3–32 位字母、数字或下划线');
-export const passwordSchema = z.string().min(10).max(128, '密码长度须为 10–128 字符');
+export const passwordSchema = z.string().min(1, '请输入密码');
 export const usernamePasswordSchema = z.object({
   username: usernameSchema,
   password: passwordSchema,

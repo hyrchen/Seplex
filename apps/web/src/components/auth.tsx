@@ -127,12 +127,10 @@ export function Auth({
                 required
                 id="password"
                 name="password"
-                minLength={10}
-                maxLength={128}
                 type={visible ? 'text' : 'password'}
                 className="pr-12"
                 autoComplete={login ? 'current-password' : 'new-password'}
-                placeholder={login ? '输入密码' : '10–128 个字符'}
+                placeholder="输入密码"
               />
               <Button
                 type="button"
