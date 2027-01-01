@@ -122,7 +122,7 @@ const meta = z.object({
   recalledAt: nullable,
   destroyedAt: nullable,
   hasAttachments: z.boolean(),
-  readCount: z.number().int().min(1).default(1),
+  readCount: z.number().int().min(1),
 });
 const groupMeta = meta.omit({ recipientId: true }).extend({ groupId: id, sessionId: id });
 const groupDetail = z.object({

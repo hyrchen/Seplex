@@ -27,11 +27,10 @@ interface Schema extends DBSchema {
   prefs: { key: string; value: RetentionPolicy };
 }
 export async function openStorage(userId: string) {
-  const db = await openDB<Schema>('seplex:' + userId, 2, {
-    upgrade(db, oldVersion) {
+  const db = await openDB<Schema>('seplex:' + userId, 1, {
+    upgrade(db) {
       db.createObjectStore('inbound', { keyPath: ['groupId', 'senderDeviceId', 'sessionId'] });
       db.createObjectStore('outbound', { keyPath: ['groupId', 'senderDeviceId'] });
-      if (oldVersion >= 1) return;
       db.createObjectStore('device');
       db.createObjectStore('prefs');
       const store = db.createObjectStore('messages', { keyPath: 'meta.id' });
