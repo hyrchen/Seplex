@@ -8,3 +8,9 @@ playwright-report/
 *.tsbuildinfo
 *.log
 .tmp-*
+
+# 本地设计预览和 AI 开发过程文件
+/.oil-ui/
+/.superpowers/
+/docs/preview/
+/docs/superpowers/

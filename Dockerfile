@@ -6,7 +6,7 @@ RUN apt-get update \
   && apt-get install -y --no-install-recommends python3 make g++ \
   && rm -rf /var/lib/apt/lists/*
 ENV npm_config_nodedir=/usr/local
-COPY package.json package-lock.json .npmrc ./
+COPY package.json package-lock.json ./
 COPY apps/server/package.json apps/server/
 COPY apps/web/package.json apps/web/
 COPY packages/shared/package.json packages/shared/
@@ -30,20 +30,19 @@ ENV NODE_ENV=production \
     SEPRIL_HOST=0.0.0.0 \
     HOME=/home/node
 WORKDIR /app
-RUN command -v setpriv && mkdir /data && chown node:node /data
+RUN mkdir /data && chown node:node /data
 COPY --from=production-deps /app/node_modules ./node_modules
 COPY --from=build /app/packages/shared/package.json ./packages/shared/
 COPY --from=build /app/packages/shared/dist ./packages/shared/dist
 COPY --from=build /app/apps/server/package.json ./apps/server/
 COPY --from=build /app/apps/server/dist ./apps/server/dist
 COPY --from=build /app/apps/web/dist ./apps/web/dist
-COPY --chmod=0755 docker/entrypoint.sh /usr/local/bin/sepril-entrypoint.sh
 
+USER node
 VOLUME ["/data"]
 EXPOSE 8443
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
   CMD node -e "require('node:http').get('http://127.0.0.1:${SEPRIL_PORT:-8443}/healthz', \
       res => process.exit(res.statusCode === 200 ? 0 : 1)).on('error', () => process.exit(1))"
 
-ENTRYPOINT ["sepril-entrypoint.sh"]
 CMD ["node", "apps/server/dist/index.js"]

@@ -50,7 +50,7 @@ Windows、Node 26.15.1、npm 12.2.3、Playwright 1.66.1、Chromium 159.0.8154.6�
 
 ## 黑盒与 Docker
 
-本目录及 `scripts/docker-smoke.*` 为独立测试资产，不修改任何服务端产品代码。所有本地网络请求与监听仅使用 `127.0.0.1`。测试依赖均为 Node.js 22+ 内置模块（`node:test` 无需启用，测试由 `run.mjs` 统一调度；WebSocket 使用 Node 内置全局 `WebSocket`）。
+本目录包含独立测试资产，不修改任何服务端产品代码。所有本地网络请求与监听仅使用 `127.0.0.1`。测试依赖均为 Node.js 22+ 内置模块（`node:test` 无需启用，测试由 `run.mjs` 统一调度；WebSocket 使用 Node 内置全局 `WebSocket`）。
 
 ## 一、前置条件
 
@@ -63,7 +63,7 @@ Windows、Node 26.15.1、npm 12.2.3、Playwright 1.66.1、Chromium 159.0.8154.6�
    ```
    本黑盒测试本身**不需要 npm install 或新增第三方依赖**。
 3. **Docker 冒烟前置条件**：本机 Docker 守护进程可用（`docker version` 成功），且存在 `curl`（Windows 10+ 自带 `curl.exe`）。
-   - 镜像默认 `sepril:local`；可用 `-Image` / `--image` 指定 release 版本镜像（如 `ghcr.io/hyrchen/sepril:1.0.0`），或用 `-Build` / `--build` 从本地 `docker/Dockerfile` 构建临时镜像。
+   - 镜像默认 `sepril:local`；可用 `-Image` / `--image` 指定 release 版本镜像（如 `ghcr.io/hyrchen/sepril:1.0.0`），或用 `-Build` / `--build` 从本地 `Dockerfile` 构建临时镜像。
 
 ## 二、运行黑盒测试
 
@@ -133,29 +133,29 @@ node tests/blackbox/run.mjs --help
 
 ```powershell
 # 使用已拉取/本地镜像（默认 sepril:local），映射 127.0.0.1:8443 -> 8443
-pwsh -File scripts/docker-smoke.ps1
+pwsh -File tests/docker-smoke.ps1
 
 # 指定镜像或环境变量 $env:IMAGE
-pwsh -File scripts/docker-smoke.ps1 -Image ghcr.io/hyrchen/sepril:1.0.0
-$env:IMAGE = 'my-local-tag:latest'; pwsh -File scripts/docker-smoke.ps1
+pwsh -File tests/docker-smoke.ps1 -Image ghcr.io/hyrchen/sepril:1.0.0
+$env:IMAGE = 'my-local-tag:latest'; pwsh -File tests/docker-smoke.ps1
 
 # 本地构建临时镜像并指定宿主端口（避免本机 8443 被占用）
-pwsh -File scripts/docker-smoke.ps1 -Build -HostPort 18443
+pwsh -File tests/docker-smoke.ps1 -Build -HostPort 18443
 ```
 
 参数：
 - `-Image <name>`：被测镜像（默认读取环境变量 `IMAGE`，未设置则为 `sepril:local`）。
 - `-HostPort <port>`：宿主机映射端口（默认 `8443`，始终绑定 `127.0.0.1`）。
 - `-Build`：本地 `docker build` 构建临时镜像并在结束时清理。
-- `-BuildContext` / `-Dockerfile`：构建上下文（默认仓库根）与 Dockerfile 相对路径（默认 `docker/Dockerfile`）。
+- `-BuildContext` / `-Dockerfile`：构建上下文（默认仓库根）与 Dockerfile 相对路径（默认 `Dockerfile`）。
 
 ### Bash（Linux / macOS / Git Bash）
 
 ```bash
-bash scripts/docker-smoke.sh
-IMAGE=my-local-tag:latest bash scripts/docker-smoke.sh
-bash scripts/docker-smoke.sh --image ghcr.io/hyrchen/sepril:1.0.0 --host-port 18443
-bash scripts/docker-smoke.sh --build --host-port 18443
+bash tests/docker-smoke.sh
+IMAGE=my-local-tag:latest bash tests/docker-smoke.sh
+bash tests/docker-smoke.sh --image ghcr.io/hyrchen/sepril:1.0.0 --host-port 18443
+bash tests/docker-smoke.sh --build --host-port 18443
 ```
 
 参数与 PowerShell 对应：`--image` / 环境变量 `IMAGE`、`--host-port`、`--build`、`--context`、`--dockerfile`。

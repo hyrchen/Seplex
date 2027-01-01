@@ -21,12 +21,12 @@
   docker build 上下文目录，默认为仓库根目录。
 
 .PARAMETER Dockerfile
-  Dockerfile 路径，默认 docker/Dockerfile。
+  Dockerfile 路径，默认 Dockerfile。
 
 .EXAMPLE
-  pwsh -File scripts/docker-smoke.ps1 -Image sepril:local
+  pwsh -File tests/docker-smoke.ps1 -Image sepril:local
 .EXAMPLE
-  pwsh -File scripts/docker-smoke.ps1 -Build -HostPort 18443
+  pwsh -File tests/docker-smoke.ps1 -Build -HostPort 18443
 #>
 [CmdletBinding()]
 param(
@@ -34,7 +34,7 @@ param(
   [int]$HostPort = 8443,
   [switch]$Build,
   [string]$BuildContext = (Split-Path -Parent $PSScriptRoot),
-  [string]$Dockerfile = 'docker/Dockerfile'
+  [string]$Dockerfile = 'Dockerfile'
 )
 
 Set-StrictMode -Version Latest

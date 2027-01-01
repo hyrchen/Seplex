@@ -2,16 +2,16 @@
 # Sepril Docker 冒烟测试脚本（POSIX Bash）
 #
 # 用法：
-#   IMAGE=sepril:local bash scripts/docker-smoke.sh
-#   bash scripts/docker-smoke.sh --image sepril:local --host-port 8443
-#   bash scripts/docker-smoke.sh --build --host-port 18443
+#   IMAGE=sepril:local bash tests/docker-smoke.sh
+#   bash tests/docker-smoke.sh --image sepril:local --host-port 8443
+#   bash tests/docker-smoke.sh --build --host-port 18443
 #
 # 参数：
 #   --image <name>       被测镜像（默认取环境变量 IMAGE，未设置则为 sepril:local）
 #   --host-port <port>   宿主机 127.0.0.1 映射端口（默认 8443）
 #   --build              本地构建临时镜像而非拉取远程镜像
 #   --context <dir>      docker build 上下文（默认仓库根目录）
-#   --dockerfile <path>  Dockerfile 路径（默认 docker/Dockerfile，相对于 context）
+#   --dockerfile <path>  Dockerfile 路径（默认 Dockerfile，相对于 context）
 #
 # 验证内容：
 #   1. 容器健康运行、curl http://127.0.0.1:<port>/healthz 返回 200
@@ -28,7 +28,7 @@ HOST_PORT="8443"
 DO_BUILD=0
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD_CONTEXT="$REPO_ROOT"
-DOCKERFILE_REL="docker/Dockerfile"
+DOCKERFILE_REL="Dockerfile"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
