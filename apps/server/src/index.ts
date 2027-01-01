@@ -533,7 +533,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     requireAdmin(req);
     const settings = parseBody(registrationSettingsSchema, req.body);
     writeSetting.run('public_registration', settings.publicRegistration ? '1' : '0');
-    return settings;
+    // 返回已持久化的状态，不直接把请求体回显到响应（避免反射型 XSS 告警）
+    return { publicRegistration: registrationOpen() };
   });
 
   app.post(
