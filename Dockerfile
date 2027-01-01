@@ -1,27 +1,35 @@
-FROM node:22-bookworm-slim AS manifests
+FROM --platform=$BUILDPLATFORM node:22-bookworm-slim AS build
 WORKDIR /app
-
-# 各平台在目标架构下安装原生模块；预编译包缺失时用镜像内的 Node 头文件编译。
-RUN apt-get update \
-  && apt-get install -y --no-install-recommends python3 make g++ \
-  && rm -rf /var/lib/apt/lists/*
-ENV npm_config_nodedir=/usr/local
 COPY package.json package-lock.json ./
 COPY apps/server/package.json apps/server/
 COPY apps/web/package.json apps/web/
 COPY packages/shared/package.json packages/shared/
-
-FROM manifests AS build
-RUN npm ci --no-audit --no-fund
+# 仅在宿主机原生架构编译纯 JS/TS 与前端静态资源，多架构镜像共享产物，避免在 QEMU 下重复打包。
+RUN --mount=type=cache,target=/root/.npm,id=npm-build \
+  npm ci --no-audit --no-fund --ignore-scripts
 COPY tsconfig.base.json ./
 COPY packages/shared packages/shared
 COPY apps/server apps/server
 COPY apps/web apps/web
 RUN npm run build && test -s apps/web/dist/index.html
 
-FROM manifests AS production-deps
-RUN npm ci --omit=dev --workspace=@seplex/server --workspace=@seplex/shared --no-audit --no-fund \
-  && node -e "new (require('better-sqlite3'))(':memory:').close()"
+FROM node:22-bookworm-slim AS production-deps
+ARG TARGETARCH
+WORKDIR /app
+ENV npm_config_nodedir=/usr/local
+COPY package.json package-lock.json ./
+COPY apps/server/package.json apps/server/
+COPY apps/web/package.json apps/web/
+COPY packages/shared/package.json packages/shared/
+# 各平台在目标架构下安装生产依赖；优先使用预编译原生模块，缺失时再按需安装编译工具链回退。
+RUN --mount=type=cache,target=/root/.npm,id=npm-prod-${TARGETARCH} \
+  sh -euxc ' \
+    if ! npm ci --omit=dev --workspace=@seplex/server --workspace=@seplex/shared --no-audit --no-fund; then \
+      apt-get update && apt-get install -y --no-install-recommends python3 make g++ && rm -rf /var/lib/apt/lists/*; \
+      npm ci --omit=dev --workspace=@seplex/server --workspace=@seplex/shared --no-audit --no-fund; \
+    fi \
+    && node -e "new (require(\"better-sqlite3\"))(\":memory:\").close()" \
+  '
 
 FROM node:22-bookworm-slim AS runtime
 ENV NODE_ENV=production \
