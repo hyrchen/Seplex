@@ -172,6 +172,12 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     ),
     ...overrides,
     dataDir,
+    webDir:
+      overrides.webDir === undefined
+        ? defaults.webDir
+        : overrides.webDir
+          ? path.resolve(overrides.webDir)
+          : null,
   };
 
   // 清理旧版本可能遗留的初始化凭证文件。

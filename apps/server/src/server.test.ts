@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import Database from 'better-sqlite3';
 import WebSocket from 'ws';
@@ -104,7 +105,7 @@ describe('配置与 HTTP 启动', () => {
   });
 
   it('静态资源目录提供 SPA fallback，且不吞掉未知 /api', async () => {
-    const webDir = fs.mkdtempSync(path.join(process.env.TEMP ?? '.', 'seplex-web-'));
+    const webDir = fs.mkdtempSync(path.join(os.tmpdir(), 'seplex-web-'));
     fs.writeFileSync(path.join(webDir, 'index.html'), '<html>seplex-spa</html>');
     fs.writeFileSync(path.join(webDir, 'asset-abc123.js'), 'console.log(1)');
     const s = await tracked({ overrides: { webDir } });
@@ -841,7 +842,7 @@ describe('WebSocket、权限、日志脱敏与持久化', () => {
   });
 
   it('同一数据目录重启后用户、设备、消息与附件仍在，OTPK/会话摘要持久化', async () => {
-    const dir = fs.mkdtempSync(path.join(process.env.TEMP ?? '.', 'seplex-persist-'));
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'seplex-persist-'));
     const s1 = await startTestServer({ dataDir: dir });
     const { client: admin } = await setupAdmin(s1);
     const { client: alice, userId: aliceId } = await makeUser(s1, admin, ALICE);
