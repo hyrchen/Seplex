@@ -37,9 +37,9 @@ export function Panel({
     >
       <DialogContent
         className={cn(
-          'grid-cols-[minmax(0,1fr)] gap-3 p-5 wrap-anywhere',
+          'grid-cols-[minmax(0,1fr)] gap-4 p-5 wrap-anywhere',
           drawer
-            ? 'top-0 right-0 left-auto h-dvh max-h-dvh w-[min(24rem,100%)] translate-x-0 translate-y-0 content-start rounded-none border-l pb-[calc(1rem+env(safe-area-inset-bottom))]'
+            ? 'top-0 right-0 left-auto h-dvh max-h-dvh w-[min(24rem,100%)] translate-x-0 translate-y-0 content-start rounded-none border-y-0 border-r-0 border-l pb-[calc(1rem+env(safe-area-inset-bottom))]'
             : 'max-md:top-auto max-md:bottom-0 max-md:w-full max-md:translate-y-0 max-md:rounded-b-none max-md:pb-[calc(1.25rem+env(safe-area-inset-bottom))]',
         )}
         onOpenAutoFocus={() => {
@@ -52,8 +52,8 @@ export function Panel({
           opener.current.focus({ preventScroll: true });
         }}
       >
-        <header className="border-b pr-10 pb-3">
-          <DialogTitle className="text-base">{title}</DialogTitle>
+        <header className="border-b border-border/70 pr-10 pb-3">
+          <DialogTitle className="text-[17px]">{title}</DialogTitle>
           <DialogDescription className={hint ? 'mt-1 leading-5' : 'sr-only'}>
             {hint || title}
           </DialogDescription>
@@ -78,11 +78,14 @@ export function Panel({
           >
             {children}
             {error && (
-              <p role="alert" className="text-sm text-destructive">
+              <p
+                role="alert"
+                className="rounded-xl bg-destructive/10 px-3 py-2 text-sm text-destructive"
+              >
                 {error}
               </p>
             )}
-            <div className="grid grid-cols-2 gap-2 border-t pt-3">
+            <div className="grid grid-cols-2 gap-2.5 border-t border-border/70 pt-3.5">
               <Button type="button" variant="outline" disabled={busy} onClick={close}>
                 取消
               </Button>

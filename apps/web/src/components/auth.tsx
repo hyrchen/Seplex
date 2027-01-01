@@ -1,23 +1,26 @@
 import { useState, type FormEvent } from 'react';
 import type { PublicUser, SetupStatus } from '@seplex/shared';
-import { Eye, EyeOff, ShieldCheck } from 'lucide-react';
+import { Eye, EyeOff, Moon, Sun } from 'lucide-react';
+import { BrandLogo } from '@/components/ui/brand-logo';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Card } from '@/components/ui/card';
 import { api } from '@/lib/device';
 import { authPage, explain, type route } from '@/lib/account';
+import { useTheme } from '@/lib/theme';
 
 export function Brand({ title = 'Seplex' }: { title?: string }) {
   return (
-    <div className="flex items-center gap-2.5 text-2xl font-semibold">
-      <span className="grid size-11 shrink-0 place-items-center rounded-[14px] bg-primary text-primary-foreground">
-        <ShieldCheck size={25} aria-hidden />
+    <div className="flex flex-col items-center gap-3.5 text-center">
+      <BrandLogo size={76} className="drop-shadow-md" />
+      <span className="max-w-full text-2xl font-bold tracking-tight [overflow-wrap:anywhere]">
+        {title}
       </span>
-      <span className="min-w-0 [overflow-wrap:anywhere]">{title}</span>
     </div>
   );
 }
+
 export function Auth({
   location,
   status,
@@ -27,6 +30,7 @@ export function Auth({
   status: SetupStatus;
   onSuccess: (user: PublicUser, title?: string) => void;
 }) {
+  const { resolved, toggle } = useTheme();
   const page = authPage(location.page, status.needsSetup);
   const register = page === 'register',
     setup = page === 'setup',
@@ -34,6 +38,7 @@ export function Auth({
   const [error, setError] = useState(''),
     [busy, setBusy] = useState(false),
     [visible, setVisible] = useState(false);
+
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (busy) return;
@@ -59,117 +64,143 @@ export function Auth({
       setBusy(false);
     }
   }
+
   return (
-    <main className="m-auto w-full min-w-0 max-w-[28rem] px-4 py-10 md:px-6">
-      <div className="mb-8 flex justify-center">
-        <Brand title={status.title} />
-      </div>
-      <Card className="bg-card p-6 shadow-none sm:p-9">
-        <h1 className="text-2xl font-semibold">
-          {setup
-            ? '初始化管理员'
-            : register
-              ? status.publicRegistration
-                ? '创建账号'
-                : '邀请注册'
-              : '登录'}
-        </h1>
-        {setup && (
-          <p className="mt-2 text-sm text-muted-foreground">
-            创建首个管理员账号，完成后可在后台配置系统参数。
-          </p>
-        )}
-        <form
-          onSubmit={submit}
-          className={setup ? 'mt-6 grid min-w-0 gap-5' : 'mt-5 grid min-w-0 gap-5'}
-        >
-          {setup && (
-            <div className="space-y-2">
-              <Label htmlFor="title">系统标题</Label>
-              <Input id="title" name="title" required maxLength={64} defaultValue={status.title} />
-            </div>
-          )}
-          {register && (
-            <div className="space-y-2">
-              <Label htmlFor="code">
-                {status.publicRegistration ? '邀请码（选填）' : '邀请码'}
-              </Label>
-              <Input
-                required={!status.publicRegistration}
-                id="code"
-                name="code"
-                type="text"
-                autoComplete="off"
-                autoCapitalize="none"
-                defaultValue={location.invite}
-                maxLength={128}
-              />
-            </div>
-          )}
-          <div className="space-y-2">
-            <Label htmlFor="username">用户名</Label>
-            <Input
-              required
-              id="username"
-              name="username"
-              autoComplete="username"
-              autoCapitalize="none"
-              spellCheck={false}
-              pattern="[A-Za-z0-9_]{3,32}"
-              title="3–32 位英文字母、数字或下划线"
-              placeholder={login ? '输入用户名' : '3–32 位字母、数字或下划线'}
-            />
+    <div className="chat-canvas relative flex min-h-dvh flex-1 flex-col items-center justify-center px-4 py-10 md:px-6">
+      <button
+        type="button"
+        onClick={toggle}
+        aria-label={resolved === 'dark' ? '切换到浅色模式' : '切换到深色模式'}
+        title={resolved === 'dark' ? '切换到浅色模式' : '切换到深色模式'}
+        className="tg-glass fixed top-4 right-4 grid size-10 place-items-center rounded-full border border-border/70 text-foreground shadow-sm transition-transform hover:scale-105"
+      >
+        {resolved === 'dark' ? <Sun size={18} /> : <Moon size={18} />}
+      </button>
+
+      <main className="tg-animate-pop w-full min-w-0 max-w-[26rem]">
+        <div className="mb-6 flex justify-center">
+          <Brand title={status.title} />
+        </div>
+        <Card className="tg-dialog-shadow rounded-[26px] border-border/65 bg-card/96 p-6 backdrop-blur-md sm:p-8">
+          <div className="space-y-1.5 text-center">
+            <h1 className="text-[22px] font-semibold tracking-[-0.025em]">
+              {setup
+                ? '初始化管理员'
+                : register
+                  ? status.publicRegistration
+                    ? '创建新账号'
+                    : '邀请注册'
+                  : '登录账号'}
+            </h1>
+            <p className="text-sm text-muted-foreground">
+              {setup
+                ? '创建首个管理员账号，完成后可在后台配置系统参数。'
+                : register
+                  ? '填写用户名和密码完成账号注册。'
+                  : '欢迎回来，请输入你的用户名和密码登录。'}
+            </p>
           </div>
-          <div className="space-y-2">
-            <Label htmlFor="password">密码</Label>
-            <div className="relative">
+          <form onSubmit={submit} className="mt-6 grid min-w-0 gap-4">
+            {setup && (
+              <div className="space-y-1.5">
+                <Label htmlFor="title">系统标题</Label>
+                <Input
+                  id="title"
+                  name="title"
+                  required
+                  maxLength={64}
+                  defaultValue={status.title}
+                />
+              </div>
+            )}
+            {register && (
+              <div className="space-y-1.5">
+                <Label htmlFor="code">
+                  {status.publicRegistration ? '邀请码（选填）' : '邀请码'}
+                </Label>
+                <Input
+                  required={!status.publicRegistration}
+                  id="code"
+                  name="code"
+                  type="text"
+                  autoComplete="off"
+                  autoCapitalize="none"
+                  defaultValue={location.invite}
+                  maxLength={128}
+                  placeholder="粘贴管理员提供的邀请码"
+                />
+              </div>
+            )}
+            <div className="space-y-1.5">
+              <Label htmlFor="username">用户名</Label>
               <Input
                 required
-                id="password"
-                name="password"
-                type={visible ? 'text' : 'password'}
-                className="pr-12"
-                autoComplete={login ? 'current-password' : 'new-password'}
-                placeholder="输入密码"
+                id="username"
+                name="username"
+                autoComplete="username"
+                autoCapitalize="none"
+                spellCheck={false}
+                pattern="[A-Za-z0-9_]{3,32}"
+                title="3–32 位英文字母、数字或下划线"
+                placeholder={login ? '输入用户名' : '3–32 位字母、数字或下划线'}
               />
-              <Button
-                type="button"
-                variant="ghost"
-                className="absolute right-0.5 top-0.5 px-0 text-muted-foreground"
-                aria-label={visible ? '隐藏密码' : '显示密码'}
-                onClick={() => setVisible(!visible)}
-              >
-                {visible ? <EyeOff /> : <Eye />}
-              </Button>
             </div>
-          </div>
-          {error && (
-            <p role="alert" className="text-sm text-destructive">
-              {error}
-            </p>
-          )}
-          <Button disabled={busy} className="mt-1 h-12 text-base font-medium">
-            {busy ? '正在提交…' : setup ? '创建管理员' : register ? '注册并登录' : '登录'}
-          </Button>
-        </form>
-        <div className="mt-3 flex flex-wrap justify-between">
-          {login ? (
-            <Button variant="link" className="px-0" asChild>
-              <a href="#/register">{status.publicRegistration ? '注册账号' : '邀请注册'}</a>
+            <div className="space-y-1.5">
+              <Label htmlFor="password">密码</Label>
+              <div className="relative">
+                <Input
+                  required
+                  id="password"
+                  name="password"
+                  type={visible ? 'text' : 'password'}
+                  className="pr-11"
+                  autoComplete={login ? 'current-password' : 'new-password'}
+                  placeholder="输入密码"
+                />
+                <Button
+                  type="button"
+                  variant="ghost"
+                  className="absolute top-0.5 right-0.5 size-10 min-h-0 min-w-0 rounded-xl p-0 text-muted-foreground"
+                  aria-label={visible ? '隐藏密码' : '显示密码'}
+                  onClick={() => setVisible(!visible)}
+                >
+                  {visible ? <EyeOff size={18} /> : <Eye size={18} />}
+                </Button>
+              </div>
+            </div>
+            {error && (
+              <p
+                role="alert"
+                className="rounded-xl bg-destructive/10 px-3 py-2 text-sm text-destructive"
+              >
+                {error}
+              </p>
+            )}
+            <Button disabled={busy} className="mt-1 h-11 rounded-xl text-[15px] font-medium">
+              {busy ? '正在提交…' : setup ? '创建管理员' : register ? '注册并登录' : '登录'}
             </Button>
-          ) : (
-            !setup && (
-              <Button variant="link" className="px-0" asChild>
-                <a href="#/login">返回登录</a>
-              </Button>
-            )
+          </form>
+          {!setup && (
+            <div className="mt-4 border-t border-border/60 pt-4 text-center text-sm text-muted-foreground">
+              {login ? (
+                <>
+                  还没有账号？
+                  <a href="#/register" className="ml-1 font-medium text-primary hover:underline">
+                    {status.publicRegistration ? '注册账号' : '邀请注册'}
+                  </a>
+                </>
+              ) : (
+                <>
+                  已有账号？
+                  <a href="#/login" className="ml-1 font-medium text-primary hover:underline">
+                    返回登录
+                  </a>
+                </>
+              )}
+            </div>
           )}
-        </div>
-      </Card>
-      <p className="mt-6 flex items-center justify-center gap-2 text-sm text-muted-foreground">
-        <ShieldCheck size={17} />
-        端到端加密，密钥仅保存在本机
-      </p>
-    </main>
+        </Card>
+      </main>
+    </div>
   );
 }

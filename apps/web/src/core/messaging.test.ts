@@ -57,6 +57,7 @@ it('两台收件设备可准备、确认失败可重试，沿用账号时钟且�
         destroyedAt: null,
         recalledAt: null,
         hasAttachments: false,
+        readCount: 1,
       };
       return { message: meta };
     });

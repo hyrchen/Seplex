@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { Flame, ShieldAlert, Timer } from 'lucide-react';
 import {
   BURN_PRESET_SECONDS,
   RETENTION_MAX_DURATION_SECONDS,
@@ -29,8 +30,10 @@ export const burnLabel = (p: BurnPolicy) =>
     : p.mode === 'seconds'
       ? `查看后 ${p.seconds} 秒销毁`
       : '关闭';
+
 const selectStyle =
-  'min-h-11 min-w-0 w-full rounded-lg border border-input bg-card px-3 text-base font-normal md:min-h-10 md:text-sm';
+  'min-h-11 min-w-0 w-full rounded-xl border border-input bg-card px-3.5 text-base font-normal transition-colors focus-visible:border-primary focus-visible:ring-2 focus-visible:ring-primary/15 focus-visible:outline-none md:min-h-10 md:text-sm';
+
 function useChoice(p?: RetentionPolicy | BurnPolicy) {
   const seconds = p && (p.mode === 'duration' || p.mode === 'seconds') ? p.seconds : 0;
   const [value, set] = useState(
@@ -57,6 +60,7 @@ function useChoice(p?: RetentionPolicy | BurnPolicy) {
     );
   const toSeconds = (max: number) =>
     value === 'custom' ? duration(custom, unit, max) : Number(value);
+
   function retention(): RetentionPolicy | undefined {
     if (value === 'default') return;
     if (value === 'forever') return { mode: 'forever' };
@@ -66,19 +70,27 @@ function useChoice(p?: RetentionPolicy | BurnPolicy) {
     }
     return { mode: 'duration', seconds: toSeconds(RETENTION_MAX_DURATION_SECONDS) };
   }
+
   function field(label: string, first: string, cap = Infinity, burn = false) {
     return (
-      <div className="grid min-w-0 gap-2">
-        <label className="grid min-w-0 gap-1 text-sm font-medium">
-          {label}
+      <div className="grid min-w-0 gap-2 rounded-2xl bg-muted/55 p-3.5">
+        <label className="grid min-w-0 gap-1.5 text-sm font-semibold">
+          <span className="flex items-center gap-1.5">
+            {burn ? (
+              <Flame size={15} className="text-orange-500" />
+            ) : (
+              <Timer size={15} className="text-primary" />
+            )}
+            {label}
+          </span>
           <select className={selectStyle} value={value} onChange={(e) => set(e.target.value)}>
             {burn ? (
               <>
                 <option value="off">关闭</option>
-                <option value="view_once">查看一次</option>
+                <option value="view_once">查看一次（关闭后立即销毁）</option>
                 {BURN_PRESET_SECONDS.map((s) => (
                   <option key={s} value={s}>
-                    {s} 秒
+                    查看后 {s} 秒销毁
                   </option>
                 ))}
               </>
@@ -97,7 +109,7 @@ function useChoice(p?: RetentionPolicy | BurnPolicy) {
                 <option value="at">指定日期时间</option>
               </>
             )}
-            <option value="custom">自定义</option>
+            <option value="custom">自定义时长</option>
           </select>
         </label>
         {value === 'custom' && (
@@ -106,12 +118,13 @@ function useChoice(p?: RetentionPolicy | BurnPolicy) {
               aria-label={label + '时长'}
               inputMode="numeric"
               required
+              placeholder="输入整数"
               value={custom}
               onChange={(e) => edit(e.target.value)}
             />
             <select
               aria-label={label + '单位'}
-              className="w-24 rounded-lg border bg-card"
+              className="w-24 rounded-xl border border-input bg-card px-2.5 text-sm"
               value={unit}
               onChange={(e) => units(Number(e.target.value))}
             >
@@ -133,6 +146,7 @@ function useChoice(p?: RetentionPolicy | BurnPolicy) {
       </div>
     );
   }
+
   return {
     field,
     retention,
@@ -143,6 +157,7 @@ function useChoice(p?: RetentionPolicy | BurnPolicy) {
     },
   };
 }
+
 export function OptionsPanel({
   options,
   save,
@@ -164,8 +179,8 @@ export function OptionsPanel({
   }
   return (
     <Panel
-      title="发送选项"
-      hint="会话默认仅保存在本机。单条保留不能超过会话默认；单条设置和阅后即焚仅用于下一条消息。"
+      title="发送与隐私选项"
+      hint="会话默认仅保存在本机。单条保留不能超过会话默认；单条设置和阅后即焚仅对下一条消息生效。"
       submit={async () => {
         const next = {
           global: options.global,
@@ -177,13 +192,16 @@ export function OptionsPanel({
         await save(next);
       }}
       close={close}
-      label="保存"
+      label="保存设置"
     >
-      {pref.field('会话默认保留', '跟随全局：' + retentionLabel(options.global))}
-      {single.field('下一条保留', '跟随会话默认', cap)}
-      {burn.field('阅后即焚', '', Infinity, true)}
-      <p className="rounded-lg bg-muted px-3 py-2 text-xs leading-5 text-muted-foreground">
-        按账号独立计时，媒体加载完成后开始计时。
+      <div className="grid gap-3">
+        {burn.field('阅后即焚（仅下一条）', '', Infinity, true)}
+        {pref.field('会话默认保留时间', '跟随全局：' + retentionLabel(options.global))}
+        {single.field('下一条消息保留时间', '跟随会话默认', cap)}
+      </div>
+      <p className="flex items-start gap-2 rounded-xl bg-accent/65 px-3.5 py-2.5 text-xs leading-5 text-accent-foreground">
+        <ShieldAlert size={15} className="mt-0.5 shrink-0" />
+        阅后即焚按账号独立计时，图片或视频本地解密就绪后才开始倒计时。
       </p>
     </Panel>
   );

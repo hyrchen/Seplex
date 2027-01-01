@@ -8,28 +8,31 @@ import {
   SESSION_DAYS_MIN,
   type AdminFileScope,
   type AdminFileStatus,
+  type AdminGroupInfo,
   type AdminSettings,
+  type AdminUserInfo,
 } from '@seplex/shared';
 import {
   ChevronLeft,
   ChevronRight,
   CircleAlert,
+  Clock,
   Database,
-  FolderOpen,
-  HardDrive,
-  MessagesSquare,
-  MonitorSmartphone,
-  Paperclip,
   RefreshCw,
-  Ticket,
-  Users,
+  Search,
+  Trash2,
+  UserCog,
+  X,
 } from 'lucide-react';
 import { api } from '@/lib/device';
 import { explain, formatDateTime } from '@/lib/account';
+import { cn } from '@/lib/utils';
+import { GroupAutoClearPanel, autoClearLabel } from '@/features/chat/People';
 import { Button } from './ui/button';
-import { Card } from './ui/card';
+import { EntityAvatar } from './ui/entity-avatar';
 import { Input } from './ui/input';
 import { Label } from './ui/label';
+import { Sheet, SheetClose, SheetContent, SheetDescription, SheetTitle } from './ui/sheet';
 import { Skeleton } from './ui/skeleton';
 import { Toast } from './ui/toast';
 
@@ -92,46 +95,45 @@ export function AdminOverview({
         {
           label: '成员账号',
           value: data.counts.users,
-          hint: `管理员 ${data.counts.admins} 人`,
-          Icon: Users,
+          hint: `含管理员 ${data.counts.admins} 人`,
         },
         {
           label: '群聊',
           value: data.counts.groups,
           hint: `已注册设备 ${data.counts.devices} 台`,
-          Icon: MessagesSquare,
         },
         {
           label: '消息总数',
           value: data.counts.messages.private + data.counts.messages.group,
-          hint: `私聊 ${data.counts.messages.private}，群聊 ${data.counts.messages.group}，有效 ${data.counts.messages.active}`,
-          Icon: MonitorSmartphone,
+          hint: `私聊 ${data.counts.messages.private} · 群聊 ${data.counts.messages.group} · 有效 ${data.counts.messages.active}`,
         },
         {
           label: '有效邀请',
           value: data.counts.invitesActive,
-          hint: data.system.publicRegistration ? '公开注册已开启' : '当前为邀请注册模式',
-          Icon: Ticket,
+          hint: data.system.publicRegistration ? '公开注册已开启' : '邀请注册模式',
         },
         {
           label: '附件记录',
           value: data.counts.attachments,
           hint: `磁盘文件 ${data.storage.blobFiles} 个`,
-          Icon: Paperclip,
         },
         {
           label: '存储占用',
           value: formatBytes(data.storage.totalBytes),
-          hint: `其中附件 ${formatBytes(data.storage.blobsBytes)}`,
-          Icon: HardDrive,
+          hint: `附件占 ${formatBytes(data.storage.blobsBytes)}`,
         },
       ]
     : [];
 
+  const blobShare =
+    data && data.storage.totalBytes > 0
+      ? Math.min(100, Math.round((data.storage.blobsBytes / data.storage.totalBytes) * 100))
+      : 0;
+
   return (
-    <div className="grid min-w-0 gap-5">
+    <div className="grid min-w-0 gap-8">
       {error && (
-        <p role="alert" className="text-sm text-destructive">
+        <p role="alert" className="rounded-xl bg-destructive/10 p-3 text-sm text-destructive">
           {error}
           {!data && (
             <Button variant="link" onClick={onRefresh}>
@@ -141,97 +143,129 @@ export function AdminOverview({
         </p>
       )}
       {!data && !error && (
-        <>
-          <div className="grid grid-cols-2 gap-px overflow-hidden rounded-2xl border border-border/80 bg-border lg:grid-cols-3">
+        <div className="space-y-6">
+          <div className="grid grid-cols-2 gap-6 lg:grid-cols-3">
             {Array.from({ length: 6 }, (_, index) => (
-              <Skeleton key={index} className="h-28 rounded-none" />
+              <Skeleton key={index} className="h-20 rounded-xl" />
             ))}
           </div>
-          <Skeleton className="h-80 rounded-2xl" />
-        </>
+          <Skeleton className="h-64 rounded-xl" />
+        </div>
       )}
       {data && (
         <>
-          <div className="grid grid-cols-2 gap-px overflow-hidden rounded-2xl border border-border/80 bg-border lg:grid-cols-3">
-            {metrics.map(({ label, value, hint, Icon }) => (
-              <div key={label} className="min-w-0 bg-card p-5">
-                <p className="flex items-center gap-2 text-[13px] text-muted-foreground">
-                  <Icon size={15} />
-                  {label}
+          {/* 裸落画布的指标矩阵（极细结构线，告别白卡与彩底图标壳） */}
+          <section className="grid grid-cols-2 gap-px overflow-hidden rounded-2xl border border-border/80 bg-border/75 lg:grid-cols-3">
+            {metrics.map(({ label, value, hint }) => (
+              <div key={label} className="min-w-0 bg-background px-5 py-4.5">
+                <p className="text-xs font-medium text-muted-foreground">{label}</p>
+                <p className="mt-2 text-[28px] font-medium leading-none tracking-[-0.03em] tabular-nums">
+                  {value}
                 </p>
-                <p className="mt-2 text-3xl font-semibold tabular-nums tracking-tight">{value}</p>
-                <p className="mt-1.5 text-xs leading-5 text-muted-foreground" title={hint}>
+                <p className="mt-2 text-xs text-muted-foreground" title={hint}>
                   {hint}
                 </p>
               </div>
             ))}
-          </div>
-          <Card className="p-5">
-            <div className="flex flex-wrap items-start justify-between gap-3">
+          </section>
+
+          {/* 系统与存储 */}
+          <section className="space-y-5">
+            <div className="flex flex-wrap items-end justify-between gap-3">
               <div className="min-w-0">
-                <h3 className="font-semibold">系统与存储</h3>
-                <p className="mt-1 text-sm text-muted-foreground">
-                  {data.system.title}，最近更新 {formatDateTime(data.generatedAt)}
+                <h3 className="text-base font-semibold tracking-[-0.015em]">系统与存储</h3>
+                <p className="mt-0.5 text-xs text-muted-foreground">
+                  {data.system.title} · 更新于 {formatDateTime(data.generatedAt)}
                 </p>
               </div>
-              <Button variant="outline" className="px-3" onClick={onShowFiles}>
+              <Button
+                variant="outline"
+                className="h-8.5 min-h-0 rounded-xl px-3 text-xs"
+                onClick={onShowFiles}
+              >
                 查看文件列表
               </Button>
             </div>
-            <dl className="mt-5 grid grid-cols-2 gap-x-6 gap-y-4 border-b border-border/70 pb-5 sm:grid-cols-4">
-              <div>
-                <dt className="text-xs text-muted-foreground">加密附件</dt>
-                <dd className="mt-1 text-lg font-semibold tabular-nums">
-                  {formatBytes(data.storage.blobsBytes)}
-                </dd>
-                <dd className="text-xs text-muted-foreground">{data.storage.blobFiles} 个文件</dd>
-              </div>
-              <div>
-                <dt className="text-xs text-muted-foreground">数据库</dt>
-                <dd className="mt-1 text-lg font-semibold tabular-nums">
-                  {formatBytes(
-                    data.storage.systemFiles.find((file) => file.key === 'database')?.size ?? 0,
-                  )}
-                </dd>
-                <dd className="text-xs text-muted-foreground">seplex.db</dd>
-              </div>
-              <div>
-                <dt className="text-xs text-muted-foreground">附件记录 / 磁盘文件</dt>
-                <dd className="mt-1 text-lg font-semibold tabular-nums">
-                  {data.storage.attachmentCount} / {data.storage.blobFiles}
-                </dd>
-                <dd className="text-xs text-muted-foreground">数据库记录与实际文件</dd>
-              </div>
-              <div>
-                <dt className="text-xs text-muted-foreground">磁盘合计</dt>
-                <dd className="mt-1 text-lg font-semibold tabular-nums">
+
+            <div className="space-y-2 rounded-2xl bg-surface/80 p-4.5">
+              <div className="flex items-center justify-between text-xs text-muted-foreground">
+                <span>附件占比 {blobShare}%</span>
+                <span className="tabular-nums text-foreground">
                   {formatBytes(data.storage.totalBytes)}
-                </dd>
-                <dd className="text-xs text-muted-foreground">数据库与附件目录</dd>
+                </span>
               </div>
-            </dl>
-            <div className="mt-4 overflow-x-auto rounded-xl border border-border/80">
-              <table className="w-full min-w-[28rem] text-left text-sm">
-                <thead className="bg-muted/60 text-xs text-muted-foreground">
+              <div className="h-1.5 overflow-hidden rounded-full bg-border/80">
+                <div
+                  className="h-full rounded-full bg-primary transition-all"
+                  style={{ width: `${Math.max(blobShare, data.storage.blobsBytes > 0 ? 3 : 0)}%` }}
+                />
+              </div>
+              <dl className="grid grid-cols-2 gap-4 pt-3 sm:grid-cols-4">
+                <div>
+                  <dt className="text-xs text-muted-foreground">附件体积</dt>
+                  <dd className="mt-1 text-[15px] font-medium tabular-nums">
+                    {formatBytes(data.storage.blobsBytes)}
+                  </dd>
+                  <dd className="text-[11.5px] text-muted-foreground">
+                    {data.storage.blobFiles} 个文件
+                  </dd>
+                </div>
+                <div>
+                  <dt className="text-xs text-muted-foreground">主数据库</dt>
+                  <dd className="mt-1 text-[15px] font-medium tabular-nums">
+                    {formatBytes(
+                      data.storage.systemFiles.find((file) => file.key === 'database')?.size ?? 0,
+                    )}
+                  </dd>
+                  <dd className="text-[11.5px] text-muted-foreground">seplex.db</dd>
+                </div>
+                <div>
+                  <dt className="text-xs text-muted-foreground">记录 / 磁盘</dt>
+                  <dd className="mt-1 text-[15px] font-medium tabular-nums">
+                    {data.storage.attachmentCount} / {data.storage.blobFiles}
+                  </dd>
+                  <dd className="text-[11.5px] text-muted-foreground">数据库与实际文件</dd>
+                </div>
+                <div>
+                  <dt className="text-xs text-muted-foreground">磁盘合计</dt>
+                  <dd className="mt-1 text-[15px] font-medium tabular-nums">
+                    {formatBytes(data.storage.totalBytes)}
+                  </dd>
+                  <dd className="text-[11.5px] text-muted-foreground">数据库与附件目录</dd>
+                </div>
+              </dl>
+            </div>
+
+            <div className="overflow-x-auto border-y border-border/80">
+              <table className="w-full min-w-[28rem] text-left text-sm text-foreground">
+                <thead className="border-b border-border/75 text-xs text-muted-foreground">
                   <tr>
-                    <th className="px-3 py-2 font-medium">服务器数据文件</th>
-                    <th className="px-3 py-2 font-medium">状态</th>
-                    <th className="px-3 py-2 text-right font-medium">大小</th>
+                    <th className="py-2.5 pr-3 font-medium">服务器数据文件</th>
+                    <th className="px-3 py-2.5 font-medium">状态</th>
+                    <th className="py-2.5 pl-3 text-right font-medium">大小</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y">
+                <tbody className="divide-y divide-border/60">
                   {data.storage.systemFiles.map((file) => (
-                    <tr key={file.key} className="transition-colors hover:bg-muted/30">
-                      <td className="px-3 py-2.5">
+                    <tr key={file.key} className="transition-colors hover:bg-surface/65">
+                      <td className="py-3 pr-3">
                         <span className="inline-flex items-center gap-2">
-                          <Database size={15} className="text-muted-foreground" />
-                          <code>{file.name}</code>
+                          <Database size={14} className="text-muted-foreground" />
+                          <code className="font-mono text-xs">{file.name}</code>
                         </span>
                       </td>
-                      <td className="px-3 py-2.5 text-xs text-muted-foreground">
-                        {file.exists ? '已创建' : '未创建'}
+                      <td className="px-3 py-3 text-xs text-muted-foreground">
+                        <span className="inline-flex items-center gap-1.5">
+                          <span
+                            className={cn(
+                              'size-1.5 rounded-full',
+                              file.exists ? 'bg-success' : 'bg-muted-foreground/40',
+                            )}
+                          />
+                          {file.exists ? '已创建' : '未创建'}
+                        </span>
                       </td>
-                      <td className="px-3 py-2.5 text-right tabular-nums">
+                      <td className="py-3 pl-3 text-right text-xs tabular-nums">
                         {formatBytes(file.size)}
                       </td>
                     </tr>
@@ -239,19 +273,17 @@ export function AdminOverview({
                 </tbody>
               </table>
             </div>
+
             {data.storage.missingFiles > 0 || data.storage.orphanFiles > 0 ? (
-              <p className="mt-3 flex items-start gap-2 text-xs leading-5 text-muted-foreground">
-                <CircleAlert size={15} className="mt-0.5 shrink-0 text-destructive" />
+              <p className="flex items-start gap-2 rounded-xl bg-destructive/10 px-3.5 py-2.5 text-xs leading-5 text-destructive">
+                <CircleAlert size={15} className="mt-0.5 shrink-0" />
                 发现 {data.storage.missingFiles} 个缺失附件、{data.storage.orphanFiles}{' '}
                 个未登记文件，可在服务器文件列表中核查。
               </p>
             ) : (
-              <p className="mt-3 flex items-center gap-2 text-xs text-muted-foreground">
-                <FolderOpen size={15} />
-                附件记录与磁盘文件一致
-              </p>
+              <p className="text-xs text-muted-foreground">附件记录与磁盘文件一致</p>
             )}
-          </Card>
+          </section>
         </>
       )}
     </div>
@@ -287,147 +319,187 @@ export function AdminFiles() {
   }, [offset, reload]);
 
   return (
-    <Card className="min-w-0">
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b px-5 py-3">
-        <p className="text-sm text-muted-foreground">附件以加密形式保存，仅列出文件信息。</p>
+    <div className="grid min-w-0 gap-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <p className="text-xs text-muted-foreground">仅列出服务器附件元数据，不提供明文下载。</p>
         <Button
           variant="ghost"
-          className="px-2"
+          className="size-8.5 min-h-0 min-w-0 rounded-full p-0 text-muted-foreground"
           aria-label="刷新文件列表"
           disabled={loading}
           onClick={() => setReload((n) => n + 1)}
         >
-          <RefreshCw className={loading ? 'animate-spin' : undefined} />
+          <RefreshCw size={15} className={loading ? 'animate-spin' : undefined} />
         </Button>
       </div>
-      <div className="grid gap-4 p-5">
-        {error && (
-          <p role="alert" className="text-sm text-destructive">
-            {error}
-            <Button variant="link" onClick={() => setReload((n) => n + 1)}>
-              重试
-            </Button>
-          </p>
-        )}
-        {!data && !error && (
-          <>
-            <div className="overflow-hidden rounded-xl border">
-              <Skeleton className="h-10 rounded-none" />
-              {Array.from({ length: 5 }, (_, index) => (
-                <Skeleton key={index} className="h-14 rounded-none border-t" />
-              ))}
-            </div>
-            <Skeleton className="h-9 w-48" />
-          </>
-        )}
-        {data && data.files.length === 0 && (
-          <p role="status" className="py-8 text-center text-sm text-muted-foreground">
-            服务器暂时没有附件文件
-          </p>
-        )}
-        {data && data.files.length > 0 && (
-          <div className="overflow-x-auto rounded-xl border border-border/80">
-            <table className="w-full min-w-[46rem] text-left text-sm">
-              <thead className="bg-muted/60 text-xs text-muted-foreground">
-                <tr>
-                  <th className="px-3 py-2 font-medium">文件 ID</th>
-                  <th className="px-3 py-2 font-medium">类型</th>
-                  <th className="px-3 py-2 font-medium">上传者</th>
-                  <th className="px-3 py-2 text-right font-medium">大小</th>
-                  <th className="px-3 py-2 font-medium">创建时间</th>
-                  <th className="px-3 py-2 font-medium">状态</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y">
-                {data.files.map((file) => (
-                  <tr key={file.id} className="align-middle transition-colors hover:bg-muted/30">
-                    <td className="max-w-[12rem] px-3 py-3">
-                      <code className="text-xs" title={file.id}>
-                        {file.id.length > 14 ? `${file.id.slice(0, 12)}…` : file.id}
-                      </code>
-                    </td>
-                    <td className="px-3 py-3">
-                      <div className="grid justify-items-start gap-1">
-                        <span>{scopeLabel[file.scope]}</span>
-                        {file.groupName && (
-                          <span
-                            className="max-w-[10rem] truncate text-xs text-muted-foreground"
-                            title={file.groupName}
-                          >
-                            {file.groupName}
-                          </span>
-                        )}
-                      </div>
-                    </td>
-                    <td
-                      className="max-w-[9rem] truncate px-3 py-3"
-                      title={file.ownerName ?? undefined}
+
+      {error && (
+        <p role="alert" className="rounded-xl bg-destructive/10 p-3 text-sm text-destructive">
+          {error}
+          <Button variant="link" onClick={() => setReload((n) => n + 1)}>
+            重试
+          </Button>
+        </p>
+      )}
+      {!data && !error && (
+        <div className="space-y-2.5">
+          {Array.from({ length: 5 }, (_, index) => (
+            <Skeleton key={index} className="h-12 rounded-xl" />
+          ))}
+        </div>
+      )}
+      {data && data.files.length === 0 && (
+        <p role="status" className="py-12 text-center text-sm text-muted-foreground">
+          服务器暂时没有附件文件
+        </p>
+      )}
+      {data && data.files.length > 0 && (
+        <>
+          {/* 手机端重排列表（零横向滚动） */}
+          <ul className="divide-y divide-border/70 border-y border-border/80 md:hidden">
+            {data.files.map((file) => (
+              <li key={file.id} className="space-y-1.5 py-3.5">
+                <div className="flex items-center justify-between gap-2">
+                  <code className="truncate font-mono text-xs text-foreground/90" title={file.id}>
+                    {file.id.length > 18 ? `${file.id.slice(0, 16)}…` : file.id}
+                  </code>
+                  <span className="shrink-0 text-xs font-medium tabular-nums">
+                    {formatBytes(file.size)}
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-xs text-muted-foreground">
+                  <span>
+                    {scopeLabel[file.scope]}
+                    {file.groupName ? ` · ${file.groupName}` : ''}
+                    {file.ownerName ? ` · ${file.ownerName}` : ''}
+                  </span>
+                  <span
+                    className={cn(
+                      file.status === 'missing'
+                        ? 'font-medium text-destructive'
+                        : file.status === 'orphan'
+                          ? 'font-medium text-warning'
+                          : '',
+                    )}
+                  >
+                    {statusLabel[file.status]}
+                  </span>
+                </div>
+                <p className="text-[11.5px] text-muted-foreground/85">
+                  {formatDateTime(file.createdAt)}
+                </p>
+              </li>
+            ))}
+          </ul>
+
+          {/* 桌面端完整数据表（保持原样） */}
+          <div className="hidden overflow-x-auto border-y border-border/80 md:block">
+            <table className="w-full min-w-[46rem] text-left text-sm text-foreground">
+            <thead className="border-b border-border/75 text-xs text-muted-foreground">
+              <tr className="whitespace-nowrap">
+                <th className="py-2.5 pr-3 font-medium">文件 ID</th>
+                <th className="px-3 py-2.5 font-medium">类型</th>
+                <th className="px-3 py-2.5 font-medium">上传者</th>
+                <th className="px-3 py-2.5 text-right font-medium">大小</th>
+                <th className="px-3 py-2.5 font-medium">创建时间</th>
+                <th className="py-2.5 pl-3 font-medium">状态</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-border/60">
+              {data.files.map((file) => (
+                <tr key={file.id} className="align-middle transition-colors hover:bg-surface/65">
+                  <td className="max-w-[12rem] py-3 pr-3">
+                    <code className="font-mono text-xs text-foreground/85" title={file.id}>
+                      {file.id.length > 14 ? `${file.id.slice(0, 12)}…` : file.id}
+                    </code>
+                  </td>
+                  <td className="px-3 py-3">
+                    <div className="grid justify-items-start gap-0.5">
+                      <span className="text-sm">{scopeLabel[file.scope]}</span>
+                      {file.groupName && (
+                        <span
+                          className="max-w-[10rem] truncate text-xs text-muted-foreground"
+                          title={file.groupName}
+                        >
+                          {file.groupName}
+                        </span>
+                      )}
+                    </div>
+                  </td>
+                  <td
+                    className="max-w-[9rem] truncate px-3 py-3 text-muted-foreground"
+                    title={file.ownerName ?? undefined}
+                  >
+                    {file.ownerName ?? '—'}
+                  </td>
+                  <td className="px-3 py-3 text-right whitespace-nowrap tabular-nums">
+                    <span
+                      title={
+                        file.recordedSize !== null &&
+                        file.actualSize !== null &&
+                        file.recordedSize !== file.actualSize
+                          ? `记录 ${formatBytes(file.recordedSize)}，实际 ${formatBytes(file.actualSize)}`
+                          : undefined
+                      }
                     >
-                      {file.ownerName ?? '—'}
-                    </td>
-                    <td className="px-3 py-3 text-right tabular-nums">
+                      {formatBytes(file.size)}
+                    </span>
+                  </td>
+                  <td className="px-3 py-3 text-xs whitespace-nowrap text-muted-foreground">
+                    {formatDateTime(file.createdAt)}
+                  </td>
+                  <td className="py-3 pl-3 text-xs whitespace-nowrap">
+                    {file.status === 'ok' ? (
+                      <span className="text-muted-foreground">正常</span>
+                    ) : (
                       <span
-                        title={
-                          file.recordedSize !== null &&
-                          file.actualSize !== null &&
-                          file.recordedSize !== file.actualSize
-                            ? `记录 ${formatBytes(file.recordedSize)}，实际 ${formatBytes(file.actualSize)}`
-                            : undefined
-                        }
-                      >
-                        {formatBytes(file.size)}
-                      </span>
-                    </td>
-                    <td className="px-3 py-3 text-xs text-muted-foreground">
-                      {formatDateTime(file.createdAt)}
-                    </td>
-                    <td className="px-3 py-3">
-                      <span
-                        className={
-                          file.status === 'missing' ? 'font-medium text-destructive' : undefined
-                        }
+                        className={cn(
+                          'font-medium',
+                          file.status === 'missing' ? 'text-destructive' : 'text-warning',
+                        )}
                       >
                         {statusLabel[file.status]}
                       </span>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
           </div>
-        )}
-        {data && (
-          <div className="flex flex-wrap items-center justify-between gap-3 border-t pt-4 text-sm text-muted-foreground">
-            <span>
-              共 {data.total} 个文件
-              {data.total > 0
-                ? `，当前第 ${data.offset + 1}–${Math.min(data.offset + data.files.length, data.total)} 个`
-                : ''}
-            </span>
-            <div className="flex gap-2">
-              <Button
-                variant="outline"
-                className="px-3"
-                disabled={loading || offset === 0}
-                onClick={() => setOffset(Math.max(0, offset - PAGE_SIZE))}
-              >
-                <ChevronLeft />
-                上一页
-              </Button>
-              <Button
-                variant="outline"
-                className="px-3"
-                disabled={loading || offset + PAGE_SIZE >= data.total}
-                onClick={() => setOffset(offset + PAGE_SIZE)}
-              >
-                下一页
-                <ChevronRight />
-              </Button>
-            </div>
+        </>
+      )}
+      {data && (
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-1 text-xs text-muted-foreground">
+          <span>
+            共 {data.total} 个文件
+            {data.total > 0
+              ? `，当前第 ${data.offset + 1}–${Math.min(data.offset + data.files.length, data.total)} 个`
+              : ''}
+          </span>
+          <div className="flex gap-2">
+            <Button
+              variant="outline"
+              className="h-8.5 min-h-0 rounded-xl px-3 text-xs"
+              disabled={loading || offset === 0}
+              onClick={() => setOffset(Math.max(0, offset - PAGE_SIZE))}
+            >
+              <ChevronLeft size={14} />
+              上一页
+            </Button>
+            <Button
+              variant="outline"
+              className="h-8.5 min-h-0 rounded-xl px-3 text-xs"
+              disabled={loading || offset + PAGE_SIZE >= data.total}
+              onClick={() => setOffset(offset + PAGE_SIZE)}
+            >
+              下一页
+              <ChevronRight size={14} />
+            </Button>
           </div>
-        )}
-      </div>
-    </Card>
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -521,16 +593,16 @@ export function AdminSystemSettings({ onTitleChange }: { onTitleChange?: (title:
 
   if (!saved) {
     return (
-      <div className="grid min-w-0 gap-4">
+      <div className="grid max-w-2xl min-w-0 gap-4">
         {error ? (
-          <p role="alert" className="text-sm text-destructive">
+          <p role="alert" className="rounded-xl bg-destructive/10 p-3 text-sm text-destructive">
             {error}
             <Button variant="link" onClick={() => setReload((n) => n + 1)}>
               重试
             </Button>
           </p>
         ) : (
-          <Skeleton className="h-96 rounded-2xl" />
+          <Skeleton className="h-80 rounded-xl" />
         )}
       </div>
     );
@@ -538,104 +610,791 @@ export function AdminSystemSettings({ onTitleChange }: { onTitleChange?: (title:
 
   return (
     <>
-      <Card className="min-w-0 p-5">
-        <form onSubmit={submit} className="grid min-w-0 gap-5">
-          <div className="space-y-2">
-            <Label htmlFor="sys-title" className="text-base font-semibold">
-              系统标题
-            </Label>
+      <form onSubmit={submit} className="grid max-w-2xl min-w-0 divide-y divide-border/75">
+        <div className="space-y-1.5 pb-6">
+          <Label htmlFor="sys-title" className="text-sm font-medium">
+            系统标题
+          </Label>
+          <Input
+            id="sys-title"
+            required
+            maxLength={64}
+            disabled={busy}
+            value={title}
+            onChange={(e) => setTitle(e.target.value)}
+          />
+          <p className="text-xs text-muted-foreground">显示在登录页、导航栏和浏览器标签页。</p>
+        </div>
+        <div className="grid gap-5 py-6 sm:grid-cols-3">
+          <div className="space-y-1.5">
+            <Label htmlFor="sys-upload">单附件上限（MB）</Label>
             <Input
-              id="sys-title"
+              id="sys-upload"
+              type="number"
               required
-              maxLength={64}
+              min={MAX_UPLOAD_MB_MIN}
+              max={MAX_UPLOAD_MB_MAX}
+              step={1}
               disabled={busy}
-              value={title}
-              onChange={(e) => setTitle(e.target.value)}
+              value={maxUploadMb}
+              onChange={(e) => setMaxUploadMb(e.target.value)}
             />
-            <p className="text-xs text-muted-foreground">显示在登录页、导航栏和浏览器标签页。</p>
+            <p className="text-xs text-muted-foreground">反向代理请求体上限须不低于此值。</p>
           </div>
-          <div className="grid gap-5 border-t border-border/70 pt-5 sm:grid-cols-3">
-            <div className="space-y-2">
-              <Label htmlFor="sys-upload">单附件上限（MB）</Label>
-              <Input
-                id="sys-upload"
-                type="number"
-                required
-                min={MAX_UPLOAD_MB_MIN}
-                max={MAX_UPLOAD_MB_MAX}
-                step={1}
-                disabled={busy}
-                value={maxUploadMb}
-                onChange={(e) => setMaxUploadMb(e.target.value)}
-              />
-              <p className="text-xs text-muted-foreground">
-                反向代理的请求体上限须不低于此值。
-              </p>
-            </div>
-            <div className="space-y-2">
-              <Label htmlFor="sys-group-members">每群人数上限</Label>
-              <Input
-                id="sys-group-members"
-                type="number"
-                required
-                min={MAX_GROUP_MEMBERS_MIN}
-                max={MAX_GROUP_MEMBERS_MAX}
-                step={1}
-                disabled={busy}
-                value={maxGroupMembers}
-                onChange={(e) => setMaxGroupMembers(e.target.value)}
-              />
-              <p className="text-xs text-muted-foreground">含群主，不影响已有群聊当前成员。</p>
-            </div>
-            <div className="space-y-2">
-              <Label htmlFor="sys-session-days">登录会话有效期（天）</Label>
-              <Input
-                id="sys-session-days"
-                type="number"
-                required
-                min={SESSION_DAYS_MIN}
-                max={SESSION_DAYS_MAX}
-                step={1}
-                disabled={busy}
-                value={sessionDays}
-                onChange={(e) => setSessionDays(e.target.value)}
-              />
-              <p className="text-xs text-muted-foreground">修改后对新登录会话生效。</p>
-            </div>
-          </div>
-          <div className="flex items-start justify-between gap-4 border-t border-border/70 pt-5">
-            <div>
-              <Label htmlFor="sys-trust-proxy" className="text-base font-semibold">
-                信任反向代理转发头
-              </Label>
-              <p className="mt-1 text-sm text-muted-foreground">
-                仅当容器端口只允许可信代理访问，且代理会覆盖客户端转发头时开启，用于按真实客户端
-                IP 限流。
-              </p>
-            </div>
-            <input
-              id="sys-trust-proxy"
-              type="checkbox"
-              role="switch"
-              className="mt-0.5 h-6 w-11 shrink-0 cursor-pointer appearance-none rounded-full bg-input p-0.5 transition-colors before:block before:size-5 before:rounded-full before:bg-white before:shadow-sm before:transition-transform checked:bg-primary checked:before:translate-x-5 focus-visible:outline-2 focus-visible:outline-primary disabled:opacity-50"
-              checked={trustProxy}
+          <div className="space-y-1.5">
+            <Label htmlFor="sys-group-members">每群人数上限</Label>
+            <Input
+              id="sys-group-members"
+              type="number"
+              required
+              min={MAX_GROUP_MEMBERS_MIN}
+              max={MAX_GROUP_MEMBERS_MAX}
+              step={1}
               disabled={busy}
-              onChange={(e) => setTrustProxy(e.target.checked)}
+              value={maxGroupMembers}
+              onChange={(e) => setMaxGroupMembers(e.target.value)}
             />
+            <p className="text-xs text-muted-foreground">含群主，不影响已有群聊。</p>
           </div>
+          <div className="space-y-1.5">
+            <Label htmlFor="sys-session-days">会话有效期（天）</Label>
+            <Input
+              id="sys-session-days"
+              type="number"
+              required
+              min={SESSION_DAYS_MIN}
+              max={SESSION_DAYS_MAX}
+              step={1}
+              disabled={busy}
+              value={sessionDays}
+              onChange={(e) => setSessionDays(e.target.value)}
+            />
+            <p className="text-xs text-muted-foreground">对之后的新登录会话生效。</p>
+          </div>
+        </div>
+        <div className="flex items-start justify-between gap-4 py-6">
+          <div>
+            <Label htmlFor="sys-trust-proxy" className="text-sm font-medium">
+              信任反向代理转发头
+            </Label>
+            <p className="mt-1 text-xs leading-5 text-muted-foreground">
+              仅当容器端口只允许可信代理访问，且代理会覆盖客户端转发头时开启，用于按真实客户端
+              IP 限流。
+            </p>
+          </div>
+          <input
+            id="sys-trust-proxy"
+            type="checkbox"
+            role="switch"
+            className="mt-0.5 h-6 w-11 shrink-0 cursor-pointer appearance-none rounded-full bg-input p-0.5 transition-colors before:block before:size-5 before:rounded-full before:bg-white before:shadow-sm before:transition-transform checked:bg-primary checked:before:translate-x-5 focus-visible:outline-2 focus-visible:outline-primary disabled:opacity-50"
+            checked={trustProxy}
+            disabled={busy}
+            onChange={(e) => setTrustProxy(e.target.checked)}
+          />
+        </div>
+        <div className="space-y-3 pt-6">
           {error && (
-            <p role="alert" className="text-sm text-destructive">
+            <p role="alert" className="rounded-xl bg-destructive/10 p-3 text-sm text-destructive">
               {error}
             </p>
           )}
-          <div className="flex justify-end border-t border-border/70 pt-4">
-            <Button type="submit" disabled={busy || !dirty} className="w-full sm:w-auto">
+          <div className="flex justify-end">
+            <Button type="submit" disabled={busy || !dirty} className="h-10 w-full rounded-xl px-5 sm:w-auto">
               {busy ? '正在保存…' : '保存设置'}
             </Button>
           </div>
-        </form>
-      </Card>
+        </div>
+      </form>
       <Toast message={notice} onClose={() => setNotice('')} />
     </>
+  );
+}
+
+export function AdminUsers({ selfId }: { selfId: string }) {
+  const [users, setUsers] = useState<AdminUserInfo[]>();
+  const [query, setQuery] = useState('');
+  const [reload, setReload] = useState(0);
+  const [loading, setLoading] = useState(true);
+  const [busyId, setBusyId] = useState('');
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const [removing, setRemoving] = useState<AdminUserInfo>();
+
+  useEffect(() => {
+    let active = true;
+    setLoading(true);
+    setError('');
+    api
+      .adminUsers()
+      .then((res) => {
+        if (active) setUsers(res.users);
+      })
+      .catch((e) => {
+        if (active) setError(explain(e));
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [reload]);
+
+  const term = query.trim().toLowerCase();
+  const visible = users?.filter((u) => !term || u.username.toLowerCase().includes(term));
+  const adminCount = users?.filter((u) => u.role === 'admin').length ?? 0;
+  const totalDevices = users?.reduce((sum, u) => sum + u.deviceCount, 0) ?? 0;
+
+  async function toggleRole(user: AdminUserInfo) {
+    if (busyId) return;
+    setBusyId(user.id);
+    setError('');
+    try {
+      const nextRole = user.role === 'admin' ? 'user' : 'admin';
+      const { user: updated } = await api.updateAdminUserRole(user.id, nextRole);
+      setUsers((list) => list?.map((item) => (item.id === updated.id ? updated : item)));
+      setNotice(`已将「${updated.username}」设为${nextRole === 'admin' ? '管理员' : '普通成员'}`);
+    } catch (e) {
+      setError(explain(e));
+    } finally {
+      setBusyId('');
+    }
+  }
+
+  async function confirmRemove() {
+    if (!removing || busyId) return;
+    setBusyId(removing.id);
+    setError('');
+    try {
+      await api.deleteAdminUser(removing.id);
+      setUsers((list) => list?.filter((item) => item.id !== removing.id));
+      setNotice(`已移除成员「${removing.username}」`);
+      setRemoving(undefined);
+    } catch (e) {
+      setError(explain(e));
+    } finally {
+      setBusyId('');
+    }
+  }
+
+  return (
+    <div className="grid min-w-0 gap-6">
+      {/* 裸落画布的水平指标带 */}
+      <dl className="grid grid-cols-3 divide-x divide-border/75 border-b border-border/75 pb-4 md:pb-5">
+        <div className="pr-3 md:pr-4">
+          <dt className="text-xs text-muted-foreground">成员总数</dt>
+          <dd className="mt-1.5 text-[22px] font-medium leading-none tracking-[-0.03em] tabular-nums md:text-[28px]">
+            {users ? users.length : '—'}
+          </dd>
+        </div>
+        <div className="px-3 md:px-5">
+          <dt className="text-xs text-muted-foreground">管理员</dt>
+          <dd className="mt-1.5 text-[22px] font-medium leading-none tracking-[-0.03em] tabular-nums md:text-[28px]">
+            {users ? adminCount : '—'}
+          </dd>
+        </div>
+        <div className="pl-3 md:pl-5">
+          <dt className="text-xs text-muted-foreground">已注册设备</dt>
+          <dd className="mt-1.5 text-[22px] font-medium leading-none tracking-[-0.03em] tabular-nums md:text-[28px]">
+            {users ? totalDevices : '—'}
+          </dd>
+        </div>
+      </dl>
+
+      {/* 工具栏 */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex min-w-48 flex-1 items-center gap-2 rounded-xl bg-muted/75 px-3 text-muted-foreground focus-within:bg-background focus-within:ring-2 focus-within:ring-primary/18 sm:max-w-xs">
+          <Search size={15} />
+          <input
+            type="text"
+            aria-label="搜索成员"
+            placeholder="搜索用户名…"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            className="h-9 min-w-0 flex-1 bg-transparent text-sm text-foreground outline-none placeholder:text-muted-foreground/75"
+          />
+          {query && (
+            <button
+              type="button"
+              aria-label="清除搜索"
+              onClick={() => setQuery('')}
+              className="grid size-6 place-items-center rounded-full hover:bg-muted"
+            >
+              <X size={13} />
+            </button>
+          )}
+        </div>
+        <Button
+          variant="ghost"
+          aria-label="刷新成员列表"
+          className="size-8.5 min-h-0 min-w-0 rounded-full p-0 text-muted-foreground"
+          disabled={loading}
+          onClick={() => setReload((n) => n + 1)}
+        >
+          <RefreshCw size={15} className={loading ? 'animate-spin' : undefined} />
+        </Button>
+      </div>
+
+      {error && !removing && (
+        <p role="alert" className="rounded-xl bg-destructive/10 p-3 text-sm text-destructive">
+          {error}
+          {!users && (
+            <Button variant="link" onClick={() => setReload((n) => n + 1)}>
+              重试
+            </Button>
+          )}
+        </p>
+      )}
+      {!users && !error && (
+        <div className="space-y-2.5">
+          <Skeleton className="h-12 rounded-xl" />
+          <Skeleton className="h-12 rounded-xl" />
+          <Skeleton className="h-12 rounded-xl" />
+        </div>
+      )}
+      {visible && visible.length === 0 && (
+        <p role="status" className="py-12 text-center text-sm text-muted-foreground">
+          {term ? '没有匹配的成员' : '暂无成员账号'}
+        </p>
+      )}
+      {visible && visible.length > 0 && (
+        <>
+          {/* 手机端重排成员列表（零横向滚动、44px 触控） */}
+          <ul className="divide-y divide-border/70 border-y border-border/80 md:hidden">
+            {visible.map((u) => {
+              const isSelf = u.id === selfId;
+              const busy = busyId === u.id;
+              return (
+                <li key={u.id} className="space-y-3 py-4">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex min-w-0 items-center gap-2.5">
+                      <EntityAvatar seed={u.id} name={u.username} size="sm" />
+                      <div className="min-w-0">
+                        <p className="truncate text-sm font-medium">
+                          {u.username}
+                          {isSelf && <span className="ml-1 text-xs text-muted-foreground">（我）</span>}
+                        </p>
+                        <p className="text-xs text-muted-foreground">
+                          {formatDateTime(u.createdAt)}
+                        </p>
+                      </div>
+                    </div>
+                    {u.role === 'admin' ? (
+                      <span className="shrink-0 rounded-md bg-accent px-2 py-0.5 text-xs font-medium text-accent-foreground">
+                        管理员
+                      </span>
+                    ) : (
+                      <span className="shrink-0 text-xs text-muted-foreground">成员</span>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-4 text-xs text-muted-foreground tabular-nums">
+                    <span>设备 {u.deviceCount}</span>
+                    <span>群聊 {u.groupCount}</span>
+                    <span>消息 {u.messageCount}</span>
+                  </div>
+                  {!isSelf && (
+                    <div className="flex items-center gap-2">
+                      <Button
+                        variant="outline"
+                        disabled={!!busyId}
+                        className="h-10 flex-1 rounded-xl text-xs"
+                        onClick={() => void toggleRole(u)}
+                      >
+                        <UserCog size={14} />
+                        {busy ? '处理中…' : u.role === 'admin' ? '降为成员' : '设为管理员'}
+                      </Button>
+                      <Button
+                        variant="outline"
+                        disabled={!!busyId}
+                        aria-label={`移除成员 ${u.username}`}
+                        className="h-10 rounded-xl border-destructive/35 px-3.5 text-xs text-destructive hover:bg-destructive/10"
+                        onClick={() => {
+                          setError('');
+                          setRemoving(u);
+                        }}
+                      >
+                        <Trash2 size={14} />
+                        移除
+                      </Button>
+                    </div>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+
+          {/* 桌面端完整数据表（保持原样） */}
+          <div className="hidden overflow-x-auto border-y border-border/80 md:block">
+            <table className="w-full min-w-[44rem] text-left text-sm text-foreground">
+            <thead className="border-b border-border/75 text-xs text-muted-foreground">
+              <tr className="whitespace-nowrap">
+                <th className="py-2.5 pr-3 font-medium">成员</th>
+                <th className="px-3 py-2.5 font-medium">角色</th>
+                <th className="px-3 py-2.5 text-right font-medium">设备</th>
+                <th className="px-3 py-2.5 text-right font-medium">群聊</th>
+                <th className="px-3 py-2.5 text-right font-medium">消息</th>
+                <th className="px-3 py-2.5 font-medium">注册时间</th>
+                <th className="py-2.5 pl-3 text-right font-medium">操作</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-border/60">
+              {visible.map((u) => {
+                const isSelf = u.id === selfId;
+                const busy = busyId === u.id;
+                return (
+                  <tr key={u.id} className="align-middle transition-colors hover:bg-surface/65">
+                    <td className="py-3 pr-3">
+                      <div className="flex items-center gap-2.5">
+                        <EntityAvatar seed={u.id} name={u.username} size="xs" />
+                        <span className="font-medium">{u.username}</span>
+                        {isSelf && (
+                          <span className="text-xs text-muted-foreground">（我）</span>
+                        )}
+                      </div>
+                    </td>
+                    <td className="px-3 py-3 text-xs whitespace-nowrap">
+                      {u.role === 'admin' ? (
+                        <span className="rounded-md bg-accent px-2 py-0.5 font-medium text-accent-foreground">
+                          管理员
+                        </span>
+                      ) : (
+                        <span className="text-muted-foreground">成员</span>
+                      )}
+                    </td>
+                    <td className="px-3 py-3 text-right whitespace-nowrap tabular-nums">
+                      {u.deviceCount}
+                    </td>
+                    <td className="px-3 py-3 text-right whitespace-nowrap tabular-nums">
+                      {u.groupCount}
+                    </td>
+                    <td className="px-3 py-3 text-right whitespace-nowrap tabular-nums">
+                      {u.messageCount}
+                    </td>
+                    <td className="px-3 py-3 text-xs whitespace-nowrap text-muted-foreground">
+                      {formatDateTime(u.createdAt)}
+                    </td>
+                    <td className="py-3 pl-3 text-right whitespace-nowrap">
+                      <div className="inline-flex items-center justify-end gap-1">
+                        <Button
+                          variant="outline"
+                          disabled={isSelf || !!busyId}
+                          className="h-8 min-h-0 rounded-lg px-2.5 text-xs whitespace-nowrap"
+                          onClick={() => void toggleRole(u)}
+                        >
+                          <UserCog size={13.5} />
+                          {busy ? '处理中…' : u.role === 'admin' ? '降为成员' : '设为管理员'}
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          disabled={isSelf || !!busyId}
+                          aria-label={`移除成员 ${u.username}`}
+                          title={`移除成员 ${u.username}`}
+                          className="size-8 min-h-0 min-w-0 rounded-lg p-0 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                          onClick={() => {
+                            setError('');
+                            setRemoving(u);
+                          }}
+                        >
+                          <Trash2 size={14.5} />
+                        </Button>
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+          </div>
+        </>
+      )}
+
+      <Sheet
+        open={!!removing}
+        onOpenChange={(open) => {
+          if (!open && !busyId) {
+            setRemoving(undefined);
+            setError('');
+          }
+        }}
+      >
+        <SheetContent>
+          <SheetTitle>移除成员「{removing?.username}」？</SheetTitle>
+          <SheetDescription className="text-pretty">
+            将删除该账号及其所有设备与登录会话；其名下若还有其他成员的群聊将自动移交群主，仅其一人的群聊会一并清理。
+          </SheetDescription>
+          {error && (
+            <p role="alert" className="rounded-xl bg-destructive/10 p-3 text-sm text-destructive">
+              {error}
+            </p>
+          )}
+          <div className="grid grid-cols-2 gap-3">
+            <SheetClose asChild>
+              <Button variant="outline" disabled={!!busyId}>
+                取消
+              </Button>
+            </SheetClose>
+            <Button variant="destructive" disabled={!!busyId} onClick={() => void confirmRemove()}>
+              {busyId ? '处理中…' : '确认移除'}
+            </Button>
+          </div>
+        </SheetContent>
+      </Sheet>
+      <Toast message={notice} onClose={() => setNotice('')} />
+    </div>
+  );
+}
+
+export function AdminGroups() {
+  const [groups, setGroups] = useState<AdminGroupInfo[]>();
+  const [summary, setSummary] = useState<{
+    totalGroups: number;
+    totalMessages: number;
+    activeMessages: number;
+    totalStorageBytes: number;
+  }>();
+  const [query, setQuery] = useState('');
+  const [reload, setReload] = useState(0);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const [editing, setEditing] = useState<AdminGroupInfo>();
+  const [deleting, setDeleting] = useState<AdminGroupInfo>();
+  const [busyDelete, setBusyDelete] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    setLoading(true);
+    setError('');
+    api
+      .adminGroups()
+      .then((res) => {
+        if (!active) return;
+        setGroups(res.groups);
+        setSummary(res.summary);
+      })
+      .catch((e) => {
+        if (active) setError(explain(e));
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [reload]);
+
+  const term = query.trim().toLowerCase();
+  const visible = groups?.filter(
+    (g) =>
+      !term ||
+      g.name.toLowerCase().includes(term) ||
+      g.ownerName.toLowerCase().includes(term),
+  );
+
+  async function confirmDelete() {
+    if (!deleting || busyDelete) return;
+    setBusyDelete(true);
+    setError('');
+    try {
+      await api.deleteAdminGroup(deleting.id);
+      setNotice(`已解散群聊「${deleting.name}」`);
+      setDeleting(undefined);
+      setReload((n) => n + 1);
+    } catch (e) {
+      setError(explain(e));
+    } finally {
+      setBusyDelete(false);
+    }
+  }
+
+  return (
+    <div className="grid min-w-0 gap-6">
+      {/* 裸落画布的水平指标带 */}
+      <dl className="grid grid-cols-3 divide-x divide-border/75 border-b border-border/75 pb-4 md:pb-5">
+        <div className="pr-3 md:pr-4">
+          <dt className="text-xs text-muted-foreground">群聊总数</dt>
+          <dd className="mt-1.5 text-[22px] font-medium leading-none tracking-[-0.03em] tabular-nums md:text-[28px]">
+            {summary ? summary.totalGroups : '—'}
+          </dd>
+        </div>
+        <div className="px-3 md:px-5">
+          <dt className="text-xs text-muted-foreground">群消息</dt>
+          <dd className="mt-1.5 flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
+            <span className="text-[22px] font-medium leading-none tracking-[-0.03em] tabular-nums md:text-[28px]">
+              {summary ? summary.totalMessages : '—'}
+            </span>
+            {summary && (
+              <span className="text-[11px] text-muted-foreground md:text-xs">
+                有效 {summary.activeMessages}
+              </span>
+            )}
+          </dd>
+        </div>
+        <div className="pl-3 md:pl-5">
+          <dt className="text-xs text-muted-foreground">附件空间</dt>
+          <dd className="mt-1.5 text-[20px] font-medium leading-none tracking-[-0.03em] tabular-nums md:text-[28px]">
+            {summary ? formatBytes(summary.totalStorageBytes) : '—'}
+          </dd>
+        </div>
+      </dl>
+
+      {/* 工具栏 */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex min-w-48 flex-1 items-center gap-2 rounded-xl bg-muted/75 px-3 text-muted-foreground focus-within:bg-background focus-within:ring-2 focus-within:ring-primary/18 sm:max-w-xs">
+          <Search size={15} />
+          <input
+            type="text"
+            aria-label="搜索群聊"
+            placeholder="搜索群名或群主…"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            className="h-9 min-w-0 flex-1 bg-transparent text-sm text-foreground outline-none placeholder:text-muted-foreground/75"
+          />
+          {query && (
+            <button
+              type="button"
+              aria-label="清除搜索"
+              onClick={() => setQuery('')}
+              className="grid size-6 place-items-center rounded-full hover:bg-muted"
+            >
+              <X size={13} />
+            </button>
+          )}
+        </div>
+        <Button
+          variant="ghost"
+          aria-label="刷新群聊列表"
+          className="size-8.5 min-h-0 min-w-0 rounded-full p-0 text-muted-foreground"
+          disabled={loading}
+          onClick={() => setReload((n) => n + 1)}
+        >
+          <RefreshCw size={15} className={loading ? 'animate-spin' : undefined} />
+        </Button>
+      </div>
+
+      {error && !deleting && (
+        <p role="alert" className="rounded-xl bg-destructive/10 p-3 text-sm text-destructive">
+          {error}
+          {!groups && (
+            <Button variant="link" onClick={() => setReload((n) => n + 1)}>
+              重试
+            </Button>
+          )}
+        </p>
+      )}
+      {!groups && !error && (
+        <div className="space-y-2.5">
+          <Skeleton className="h-12 rounded-xl" />
+          <Skeleton className="h-12 rounded-xl" />
+        </div>
+      )}
+      {visible && visible.length === 0 && (
+        <p role="status" className="py-12 text-center text-sm text-muted-foreground">
+          {term ? '没有匹配的群聊' : '服务器暂时没有群聊'}
+        </p>
+      )}
+      {visible && visible.length > 0 && (
+        <>
+          {/* 手机端重排群聊列表（完整展示清空策略与操作按钮，零横向滚动） */}
+          <ul className="divide-y divide-border/70 border-y border-border/80 md:hidden">
+            {visible.map((g) => (
+              <li key={g.id} className="space-y-3 py-4">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="flex min-w-0 items-center gap-2.5">
+                    <EntityAvatar seed={g.id} name={g.name} group size="sm" />
+                    <div className="min-w-0">
+                      <p className="truncate text-sm font-medium">{g.name}</p>
+                      <p className="truncate text-xs text-muted-foreground">群主：{g.ownerName}</p>
+                    </div>
+                  </div>
+                  {g.autoClearDays ? (
+                    <span className="inline-flex shrink-0 items-center gap-1 rounded-md bg-accent px-2 py-0.5 text-[11.5px] font-medium text-accent-foreground">
+                      <Clock size={11} />
+                      {autoClearLabel(g.autoClearDays)}
+                    </span>
+                  ) : (
+                    <span className="shrink-0 text-xs text-muted-foreground">不自动清空</span>
+                  )}
+                </div>
+                <div className="grid grid-cols-3 gap-2 rounded-xl bg-surface/80 px-3 py-2 text-xs tabular-nums">
+                  <div>
+                    <span className="block text-[11px] text-muted-foreground">成员</span>
+                    <span className="font-medium text-foreground">{g.memberCount} 人</span>
+                  </div>
+                  <div>
+                    <span className="block text-[11px] text-muted-foreground">有效/总消息</span>
+                    <span className="font-medium text-foreground">
+                      {g.activeMessageCount} / {g.messageCount}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="block text-[11px] text-muted-foreground">占用空间</span>
+                    <span className="font-medium text-foreground">
+                      {formatBytes(g.storageBytes)}
+                    </span>
+                  </div>
+                </div>
+                <div className="flex items-center gap-2">
+                  <Button
+                    variant="outline"
+                    className="h-10 flex-1 rounded-xl text-xs"
+                    onClick={() => setEditing(g)}
+                  >
+                    <Clock size={14} />
+                    定时清空设置
+                  </Button>
+                  <Button
+                    variant="outline"
+                    aria-label={`解散群聊 ${g.name}`}
+                    className="h-10 rounded-xl border-destructive/35 px-3.5 text-xs text-destructive hover:bg-destructive/10"
+                    onClick={() => {
+                      setError('');
+                      setDeleting(g);
+                    }}
+                  >
+                    <Trash2 size={14} />
+                    解散
+                  </Button>
+                </div>
+              </li>
+            ))}
+          </ul>
+
+          {/* 桌面端完整数据表（保持原样） */}
+          <div className="hidden overflow-x-auto border-y border-border/80 md:block">
+            <table className="w-full min-w-[46rem] text-left text-sm text-foreground">
+            <thead className="border-b border-border/75 text-xs text-muted-foreground">
+              <tr className="whitespace-nowrap">
+                <th className="py-2.5 pr-3 font-medium">群聊</th>
+                <th className="px-3 py-2.5 text-right font-medium">成员</th>
+                <th className="px-3 py-2.5 text-right font-medium">消息</th>
+                <th className="px-3 py-2.5 text-right font-medium">占用空间</th>
+                <th className="px-3 py-2.5 font-medium">清空策略</th>
+                <th className="px-3 py-2.5 font-medium">最近消息</th>
+                <th className="py-2.5 pl-3 text-right font-medium">操作</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-border/60">
+              {visible.map((g) => (
+                <tr key={g.id} className="align-middle transition-colors hover:bg-surface/65">
+                  <td className="max-w-[13rem] py-3 pr-3">
+                    <div className="flex items-center gap-2.5">
+                      <EntityAvatar seed={g.id} name={g.name} group size="xs" />
+                      <div className="min-w-0">
+                        <p className="truncate font-medium" title={g.name}>
+                          {g.name}
+                        </p>
+                        <p className="truncate text-xs text-muted-foreground">
+                          群主：{g.ownerName}
+                        </p>
+                      </div>
+                    </div>
+                  </td>
+                  <td className="px-3 py-3 text-right whitespace-nowrap tabular-nums">
+                    {g.memberCount}
+                  </td>
+                  <td className="px-3 py-3 text-right whitespace-nowrap tabular-nums">
+                    <span className="font-medium">{g.activeMessageCount}</span>
+                    <span className="text-muted-foreground"> / {g.messageCount}</span>
+                  </td>
+                  <td className="px-3 py-3 text-right whitespace-nowrap tabular-nums">
+                    <span className="block font-medium">{formatBytes(g.storageBytes)}</span>
+                    <span className="block text-[11px] text-muted-foreground">
+                      {g.attachmentCount} 个附件
+                    </span>
+                  </td>
+                  <td className="px-3 py-3 text-xs whitespace-nowrap">
+                    {g.autoClearDays ? (
+                      <span className="inline-flex items-center gap-1 rounded-md bg-accent px-2 py-0.5 font-medium text-accent-foreground">
+                        <Clock size={11} />
+                        {autoClearLabel(g.autoClearDays)}
+                      </span>
+                    ) : (
+                      <span className="text-muted-foreground">不自动清空</span>
+                    )}
+                  </td>
+                  <td className="px-3 py-3 text-xs whitespace-nowrap text-muted-foreground">
+                    {g.lastMessageAt ? formatDateTime(g.lastMessageAt) : '暂无消息'}
+                  </td>
+                  <td className="py-3 pl-3 text-right whitespace-nowrap">
+                    <div className="inline-flex items-center justify-end gap-1">
+                      <Button
+                        variant="outline"
+                        className="h-8 min-h-0 rounded-lg px-2.5 text-xs whitespace-nowrap"
+                        onClick={() => setEditing(g)}
+                      >
+                        <Clock size={13} />
+                        定时清空
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        aria-label={`解散群聊 ${g.name}`}
+                        title={`解散群聊 ${g.name}`}
+                        className="size-8 min-h-0 min-w-0 rounded-lg p-0 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                        onClick={() => {
+                          setError('');
+                          setDeleting(g);
+                        }}
+                      >
+                        <Trash2 size={14.5} />
+                      </Button>
+                    </div>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          </div>
+        </>
+      )}
+
+      {editing && (
+        <GroupAutoClearPanel
+          groupName={editing.name}
+          currentDays={editing.autoClearDays}
+          close={() => setEditing(undefined)}
+          onSave={async (autoClearDays, applyToExisting) => {
+            await api.updateAdminGroup(editing.id, { autoClearDays, applyToExisting });
+            setNotice(
+              `已更新「${editing.name}」的清空策略：${autoClearLabel(autoClearDays)}${applyToExisting ? '（已同步清理超期历史）' : ''}`,
+            );
+            setReload((n) => n + 1);
+          }}
+        />
+      )}
+
+      <Sheet
+        open={!!deleting}
+        onOpenChange={(open) => {
+          if (!open && !busyDelete) {
+            setDeleting(undefined);
+            setError('');
+          }
+        }}
+      >
+        <SheetContent>
+          <SheetTitle>解散群聊「{deleting?.name}」？</SheetTitle>
+          <SheetDescription className="text-pretty">
+            解散后将永久删除该群的所有消息记录与服务器附件，所有成员将立即退出该群。
+          </SheetDescription>
+          {error && (
+            <p role="alert" className="rounded-xl bg-destructive/10 p-3 text-sm text-destructive">
+              {error}
+            </p>
+          )}
+          <div className="grid grid-cols-2 gap-3">
+            <SheetClose asChild>
+              <Button variant="outline" disabled={busyDelete}>
+                取消
+              </Button>
+            </SheetClose>
+            <Button variant="destructive" disabled={busyDelete} onClick={() => void confirmDelete()}>
+              {busyDelete ? '处理中…' : '确认解散'}
+            </Button>
+          </div>
+        </SheetContent>
+      </Sheet>
+      <Toast message={notice} onClose={() => setNotice('')} />
+    </div>
   );
 }

@@ -1,23 +1,35 @@
 import { useEffect, useState } from 'react';
 import {
+  HardDrive,
+  Laptop,
+  LayoutDashboard,
   LogOut,
+  MessagesSquare,
+  Monitor,
   MonitorSmartphone,
+  Moon,
   RefreshCw,
-  Timer,
+  SlidersHorizontal,
+  Sun,
+  Ticket,
   Trash2,
   UserRound,
-  Ticket,
-  LayoutDashboard,
-  HardDrive,
-  SlidersHorizontal,
+  Users,
 } from 'lucide-react';
 import { api, signOut, type Session, type Device } from '@/lib/device';
 import { explain, formatDateTime, retentionOptions, policyFromValue } from '@/lib/account';
-import { AdminFiles, AdminOverview, AdminSystemSettings } from './admin';
+import { useTheme, type ThemeMode } from '@/lib/theme';
+import { cn } from '@/lib/utils';
+import {
+  AdminFiles,
+  AdminGroups,
+  AdminOverview,
+  AdminSystemSettings,
+  AdminUsers,
+} from './admin';
 import { Invites } from './invites';
-import { Avatar, AvatarFallback } from './ui/avatar';
 import { Button } from './ui/button';
-import { Card, CardContent } from './ui/card';
+import { EntityAvatar } from './ui/entity-avatar';
 import { Label } from './ui/label';
 import { Sheet, SheetContent, SheetTitle, SheetDescription, SheetClose } from './ui/sheet';
 import { Skeleton } from './ui/skeleton';
@@ -33,19 +45,26 @@ export function Settings({
   onTitleChange?: (title: string) => void;
 }) {
   const { user, storage, deviceId } = session;
+  const { mode, setMode } = useTheme();
   const [section, setSection] = useState(user.role === 'admin' ? 'overview' : 'account');
-  const sections = [
+
+  const userSections = [
     { id: 'account', label: '账号与偏好', Icon: UserRound },
     { id: 'devices', label: '我的设备', Icon: MonitorSmartphone },
-    ...(user.role === 'admin'
+  ];
+  const adminSections =
+    user.role === 'admin'
       ? [
           { id: 'overview', label: '管理概览', Icon: LayoutDashboard },
+          { id: 'users', label: '成员管理', Icon: Users },
+          { id: 'groups', label: '群聊管理', Icon: MessagesSquare },
           { id: 'system', label: '系统设置', Icon: SlidersHorizontal },
           { id: 'files', label: '服务器文件', Icon: HardDrive },
           { id: 'invites', label: '注册与邀请', Icon: Ticket },
         ]
-      : []),
-  ];
+      : [];
+  const allSections = [...userSections, ...adminSections];
+
   const [devices, setDevices] = useState<Device[]>(),
     [preference, setPreference] = useState(0);
   const [error, setError] = useState(''),
@@ -56,6 +75,7 @@ export function Settings({
     [overviewReload, setOverviewReload] = useState(0);
   const logout = action === 'logout',
     local = logout || action?.id === deviceId;
+
   useEffect(() => {
     let active = true;
     setError('');
@@ -73,6 +93,7 @@ export function Settings({
       active = false;
     };
   }, [reload, storage]);
+
   async function change(value: string) {
     setBusy(true);
     setError('');
@@ -86,6 +107,7 @@ export function Settings({
       setBusy(false);
     }
   }
+
   async function confirm() {
     if (!action || busy) return;
     setBusy(true);
@@ -106,38 +128,77 @@ export function Settings({
       setBusy(false);
     }
   }
+
+  const themeOptions: { value: ThemeMode; label: string; Icon: typeof Sun }[] = [
+    { value: 'system', label: '跟随系统', Icon: Monitor },
+    { value: 'light', label: '浅色', Icon: Sun },
+    { value: 'dark', label: '深色', Icon: Moon },
+  ];
+
+  function renderNavItem({ id, label, Icon }: { id: string; label: string; Icon: typeof Sun }) {
+    const active = section === id;
+    return (
+      <button
+        key={id}
+        type="button"
+        aria-current={active ? 'page' : undefined}
+        className={cn(
+          'relative flex h-9.5 shrink-0 items-center gap-2.5 rounded-xl px-3 text-[13.5px] transition-colors',
+          active
+            ? 'bg-[var(--chat-active)] font-medium text-[var(--chat-active-fg)] md:before:absolute md:before:top-2 md:before:bottom-2 md:before:left-0 md:before:w-[2.5px] md:before:rounded-r-full md:before:bg-primary'
+            : 'font-normal text-muted-foreground hover:bg-[var(--chat-hover)] hover:text-foreground',
+        )}
+        onClick={() => setSection(id)}
+      >
+        <Icon size={16} className={active ? 'text-primary' : 'text-muted-foreground/85'} />
+        {label}
+      </button>
+    );
+  }
+
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-background md:flex-row">
-      <div className="shrink-0 border-b border-border/70 bg-background md:w-[264px] md:border-r md:border-b-0">
-        <h1 className="px-5 pt-5 pb-3 text-[17px] font-semibold">设置</h1>
-        <nav aria-label="设置分类" className="flex gap-1 overflow-x-auto p-2 md:flex-col">
-          {sections.map(({ id, label, Icon }) => (
-            <Button
-              key={id}
-              variant="ghost"
-              aria-current={section === id ? 'page' : undefined}
-              className={`shrink-0 justify-start gap-2 transition-colors ${section === id ? 'bg-accent text-primary hover:bg-accent' : 'text-muted-foreground hover:bg-muted/70'}`}
-              onClick={() => setSection(id)}
-            >
-              <Icon />
-              {label}
-            </Button>
-          ))}
+      {/* 左侧微暖极淡目录栏（移动端折叠为单行横向标签栏，不重复头像） */}
+      <aside className="shrink-0 border-b border-border/80 bg-surface md:w-[252px] md:border-r md:border-b-0">
+        <div className="hidden items-center gap-3 px-4 pt-4 pb-3 md:flex md:px-5 md:pt-5">
+          <EntityAvatar seed={user.id} name={user.username} size="sm" />
+          <div className="min-w-0">
+            <h1 className="truncate text-[15px] font-semibold leading-tight">{user.username}</h1>
+            <p className="mt-0.5 text-xs text-muted-foreground">
+              {user.role === 'admin' ? '系统管理员' : '普通成员'}
+            </p>
+          </div>
+        </div>
+        <nav
+          aria-label="设置分类"
+          className="no-scrollbar flex gap-1 overflow-x-auto px-3 py-2 md:flex-col md:px-3 md:pt-0 md:pb-4"
+        >
+          {userSections.map(renderNavItem)}
+          {adminSections.length > 0 && (
+            <>
+              <div className="hidden px-3 pt-4 pb-1.5 text-[11px] font-medium tracking-[0.06em] text-muted-foreground/75 uppercase md:block">
+                系统管理
+              </div>
+              {adminSections.map(renderNavItem)}
+            </>
+          )}
         </nav>
-      </div>
+      </aside>
+
+      {/* 右侧通透主画布（去多白卡堆叠，靠留白与细线分层） */}
       <div key={section} className="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain">
-        <div className="mx-auto grid max-w-4xl gap-5 p-4 pb-28 [overflow-wrap:anywhere] md:p-8">
-          <div className="flex items-center justify-between gap-3">
-            <h2 className="text-xl font-semibold">
-              {sections.find(({ id }) => id === section)?.label}
+        <div className="mx-auto grid max-w-5xl gap-5 p-4 pb-24 [overflow-wrap:anywhere] md:gap-6 md:px-10 md:py-8 md:pb-28">
+          <header className="flex items-center justify-between gap-3 border-b border-border/75 pb-3.5 md:pb-4">
+            <h2 className="text-[20px] font-semibold tracking-[-0.025em] md:text-[22px]">
+              {allSections.find(({ id }) => id === section)?.label}
             </h2>
             {section === 'overview' && user.role === 'admin' && (
               <Button
                 variant="outline"
-                className="shrink-0 px-3"
+                className="h-8.5 min-h-0 shrink-0 rounded-xl px-3 text-xs"
                 onClick={() => setOverviewReload((n) => n + 1)}
               >
-                <RefreshCw />
+                <RefreshCw size={13.5} />
                 刷新
               </Button>
             )}
@@ -145,43 +206,86 @@ export function Settings({
               <Button
                 variant="ghost"
                 aria-label="刷新设备"
-                className="shrink-0 px-2 text-muted-foreground"
+                className="size-8.5 min-h-0 min-w-0 shrink-0 rounded-full p-0 text-muted-foreground"
                 disabled={busy}
                 onClick={() => setReload((n) => n + 1)}
               >
-                <RefreshCw />
+                <RefreshCw size={16} />
               </Button>
             )}
-          </div>
+          </header>
+
           {section === 'account' && (
-            <div className="grid min-w-0 gap-5">
+            <div className="max-w-2xl divide-y divide-border/75">
               {error && !action && (
-                <p role="alert" className="text-sm text-destructive">
+                <p role="alert" className="mb-4 rounded-xl bg-destructive/10 p-3 text-sm text-destructive">
                   {error}
                 </p>
               )}
-              <Card className="flex items-center gap-4 border-0 bg-muted/45 p-5 shadow-none">
-                <Avatar className="bg-primary text-lg font-medium text-primary-foreground">
-                  <AvatarFallback>{user.username[0]?.toUpperCase()}</AvatarFallback>
-                </Avatar>
-                <div className="min-w-0">
-                  <h2 className="font-semibold">{user.username}</h2>
-                  <p className="text-sm text-muted-foreground">
-                    {user.role === 'admin' ? '管理员' : '成员'}
+
+              {/* 个人资料行 */}
+              <div className="flex items-center gap-4 pb-6">
+                <EntityAvatar seed={user.id} name={user.username} size="lg" />
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="text-base font-semibold">{user.username}</h3>
+                    {user.role === 'admin' && (
+                      <span className="rounded-md bg-accent px-2 py-0.5 text-[11.5px] font-medium text-accent-foreground">
+                        管理员
+                      </span>
+                    )}
+                  </div>
+                  <p className="mt-0.5 text-sm text-muted-foreground">
+                    {user.role === 'admin' ? '系统管理员账号' : '普通成员账号'}
                   </p>
                 </div>
-              </Card>
-              <Card className="space-y-3 p-5">
-                <Label
-                  htmlFor="retention"
-                  className="flex items-center gap-2 text-base font-semibold"
-                >
-                  <Timer size={19} />
-                  默认消息保留时间
-                </Label>
+              </div>
+
+              {/* 外观主题分段控件（嵌套同心圆角） */}
+              <div className="grid gap-3 py-6 sm:grid-cols-[1fr_auto] sm:items-center">
+                <div>
+                  <h3 className="text-sm font-medium">外观主题</h3>
+                  <p className="mt-0.5 text-xs text-muted-foreground">
+                    选择浅色、深色或自动跟随系统外观。
+                  </p>
+                </div>
+                <div className="inline-grid grid-cols-3 gap-1 rounded-xl bg-muted/85 p-1">
+                  {themeOptions.map(({ value, label, Icon }) => {
+                    const active = mode === value;
+                    return (
+                      <button
+                        key={value}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => setMode(value)}
+                        className={cn(
+                          'inline-flex h-8.5 items-center justify-center gap-1.5 rounded-[8px] px-3 text-xs font-medium transition-all',
+                          active
+                            ? 'bg-background text-foreground shadow-xs'
+                            : 'text-muted-foreground hover:text-foreground',
+                        )}
+                      >
+                        <Icon size={14} />
+                        <span>{label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* 默认消息保留时间 */}
+              <div className="grid gap-3 py-6 sm:grid-cols-[1fr_14rem] sm:items-center">
+                <div>
+                  <Label htmlFor="retention" className="text-sm font-medium">
+                    默认消息保留时间
+                  </Label>
+                  <p className="mt-0.5 text-xs text-muted-foreground">
+                    仅作用于本机此后发送的新消息。
+                  </p>
+                </div>
                 <select
                   id="retention"
-                  className="h-12 w-full rounded-lg border border-input bg-card px-3"
+                  className="h-10 w-full rounded-xl border border-transparent bg-muted/75 px-3 text-sm transition-colors hover:bg-muted focus-visible:border-primary/60 focus-visible:bg-background focus-visible:ring-2 focus-visible:ring-primary/14 focus-visible:outline-none"
                   disabled={busy || !devices}
                   value={preference}
                   onChange={(e) => void change(e.target.value)}
@@ -192,62 +296,97 @@ export function Settings({
                     </option>
                   ))}
                 </select>
-                <p className="text-sm text-muted-foreground">仅用于本机发送的新消息。</p>
-              </Card>
+              </div>
+
+              {/* 退出登录 */}
+              <div className="flex flex-wrap items-center justify-between gap-4 pt-6">
+                <div>
+                  <h3 className="text-sm font-medium text-destructive">退出登录并清除本机数据</h3>
+                  <p className="mt-0.5 text-xs text-muted-foreground">
+                    清除本机状态与本地消息副本后，重新登录无法恢复本机历史。
+                  </p>
+                </div>
+                <Button
+                  disabled={busy}
+                  variant="outline"
+                  className="h-9 min-h-0 rounded-xl border-destructive/35 px-3.5 text-xs text-destructive hover:bg-destructive/10"
+                  onClick={() => {
+                    setError('');
+                    setAction('logout');
+                  }}
+                >
+                  <LogOut size={14} />
+                  退出登录
+                </Button>
+              </div>
             </div>
           )}
+
           {section === 'devices' && (
-            <Card>
-              <CardContent className="pt-2 pb-2">
-                {!devices && !error && <Skeleton className="mb-4 h-20" />}
-                {error && !action && (
-                  <p className="py-3 text-sm text-destructive" role="alert">
-                    {error}
-                  </p>
-                )}
-                {devices?.length === 0 && (
-                  <p className="py-6 text-center text-sm text-muted-foreground">
-                    没有已注册设备，请刷新页面。
-                  </p>
-                )}
-                <ul className="divide-y">
-                  {devices?.map((device) => (
-                    <li key={device.id} className="flex items-center gap-2 py-4">
-                      <div className="min-w-0 flex-1 space-y-1.5">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="font-medium">{device.name}</span>
-                          {device.id === deviceId && (
-                            <span className="text-xs text-muted-foreground">本机</span>
-                          )}
+            <div className="max-w-3xl">
+              {!devices && !error && (
+                <div className="space-y-3">
+                  <Skeleton className="h-16 rounded-xl" />
+                  <Skeleton className="h-16 rounded-xl" />
+                </div>
+              )}
+              {error && !action && (
+                <p className="mb-3 rounded-xl bg-destructive/10 p-3 text-sm text-destructive" role="alert">
+                  {error}
+                </p>
+              )}
+              {devices?.length === 0 && (
+                <p className="py-10 text-center text-sm text-muted-foreground">
+                  没有已注册设备，请刷新页面。
+                </p>
+              )}
+              {devices && devices.length > 0 && (
+                <ul className="divide-y divide-border/75">
+                  {devices.map((device) => {
+                    const isCurrent = device.id === deviceId;
+                    return (
+                      <li key={device.id} className="flex items-center gap-3.5 py-4 first:pt-0">
+                        <span className="grid size-9 shrink-0 place-items-center rounded-xl bg-muted text-muted-foreground">
+                          <Laptop size={17} />
+                        </span>
+                        <div className="min-w-0 flex-1 space-y-0.5">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-sm font-medium">{device.name}</span>
+                            {isCurrent && (
+                              <span className="inline-flex items-center gap-1 text-xs text-success">
+                                <span className="size-1.5 rounded-full bg-success" />
+                                当前本机
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-xs text-muted-foreground">
+                            创建于 {formatDateTime(device.createdAt)} · 公钥{' '}
+                            <code className="font-mono text-[11.5px] text-foreground/80">
+                              {device.identityKey.slice(0, 8)}…{device.identityKey.slice(-7, -1)}
+                            </code>
+                          </p>
                         </div>
-                        <p className="text-sm text-muted-foreground">
-                          创建于 {formatDateTime(device.createdAt)}
-                        </p>
-                        <p className="text-xs text-muted-foreground">
-                          公钥{' '}
-                          <code>
-                            {device.identityKey.slice(0, 8)}…{device.identityKey.slice(-7, -1)}
-                          </code>
-                        </p>
-                      </div>
-                      <Button
-                        disabled={busy}
-                        variant="ghost"
-                        className="shrink-0 px-0 text-destructive"
-                        aria-label={`移除 ${device.name}`}
-                        onClick={() => {
-                          setError('');
-                          setAction(device);
-                        }}
-                      >
-                        <Trash2 />
-                      </Button>
-                    </li>
-                  ))}
+                        <Button
+                          disabled={busy}
+                          variant="ghost"
+                          className="size-8.5 min-h-0 min-w-0 shrink-0 rounded-full p-0 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                          aria-label={`移除 ${device.name}`}
+                          title={`移除 ${device.name}`}
+                          onClick={() => {
+                            setError('');
+                            setAction(device);
+                          }}
+                        >
+                          <Trash2 size={16} />
+                        </Button>
+                      </li>
+                    );
+                  })}
                 </ul>
-              </CardContent>
-            </Card>
+              )}
+            </div>
           )}
+
           {section === 'overview' && user.role === 'admin' && (
             <AdminOverview
               reloadKey={overviewReload}
@@ -255,27 +394,16 @@ export function Settings({
               onShowFiles={() => setSection('files')}
             />
           )}
+          {section === 'users' && user.role === 'admin' && <AdminUsers selfId={user.id} />}
+          {section === 'groups' && user.role === 'admin' && <AdminGroups />}
           {section === 'system' && user.role === 'admin' && (
             <AdminSystemSettings onTitleChange={onTitleChange} />
           )}
           {section === 'files' && user.role === 'admin' && <AdminFiles />}
           {section === 'invites' && user.role === 'admin' && <Invites />}
-          {section === 'account' && (
-            <Button
-              disabled={busy}
-              variant="outline"
-              className="text-destructive"
-              onClick={() => {
-                setError('');
-                setAction('logout');
-              }}
-            >
-              <LogOut />
-              退出登录
-            </Button>
-          )}
         </div>
       </div>
+
       <Sheet
         open={!!action}
         onOpenChange={(open) => {
@@ -295,7 +423,7 @@ export function Settings({
                 : `「${action?.name}」将无法再以此设备身份接收新消息。`}
           </SheetDescription>
           {error && (
-            <p role="alert" className="text-sm text-destructive">
+            <p role="alert" className="rounded-xl bg-destructive/10 p-3 text-sm text-destructive">
               {error}
             </p>
           )}

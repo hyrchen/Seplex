@@ -8,6 +8,7 @@ import {
   postGroupSessionKeysRequestSchema,
   createGroupMessageRequestSchema,
   historyQuerySchema,
+  markReadRequestSchema,
   type BurnPolicy,
   type RetentionPolicy,
   type GroupDetail,
@@ -85,7 +86,9 @@ export function registerGroups<User extends { id: string }>(
   );
   function detail(id: string): GroupDetail {
     const group = db
-      .prepare('SELECT id,name,owner_id AS ownerId,created_at AS createdAt FROM groups WHERE id=?')
+      .prepare(
+        'SELECT id,name,owner_id AS ownerId,auto_clear_days AS autoClearDays,created_at AS createdAt FROM groups WHERE id=?',
+      )
       .get(id) as Omit<GroupDetail, 'members'>;
     const rows = db
       .prepare(
@@ -129,13 +132,17 @@ export function registerGroups<User extends { id: string }>(
   }
   app.post(root, async (req, reply) => {
     const owner = requireUser(req).id;
-    const { name, memberIds = [] } = parseBody(createGroupRequestSchema, req.body);
+    const {
+      name,
+      memberIds = [],
+      autoClearDays = null,
+    } = parseBody(createGroupRequestSchema, req.body);
     const id = randomUUID(),
       time = iso(nowMs());
     db.transaction(() => {
       db.prepare(
-        'INSERT INTO groups(id,name,owner_id,created_at,updated_at) VALUES (?,?,?,?,?)',
-      ).run(id, name, owner, time, time);
+        'INSERT INTO groups(id,name,owner_id,auto_clear_days,created_at,updated_at) VALUES (?,?,?,?,?,?)',
+      ).run(id, name, owner, autoClearDays, time, time);
       addMembers(id, owner, [owner, ...memberIds], time);
     })();
     reply.code(201);
@@ -147,7 +154,7 @@ export function registerGroups<User extends { id: string }>(
     return {
       groups: db
         .prepare(
-          `SELECT g.id,g.name,g.owner_id AS ownerId,g.created_at AS createdAt,
+          `SELECT g.id,g.name,g.owner_id AS ownerId,g.auto_clear_days AS autoClearDays,g.created_at AS createdAt,
       (SELECT count(*) FROM group_members WHERE group_id=g.id) AS memberCount,
       (SELECT max(created_at) FROM group_messages WHERE group_id=g.id) AS lastMessageAt
       FROM groups g JOIN group_members gm ON gm.group_id=g.id WHERE gm.user_id=?
@@ -162,12 +169,45 @@ export function registerGroups<User extends { id: string }>(
   });
   app.patch<GroupRoute>(groupPath, async (req) => {
     member(req, true);
-    const { name } = parseBody(updateGroupRequestSchema, req.body);
-    db.prepare('UPDATE groups SET name=?,updated_at=? WHERE id=?').run(
-      name,
-      iso(nowMs()),
-      req.params.id,
-    );
+    const { name, autoClearDays, applyToExisting } = parseBody(updateGroupRequestSchema, req.body);
+    const time = iso(nowMs());
+    db.transaction(() => {
+      if (name !== undefined) {
+        db.prepare('UPDATE groups SET name=?,updated_at=? WHERE id=?').run(
+          name,
+          time,
+          req.params.id,
+        );
+      }
+      if (autoClearDays !== undefined) {
+        db.prepare('UPDATE groups SET auto_clear_days=?,updated_at=? WHERE id=?').run(
+          autoClearDays,
+          time,
+          req.params.id,
+        );
+        if (applyToExisting && autoClearDays !== null) {
+          const ttlMs = autoClearDays * 86_400_000;
+          const existingRows = db
+            .prepare(
+              `SELECT id,created_at,expires_at FROM group_messages WHERE group_id=? AND status IN ('active','viewed')`,
+            )
+            .all(req.params.id) as Array<{
+            id: string;
+            created_at: string;
+            expires_at: string | null;
+          }>;
+          const updateExp = db.prepare('UPDATE group_messages SET expires_at=? WHERE id=?');
+          for (const row of existingRows) {
+            const candidate = Date.parse(row.created_at) + ttlMs;
+            const current = row.expires_at ? Date.parse(row.expires_at) : Infinity;
+            if (candidate < current) updateExp.run(iso(candidate), row.id);
+          }
+        }
+      }
+    })();
+    if (applyToExisting && autoClearDays !== null && autoClearDays !== undefined) {
+      sweepExpired();
+    }
     return updated(req.params.id);
   });
   app.post<GroupRoute>(groupPath + '/members', async (req) => {
@@ -320,7 +360,11 @@ export function registerGroups<User extends { id: string }>(
   });
 
   const attachment = db.prepare('SELECT 1 FROM attachments WHERE group_message_id=? LIMIT 1');
+  const groupReadCountStmt = db.prepare(
+    'SELECT COUNT(*) FROM group_message_reads WHERE message_id=? AND user_id!=?',
+  );
   function metadata(m: GroupMessageRow): GroupMessageMeta {
+    const others = Number(groupReadCountStmt.pluck().get(m.id, m.sender_id) ?? 0);
     return {
       id: m.id,
       groupId: m.group_id,
@@ -336,6 +380,7 @@ export function registerGroups<User extends { id: string }>(
       destroyedAt: m.destroyed_at,
       recalledAt: m.recalled_at,
       hasAttachments: !m.destroyed_at && !m.recalled_at && Boolean(attachment.get(m.id)),
+      readCount: 1 + others,
     };
   }
   const read = db.prepare('SELECT * FROM group_messages WHERE group_id=? AND id=?');
@@ -347,14 +392,24 @@ export function registerGroups<User extends { id: string }>(
     const { retention, burn } = body;
     const now = nowMs();
     const id = randomUUID();
-    const expiry =
+    const requestedExpiry =
       retention.mode === 'duration'
         ? now + retention.seconds * 1000
         : retention.mode === 'at'
           ? Date.parse(retention.at)
           : null;
-    if (expiry !== null && (!Number.isFinite(expiry) || expiry <= now))
+    if (requestedExpiry !== null && (!Number.isFinite(requestedExpiry) || requestedExpiry <= now))
       throw invalid('指定过期时间必须晚于当前时间');
+    const groupAutoClearDays = db
+      .prepare('SELECT auto_clear_days FROM groups WHERE id=?')
+      .pluck()
+      .get(groupId) as number | null | undefined;
+    const groupExpiry =
+      groupAutoClearDays != null ? now + groupAutoClearDays * 86_400_000 : null;
+    const expiry =
+      requestedExpiry !== null && groupExpiry !== null
+        ? Math.min(requestedExpiry, groupExpiry)
+        : (requestedExpiry ?? groupExpiry);
     db.transaction(() => {
       db.prepare(
         `INSERT INTO group_messages(id,group_id,sender_id,sender_device_id,session_id,ciphertext,created_at,expires_at,
@@ -429,6 +484,42 @@ export function registerGroups<User extends { id: string }>(
       }),
     };
   });
+  app.post<GroupRoute>(groupPath + '/read', async (req) => {
+    const user = member(req);
+    const { messageIds } = parseBody(markReadRequestSchema, req.body);
+    const uniqueIds = [...new Set(messageIds)];
+    const groupId = req.params.id;
+    const nowIso = iso(nowMs());
+    const selectMsg = db.prepare(
+      `SELECT id,sender_id FROM group_messages
+       WHERE id=? AND group_id=? AND sender_id!=? AND burn_mode='off' AND status IN ('active','viewed')`,
+    );
+    const insertRead = db.prepare(
+      'INSERT OR IGNORE INTO group_message_reads(message_id,user_id,read_at) VALUES (?,?,?)',
+    );
+    const updatedItems: Array<{ id: string; messageId: string; readCount: number }> = [];
+    db.transaction(() => {
+      for (const mid of uniqueIds) {
+        const row = selectMsg.get(mid, groupId, user.id) as
+          | { id: string; sender_id: string }
+          | undefined;
+        if (!row) continue;
+        const res = insertRead.run(row.id, user.id, nowIso);
+        if (res.changes > 0) {
+          const others = Number(groupReadCountStmt.pluck().get(row.id, row.sender_id) ?? 0);
+          updatedItems.push({ id: row.id, messageId: row.id, readCount: 1 + others });
+        }
+      }
+    })();
+    if (updatedItems.length > 0) {
+      notify(members(groupId), 'group.message.read', {
+        groupId,
+        readerId: user.id,
+        items: updatedItems,
+      });
+    }
+    return { items: updatedItems };
+  });
   function ids(groupId: string, id: string) {
     return { groupId, id, messageId: id };
   }
@@ -460,6 +551,21 @@ export function registerGroups<User extends { id: string }>(
           revealedAt,
           destroyAt,
         });
+        if (user.id !== m.sender_id) {
+          const readRes = db
+            .prepare(
+              'INSERT OR IGNORE INTO group_message_reads(message_id,user_id,read_at) VALUES (?,?,?)',
+            )
+            .run(m.id, user.id, revealedAt);
+          if (readRes.changes > 0) {
+            const others = Number(groupReadCountStmt.pluck().get(m.id, m.sender_id) ?? 0);
+            notify(members(groupId), 'group.message.read', {
+              groupId,
+              readerId: user.id,
+              items: [{ id: m.id, messageId: m.id, readCount: 1 + others }],
+            });
+          }
+        }
       }
       return { ciphertext: m.ciphertext, sessionId: m.session_id, revealedAt, burn, destroyAt };
     });

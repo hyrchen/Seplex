@@ -28,6 +28,7 @@ export const DEVICE_HEADER = 'x-seplex-device-id';
 // WebSocket 事件名常量
 export const WS_EVENTS = {
   MESSAGE_NEW: 'message.new',
+  MESSAGE_READ: 'message.read',
   MESSAGE_REVEALED: 'message.revealed',
   MESSAGE_DESTROYED: 'message.destroyed',
   MESSAGE_EXPIRED: 'message.expired',
@@ -38,6 +39,7 @@ export const WS_EVENTS = {
   GROUP_UPDATED: 'group.updated',
   GROUP_DELETED: 'group.deleted',
   GROUP_MESSAGE_NEW: 'group.message.new',
+  GROUP_MESSAGE_READ: 'group.message.read',
   GROUP_MESSAGE_REVEALED: 'group.message.revealed',
   GROUP_MESSAGE_DESTROYED: 'group.message.destroyed',
   GROUP_MESSAGE_RECALLED: 'group.message.recalled',
@@ -219,17 +221,49 @@ export const typingRequestSchema = z.object({
 });
 export type TypingRequest = z.infer<typeof typingRequestSchema>;
 
+export const markReadRequestSchema = z.object({
+  messageIds: z.array(z.string().min(1)).min(1).max(200),
+});
+export type MarkReadRequest = z.infer<typeof markReadRequestSchema>;
+
 // 群聊请求 schema
+export const GROUP_AUTO_CLEAR_DAYS_MIN = 1;
+export const GROUP_AUTO_CLEAR_DAYS_MAX = 3650;
+export const groupAutoClearDaysSchema = z
+  .number()
+  .int()
+  .min(GROUP_AUTO_CLEAR_DAYS_MIN)
+  .max(GROUP_AUTO_CLEAR_DAYS_MAX)
+  .nullable();
+
 export const createGroupRequestSchema = z.object({
   name: z.string().trim().min(1).max(64),
   memberIds: z.array(z.string().min(1)).optional(),
+  autoClearDays: groupAutoClearDaysSchema.optional(),
 });
 export type CreateGroupRequest = z.infer<typeof createGroupRequestSchema>;
 
-export const updateGroupRequestSchema = z.object({
-  name: z.string().trim().min(1).max(64),
-});
+export const updateGroupRequestSchema = z
+  .object({
+    name: z.string().trim().min(1).max(64).optional(),
+    autoClearDays: groupAutoClearDaysSchema.optional(),
+    applyToExisting: z.boolean().optional(),
+  })
+  .refine((v) => v.name !== undefined || v.autoClearDays !== undefined, {
+    message: '请至少指定一项群设置',
+  });
 export type UpdateGroupRequest = z.infer<typeof updateGroupRequestSchema>;
+
+export const updateAdminUserRoleRequestSchema = z.object({
+  role: userRoleSchema,
+});
+export type UpdateAdminUserRoleRequest = z.infer<typeof updateAdminUserRoleRequestSchema>;
+
+export const updateAdminGroupRequestSchema = z.object({
+  autoClearDays: groupAutoClearDaysSchema,
+  applyToExisting: z.boolean().optional(),
+});
+export type UpdateAdminGroupRequest = z.infer<typeof updateAdminGroupRequestSchema>;
 
 export const addGroupMembersRequestSchema = z.object({
   userIds: z.array(z.string().min(1)).min(1),
@@ -303,6 +337,7 @@ export interface MessageMeta {
   recalledAt: string | null;
   destroyedAt: string | null;
   hasAttachments: boolean;
+  readCount: number;
 }
 
 export interface MessageListItem extends MessageMeta {
@@ -380,6 +415,42 @@ export interface AdminFilesResponse {
   limit: number;
   offset: number;
 }
+export interface AdminUserInfo {
+  id: string;
+  username: string;
+  role: UserRole;
+  createdAt: string;
+  deviceCount: number;
+  groupCount: number;
+  messageCount: number;
+}
+export interface AdminUsersResponse {
+  users: AdminUserInfo[];
+}
+export interface AdminGroupInfo {
+  id: string;
+  name: string;
+  ownerId: string;
+  ownerName: string;
+  createdAt: string;
+  updatedAt: string;
+  autoClearDays: number | null;
+  memberCount: number;
+  messageCount: number;
+  activeMessageCount: number;
+  attachmentCount: number;
+  storageBytes: number;
+  lastMessageAt: string | null;
+}
+export interface AdminGroupsResponse {
+  groups: AdminGroupInfo[];
+  summary: {
+    totalGroups: number;
+    totalMessages: number;
+    activeMessages: number;
+    totalStorageBytes: number;
+  };
+}
 export type AuthResponse = { user: PublicUser };
 export type UsersResponse = { users: UserWithDevices[] };
 export type InvitesResponse = { invites: InviteInfo[] };
@@ -412,6 +483,7 @@ export interface GroupSummary {
   id: string;
   name: string;
   ownerId: string;
+  autoClearDays: number | null;
   createdAt: string;
   memberCount: number;
   lastMessageAt: string | null;
@@ -429,6 +501,7 @@ export interface GroupDetail {
   id: string;
   name: string;
   ownerId: string;
+  autoClearDays: number | null;
   createdAt: string;
   members: GroupMemberInfo[];
 }
@@ -448,6 +521,7 @@ export interface GroupMessageMeta {
   recalledAt: string | null;
   destroyedAt: string | null;
   hasAttachments: boolean;
+  readCount: number;
 }
 
 export interface GroupMessageListItem extends GroupMessageMeta {
@@ -470,6 +544,11 @@ export type GroupResponse = { group: GroupDetail };
 export type GroupMessagesResponse = { messages: GroupMessageListItem[] };
 export interface WsEventData {
   'message.new': MessageMeta & { recipientDeviceIds: string[] };
+  'message.read': {
+    peerId: string;
+    readerId: string;
+    items: Array<{ id: string; messageId: string; readCount: number }>;
+  };
   'message.revealed': { id: string; messageId: string; recipientId: string; revealedAt: string };
   'message.destroyed': { id: string; messageId: string; destroyedAt: string };
   'message.recalled': { id: string; messageId: string; recalledAt: string };
@@ -490,6 +569,11 @@ export interface WsEventData {
   };
   'group.deleted': { groupId: string; id: string };
   'group.message.new': GroupMessageMeta;
+  'group.message.read': {
+    groupId: string;
+    readerId: string;
+    items: Array<{ id: string; messageId: string; readCount: number }>;
+  };
   'group.message.revealed': {
     groupId: string;
     id: string;

@@ -1,63 +1,221 @@
 @import 'tailwindcss';
 
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
+
 :root {
-  color-scheme: light dark;
-  --background: #f4f6fa;
-  --foreground: #15213a;
-  --card: #fff;
-  --primary: #1d55d6;
-  --primary-foreground: #fff;
-  --muted: #e9eef6;
-  --muted-foreground: #5d6b80;
-  --accent: #e4edff;
-  --destructive: #b42438;
-  --border: #e1e7f0;
-  --input: #aebbd0;
-  --radius: 0.75rem;
+  color-scheme: light;
+  /* 温暖陶瓷白 + 靛钴蓝克制工作台设计系统 */
+  --background: #ffffff;
+  --foreground: #14171f;
+  --card: #ffffff;
+  --surface: #f7f6f3;
+  --surface-elevated: #ffffff;
+  --rail: #f3f2ee;
+  --primary: #2558d4;
+  --primary-hover: #1e49b5;
+  --primary-foreground: #ffffff;
+  --muted: #f1f0ec;
+  --muted-foreground: #686d76;
+  --accent: #edf2fc;
+  --accent-foreground: #1e49b5;
+  --destructive: #c93636;
+  --destructive-foreground: #ffffff;
+  --success: #168a52;
+  --warning: #b97510;
+  --border: #e6e4de;
+  --input: #d7d5ce;
+  --radius: 0.875rem;
+
+  /* 聊天画布与气泡（暖陶画布 + 深邃靛钴发件气泡 / 纯白微影收件气泡） */
+  --chat-canvas: #f2f0eb;
+  --chat-canvas-accent: rgba(37, 88, 212, 0.045);
+  --chat-canvas-dot: rgba(20, 23, 31, 0.055);
+  --bubble-in: #ffffff;
+  --bubble-in-text: #14171f;
+  --bubble-in-meta: #7b8089;
+  --bubble-out: #2558d4;
+  --bubble-out-text: #ffffff;
+  --bubble-out-meta: rgba(255, 255, 255, 0.72);
+  --bubble-system: rgba(20, 23, 31, 0.075);
+  --bubble-system-text: #4c525c;
+
+  /* 克制微明度选中面块（告别高饱和大蓝条） */
+  --chat-active: #eaeff9;
+  --chat-active-fg: #14171f;
+  --chat-active-sub: #4c5d82;
+  --chat-hover: rgba(20, 23, 31, 0.045);
+  --glass-bg: rgba(255, 255, 255, 0.84);
+
+  /* 双层带微冷色相阴影（仅用于浮层、输入岛与弹窗） */
+  --shadow-float:
+    0 1px 2px rgba(20, 23, 31, 0.05),
+    0 8px 24px -6px rgba(20, 28, 46, 0.1);
+  --shadow-dialog:
+    0 2px 6px rgba(20, 23, 31, 0.06),
+    0 24px 48px -12px rgba(18, 24, 42, 0.18);
 }
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  /* 曜石暗灰 + 柔光靛紫工作台设计系统 */
+  --background: #16171a;
+  --foreground: #f2f3f5;
+  --card: #1b1c20;
+  --surface: #131417;
+  --surface-elevated: #23252b;
+  --rail: #111215;
+  --primary: #8478f5;
+  --primary-hover: #7366e6;
+  --primary-foreground: #ffffff;
+  --muted: #24262c;
+  --muted-foreground: #969ba6;
+  --accent: rgba(132, 120, 245, 0.15);
+  --accent-foreground: #c4beff;
+  --destructive: #f06565;
+  --destructive-foreground: #ffffff;
+  --success: #34c77b;
+  --warning: #eab308;
+  --border: #282a30;
+  --input: #383b44;
+
+  --chat-canvas: #0f1013;
+  --chat-canvas-accent: rgba(132, 120, 245, 0.065);
+  --chat-canvas-dot: rgba(255, 255, 255, 0.04);
+  --bubble-in: #1d1f24;
+  --bubble-in-text: #f2f3f5;
+  --bubble-in-meta: #8f95a1;
+  --bubble-out: #5d52cf;
+  --bubble-out-text: #ffffff;
+  --bubble-out-meta: rgba(255, 255, 255, 0.72);
+  --bubble-system: rgba(255, 255, 255, 0.085);
+  --bubble-system-text: #c9cdd6;
+
+  --chat-active: rgba(132, 120, 245, 0.16);
+  --chat-active-fg: #f5f6fa;
+  --chat-active-sub: #b6b1e6;
+  --chat-hover: rgba(255, 255, 255, 0.05);
+  --glass-bg: rgba(22, 23, 26, 0.84);
+
+  --shadow-float:
+    0 1px 2px rgba(0, 0, 0, 0.24),
+    0 10px 28px -8px rgba(0, 0, 0, 0.48);
+  --shadow-dialog:
+    0 2px 8px rgba(0, 0, 0, 0.32),
+    0 24px 54px -12px rgba(0, 0, 0, 0.65);
+}
+
 @media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0f1522;
-    --foreground: #edf2fc;
-    --card: #182132;
-    --primary: #94b9ff;
-    --primary-foreground: #0d1f43;
-    --muted: #242f44;
-    --muted-foreground: #aebbd0;
-    --accent: #1e365f;
-    --destructive: #ff9aab;
-    --border: #2d3950;
-    --input: #5d6c87;
+  :root:not([data-theme='light']) {
+    color-scheme: dark;
+    --background: #16171a;
+    --foreground: #f2f3f5;
+    --card: #1b1c20;
+    --surface: #131417;
+    --surface-elevated: #23252b;
+    --rail: #111215;
+    --primary: #8478f5;
+    --primary-hover: #7366e6;
+    --primary-foreground: #ffffff;
+    --muted: #24262c;
+    --muted-foreground: #969ba6;
+    --accent: rgba(132, 120, 245, 0.15);
+    --accent-foreground: #c4beff;
+    --destructive: #f06565;
+    --destructive-foreground: #ffffff;
+    --success: #34c77b;
+    --warning: #eab308;
+    --border: #282a30;
+    --input: #383b44;
+    --chat-canvas: #0f1013;
+    --chat-canvas-accent: rgba(132, 120, 245, 0.065);
+    --chat-canvas-dot: rgba(255, 255, 255, 0.04);
+    --bubble-in: #1d1f24;
+    --bubble-in-text: #f2f3f5;
+    --bubble-in-meta: #8f95a1;
+    --bubble-out: #5d52cf;
+    --bubble-out-text: #ffffff;
+    --bubble-out-meta: rgba(255, 255, 255, 0.72);
+    --bubble-system: rgba(255, 255, 255, 0.085);
+    --bubble-system-text: #c9cdd6;
+    --chat-active: rgba(132, 120, 245, 0.16);
+    --chat-active-fg: #f5f6fa;
+    --chat-active-sub: #b6b1e6;
+    --chat-hover: rgba(255, 255, 255, 0.05);
+    --glass-bg: rgba(22, 23, 26, 0.84);
+    --shadow-float:
+      0 1px 2px rgba(0, 0, 0, 0.24),
+      0 10px 28px -8px rgba(0, 0, 0, 0.48);
+    --shadow-dialog:
+      0 2px 8px rgba(0, 0, 0, 0.32),
+      0 24px 54px -12px rgba(0, 0, 0, 0.65);
   }
 }
+
 @theme inline {
   --color-background: var(--background);
   --color-foreground: var(--foreground);
   --color-card: var(--card);
   --color-card-foreground: var(--foreground);
+  --color-surface: var(--surface);
+  --color-surface-elevated: var(--surface-elevated);
+  --color-rail: var(--rail);
   --color-primary: var(--primary);
   --color-primary-foreground: var(--primary-foreground);
   --color-accent: var(--accent);
-  --color-accent-foreground: var(--primary);
+  --color-accent-foreground: var(--accent-foreground);
   --color-muted: var(--muted);
   --color-muted-foreground: var(--muted-foreground);
   --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-success: var(--success);
+  --color-warning: var(--warning);
   --color-border: var(--border);
   --color-input: var(--input);
   --color-ring: var(--primary);
   --radius-lg: var(--radius);
   --font-sans:
-    'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans SC', system-ui,
-    sans-serif;
+    'Inter', -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'PingFang SC',
+    'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans SC', system-ui, sans-serif;
 }
+
+@keyframes tg-fade-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes tg-pop {
+  from {
+    opacity: 0;
+    transform: scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
 @layer base {
   * {
     border-color: var(--border);
   }
   body {
-    @apply bg-background text-foreground font-sans;
+    @apply bg-background text-foreground font-sans antialiased;
     overscroll-behavior: none;
     overflow-wrap: anywhere;
+    line-break: strict;
+    text-autospace: normal;
+    font-feature-settings: 'cv02', 'cv03', 'cv04', 'cv11';
+  }
+  h1,
+  h2,
+  h3 {
+    text-wrap: balance;
   }
   #root {
     min-height: 100dvh;
@@ -67,6 +225,7 @@
   }
   #root:has(> .app-shell) {
     height: 100dvh;
+    overflow: hidden;
   }
   :focus-visible {
     outline: 2px solid var(--primary);
@@ -77,7 +236,7 @@
     cursor: pointer;
   }
   button:disabled {
-    opacity: 0.55;
+    opacity: 0.48;
   }
   input,
   textarea,
@@ -92,20 +251,104 @@
   }
   * {
     scrollbar-width: thin;
-    scrollbar-color: color-mix(in srgb, var(--input) 70%, transparent) transparent;
+    scrollbar-color: color-mix(in srgb, var(--muted-foreground) 26%, transparent) transparent;
   }
   ::-webkit-scrollbar {
-    width: 8px;
-    height: 8px;
+    width: 6px;
+    height: 6px;
   }
   ::-webkit-scrollbar-track {
     background: transparent;
   }
   ::-webkit-scrollbar-thumb {
     border-radius: 9999px;
-    background: color-mix(in srgb, var(--input) 70%, transparent);
+    background: color-mix(in srgb, var(--muted-foreground) 24%, transparent);
   }
   ::-webkit-scrollbar-thumb:hover {
-    background: var(--input);
+    background: color-mix(in srgb, var(--muted-foreground) 44%, transparent);
+  }
+}
+
+/* 温润亚麻质感聊天画布 */
+.chat-canvas {
+  background-color: var(--chat-canvas);
+  background-image:
+    radial-gradient(ellipse 68% 55% at 15% 12%, var(--chat-canvas-accent), transparent 60%),
+    radial-gradient(ellipse 60% 50% at 86% 88%, var(--chat-canvas-accent), transparent 58%),
+    radial-gradient(var(--chat-canvas-dot) 1px, transparent 1px);
+  background-size:
+    100% 100%,
+    100% 100%,
+    20px 20px;
+}
+
+.tg-glass {
+  background: var(--glass-bg);
+  backdrop-filter: blur(20px) saturate(150%);
+  -webkit-backdrop-filter: blur(20px) saturate(150%);
+}
+
+.tg-float {
+  box-shadow: var(--shadow-float);
+}
+
+.tg-dialog-shadow {
+  box-shadow: var(--shadow-dialog);
+}
+
+.tg-bubble-in {
+  background: var(--bubble-in);
+  color: var(--bubble-in-text);
+  box-shadow:
+    0 1px 1.5px rgba(20, 23, 31, 0.045),
+    0 0 0 1px rgba(20, 23, 31, 0.04);
+}
+
+:root[data-theme='dark'] .tg-bubble-in {
+  box-shadow:
+    0 1px 2px rgba(0, 0, 0, 0.25),
+    0 0 0 1px rgba(255, 255, 255, 0.05);
+}
+
+.tg-bubble-out {
+  background: var(--bubble-out);
+  color: var(--bubble-out-text);
+  box-shadow:
+    0 1px 2px rgba(37, 88, 212, 0.2),
+    inset 0 1px 0 rgba(255, 255, 255, 0.14);
+}
+
+:root[data-theme='dark'] .tg-bubble-out {
+  box-shadow:
+    0 1px 3px rgba(0, 0, 0, 0.36),
+    inset 0 1px 0 rgba(255, 255, 255, 0.12);
+}
+
+.tg-animate-in {
+  animation: tg-fade-in 160ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.tg-animate-pop {
+  animation: tg-pop 150ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+/* 手机端进入具体对话时隐藏全局底栏，释放输入区与可视空间；不影响桌面端 */
+@media (max-width: 767px) {
+  .app-shell:has([data-conversation]) > nav[aria-label='主导航'] {
+    display: none;
+  }
+}
+
+.no-scrollbar {
+  scrollbar-width: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tg-animate-in,
+  .tg-animate-pop {
+    animation: none;
   }
 }

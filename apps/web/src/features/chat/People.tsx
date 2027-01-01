@@ -1,7 +1,32 @@
-import { useState, useEffect } from 'react';
-import type { GroupDetail } from '@seplex/shared';
-import { ShieldCheck, Ellipsis, Pencil, UserPlus, LogOut, Users } from 'lucide-react';
+import { useState, useEffect, useMemo } from 'react';
+import {
+  GROUP_AUTO_CLEAR_DAYS_MAX,
+  GROUP_AUTO_CLEAR_DAYS_MIN,
+  type GroupDetail,
+} from '@seplex/shared';
+import {
+  ArrowLeft,
+  Check,
+  ChevronRight,
+  Clock,
+  Copy,
+  Ellipsis,
+  ExternalLink,
+  Flame,
+  Image as ImageIcon,
+  Link2,
+  LogOut,
+  Pencil,
+  Search,
+  ShieldCheck,
+  UserMinus,
+  UserPlus,
+  Users,
+  Video,
+  X,
+} from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import { EntityAvatar } from '@/components/ui/entity-avatar';
 import { Input } from '@/components/ui/input';
 import {
   DropdownMenu,
@@ -10,33 +35,59 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { api } from '@/lib/device';
-import { explain } from '@/lib/account';
-import { add, createGroup, remove, rename } from './groups';
-import type { Hub, Room, Person } from './model';
+import { explain, formatDateTime } from '@/lib/account';
+import type { Payload } from '@/core/messaging';
+import { cn } from '@/lib/utils';
+import { add, createGroup, remove, rename, updateGroup } from './groups';
+import { MediaTile, type MediaPayload } from './Media';
+import type { Hub, Room, Person, Message } from './model';
 import { Panel } from './Panel';
 import { Verify } from './Verify';
 
-function Avatar({ name }: { name: string }) {
-  return (
-    <span
-      aria-hidden="true"
-      className="grid size-8 shrink-0 place-items-center rounded-full bg-primary/10 text-sm font-semibold text-primary"
-    >
-      {Array.from(name)[0]?.toUpperCase()}
-    </span>
-  );
+const AUTO_CLEAR_PRESETS = [
+  { value: 'off', label: '不自动清空（永久保留）' },
+  { value: '1', label: '1 天后自动清空' },
+  { value: '7', label: '7 天后自动清空' },
+  { value: '30', label: '30 天后自动清空' },
+  { value: '90', label: '90 天后自动清空' },
+  { value: '365', label: '365 天后自动清空' },
+  { value: 'custom', label: '自定义天数…' },
+] as const;
+
+const URL_REGEX = /https?:\/\/[^\s<>()[\]{}"'`]+/gi;
+
+function extractLinks(text: string): string[] {
+  const found = text.match(URL_REGEX);
+  if (!found) return [];
+  return found
+    .map((raw) => raw.replace(/[.,;:!?。，；：！？）】》]+$/, ''))
+    .filter((u) => {
+      try {
+        const parsed = new URL(u);
+        return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+      } catch {
+        return false;
+      }
+    });
+}
+
+export function autoClearLabel(days: number | null | undefined): string {
+  return days ? `每 ${days} 天自动清空` : '不自动清空';
 }
 
 type Picker = { self: string; close: () => void } & (
   | { mode: 'create' | 'direct'; enter: (room: Room) => void }
   | { mode: 'add'; group: GroupDetail; updated: () => void }
 );
+
 export function People(props: Picker) {
   const [users, set] = useState<Person[]>(),
     [ids, pick] = useState<string[]>([]),
     [name, change] = useState(''),
+    [filter, setFilter] = useState(''),
     [error, fail] = useState(''),
     [attempt, retry] = useState(0);
+
   useEffect(() => {
     let live = true;
     api
@@ -51,18 +102,22 @@ export function People(props: Picker) {
       live = false;
     };
   }, [attempt]);
+
+  const term = filter.trim().toLowerCase();
   const list = users?.filter(
     (u) =>
       u.id !== props.self &&
-      (props.mode !== 'add' || !props.group.members.some((m) => m.userId === u.id)),
+      (props.mode !== 'add' || !props.group.members.some((m) => m.userId === u.id)) &&
+      (!term || u.username.toLowerCase().includes(term)),
   );
   const title = { create: '创建群聊', direct: '发起私聊', add: '添加成员' }[props.mode];
+
   return (
     <Panel
       title={title}
       label={title}
       close={props.close}
-      hint={props.mode === 'direct' ? '选择聊天对象' : `选择成员，已选 ${ids.length} 人`}
+      hint={props.mode === 'direct' ? '选择联系人开始聊天' : `已选 ${ids.length} 人`}
       disabled={props.mode === 'create' ? !name.trim() : !ids.length}
       submit={
         props.mode === 'direct'
@@ -78,7 +133,7 @@ export function People(props: Picker) {
     >
       {props.mode === 'create' && (
         <Input
-          placeholder="群名（1–64 字）"
+          placeholder="输入群聊名称（1–64 字）"
           aria-label="群名"
           value={name}
           onChange={(e) => change(e.target.value)}
@@ -86,9 +141,30 @@ export function People(props: Picker) {
           required
         />
       )}
-      <div className="max-h-[45dvh] min-w-0 divide-y overflow-y-auto overscroll-contain text-sm">
+      <div className="flex items-center gap-2 rounded-full bg-muted/85 px-3.5 text-muted-foreground focus-within:bg-card focus-within:ring-2 focus-within:ring-primary/20">
+        <Search size={15} />
+        <input
+          type="text"
+          aria-label="筛选用户"
+          placeholder="搜索用户名…"
+          value={filter}
+          onChange={(e) => setFilter(e.target.value)}
+          className="h-9 min-w-0 flex-1 bg-transparent text-sm text-foreground outline-none placeholder:text-muted-foreground/75"
+        />
+        {filter && (
+          <button
+            type="button"
+            aria-label="清除筛选"
+            onClick={() => setFilter('')}
+            className="grid size-6 place-items-center rounded-full hover:bg-muted"
+          >
+            <X size={13} />
+          </button>
+        )}
+      </div>
+      <div className="max-h-[42dvh] min-w-0 space-y-1 overflow-y-auto overscroll-contain text-sm">
         {error ? (
-          <p role="alert">
+          <p role="alert" className="rounded-xl bg-destructive/10 p-3 text-destructive">
             {error}
             <Button
               type="button"
@@ -106,81 +182,769 @@ export function People(props: Picker) {
             正在加载用户…
           </p>
         ) : !list.length ? (
-          <p className="py-6 text-center text-sm text-muted-foreground">暂无可选用户</p>
+          <p className="py-6 text-center text-sm text-muted-foreground">
+            {term ? '没有匹配的用户' : '暂无可选用户'}
+          </p>
         ) : (
-          list.map((u) =>
-            props.mode === 'direct' ? (
-              <Button
+          list.map((u) => {
+            const checked = ids.includes(u.id);
+            return props.mode === 'direct' ? (
+              <button
+                type="button"
                 key={u.id}
-                className="min-h-12 w-full justify-start gap-3 px-2"
-                variant="ghost"
+                className="flex min-h-12 w-full items-center gap-3 rounded-2xl px-2.5 py-2 text-left transition-colors hover:bg-muted/80"
                 onClick={() => props.enter({ group: false, id: u.id, name: u.username })}
               >
-                <Avatar name={u.username} />
-                <span className="min-w-0 truncate" title={u.username}>
-                  {u.username}
+                <EntityAvatar seed={u.id} name={u.username} size="sm" />
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate font-medium" title={u.username}>
+                    {u.username}
+                  </span>
+                  <span className="block text-xs text-muted-foreground">
+                    {u.devices.length} 台活跃设备
+                  </span>
                 </span>
-              </Button>
+              </button>
             ) : (
               <label
-                className="flex min-h-12 cursor-pointer items-center gap-3 rounded-lg px-2 hover:bg-muted has-checked:bg-primary/5"
+                className={cn(
+                  'flex min-h-12 cursor-pointer items-center gap-3 rounded-2xl px-2.5 py-2 transition-colors',
+                  checked ? 'bg-accent/80' : 'hover:bg-muted/80',
+                )}
                 key={u.id}
               >
                 <input
-                  className="order-last ml-auto size-4 shrink-0 accent-primary"
+                  className="sr-only"
                   type="checkbox"
-                  checked={ids.includes(u.id)}
+                  checked={checked}
                   onChange={(e) =>
                     pick(e.target.checked ? [...ids, u.id] : ids.filter((id) => id !== u.id))
                   }
                 />
-                <Avatar name={u.username} />
-                <span className="min-w-0 truncate" title={u.username}>
-                  {u.username}
+                <EntityAvatar seed={u.id} name={u.username} size="sm" />
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate font-medium" title={u.username}>
+                    {u.username}
+                  </span>
+                  <span className="block text-xs text-muted-foreground">
+                    {u.devices.length} 台活跃设备
+                  </span>
+                </span>
+                <span
+                  aria-hidden="true"
+                  className={cn(
+                    'grid size-5 shrink-0 place-items-center rounded-full border transition-colors',
+                    checked
+                      ? 'border-primary bg-primary text-primary-foreground'
+                      : 'border-input bg-card',
+                  )}
+                >
+                  {checked && <Check size={13} strokeWidth={3} />}
                 </span>
               </label>
-            ),
-          )
+            );
+          })
         )}
       </div>
     </Panel>
   );
 }
+
+/**
+ * 群聊定时清空天数设置弹窗（群主 & 后台管理员共用）
+ */
+export function GroupAutoClearPanel({
+  groupName,
+  currentDays,
+  onSave,
+  close,
+}: {
+  groupName: string;
+  currentDays: number | null;
+  onSave: (autoClearDays: number | null, applyToExisting: boolean) => Promise<void>;
+  close: () => void;
+}) {
+  const initialChoice =
+    currentDays == null
+      ? 'off'
+      : AUTO_CLEAR_PRESETS.some((p) => p.value === String(currentDays))
+        ? String(currentDays)
+        : 'custom';
+  const [choice, setChoice] = useState<string>(initialChoice);
+  const [customDays, setCustomDays] = useState<string>(currentDays ? String(currentDays) : '14');
+  const [applyToExisting, setApplyToExisting] = useState<boolean>(false);
+
+  function resolveDays(): number | null {
+    if (choice === 'off') return null;
+    const n = choice === 'custom' ? Number(customDays) : Number(choice);
+    if (
+      !Number.isSafeInteger(n) ||
+      n < GROUP_AUTO_CLEAR_DAYS_MIN ||
+      n > GROUP_AUTO_CLEAR_DAYS_MAX
+    ) {
+      throw new Error(
+        `清空天数须为 ${GROUP_AUTO_CLEAR_DAYS_MIN}–${GROUP_AUTO_CLEAR_DAYS_MAX} 的整数`,
+      );
+    }
+    return n;
+  }
+
+  return (
+    <Panel
+      title={`定时清空 · ${groupName}`}
+      hint="设置该群消息保留天数。到期后服务端会自动清理对应消息与附件。"
+      label="保存设置"
+      close={close}
+      submit={async () => {
+        const days = resolveDays();
+        await onSave(days, days !== null && applyToExisting);
+      }}
+    >
+      <div className="grid gap-3">
+        <label className="grid gap-1.5 text-sm font-medium">
+          清空周期
+          <select
+            aria-label="群清空周期"
+            value={choice}
+            onChange={(e) => setChoice(e.target.value)}
+            className="h-11 w-full rounded-xl border border-input bg-card px-3.5 text-sm focus-visible:border-primary focus-visible:ring-2 focus-visible:ring-primary/15 focus-visible:outline-none"
+          >
+            {AUTO_CLEAR_PRESETS.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
+        </label>
+
+        {choice === 'custom' && (
+          <div className="flex items-center gap-2">
+            <Input
+              aria-label="自定义清空天数"
+              type="number"
+              min={GROUP_AUTO_CLEAR_DAYS_MIN}
+              max={GROUP_AUTO_CLEAR_DAYS_MAX}
+              step={1}
+              required
+              value={customDays}
+              onChange={(e) => setCustomDays(e.target.value)}
+              placeholder="输入天数（1–3650）"
+            />
+            <span className="shrink-0 text-sm text-muted-foreground">天</span>
+          </div>
+        )}
+
+        {choice !== 'off' && (
+          <label className="flex cursor-pointer items-start gap-2.5 rounded-2xl border border-border/80 bg-muted/45 p-3.5 text-sm transition-colors hover:bg-muted/70">
+            <input
+              type="checkbox"
+              checked={applyToExisting}
+              onChange={(e) => setApplyToExisting(e.target.checked)}
+              className="mt-0.5 size-4 shrink-0 accent-primary"
+            />
+            <span className="min-w-0 leading-5">
+              <span className="block font-medium text-foreground">同时应用到已有历史消息</span>
+              <span className="mt-0.5 block text-xs text-muted-foreground">
+                勾选后，该群中已超过设定天数的旧消息与附件将立即清空；不勾选则仅对之后的新消息生效。
+              </span>
+            </span>
+          </label>
+        )}
+      </div>
+    </Panel>
+  );
+}
+
+type SharedCategory = 'images' | 'videos' | 'links' | 'burns';
+
+/**
+ * Telegram Desktop 风格的右侧详情栏（含分类共享内容统计与单独查看 + 单群定时清空设置）
+ */
+export function RoomInfoPanel({
+  room,
+  group,
+  hub,
+  self,
+  messages,
+  payloads,
+  hasMoreHistory,
+  loadingHistory,
+  onLoadMoreHistory,
+  back,
+  updated,
+  close,
+}: {
+  room: Room;
+  group?: GroupDetail;
+  hub: Hub;
+  self: string;
+  messages: Message[];
+  payloads: ReadonlyMap<string, Payload>;
+  hasMoreHistory: boolean;
+  loadingHistory: boolean;
+  onLoadMoreHistory: () => void;
+  back: () => void;
+  updated: () => void;
+  close: () => void;
+}) {
+  const [panel, show] = useState<'rename' | 'add' | 'remove' | 'leave' | 'verify' | 'clear'>(),
+    [name, change] = useState(''),
+    [target, choose] = useState(''),
+    [activeCategory, setActiveCategory] = useState<SharedCategory | null>(null),
+    [copiedUrl, setCopiedUrl] = useState('');
+
+  const owner = !!group && group.ownerId === self;
+  const member = group?.members.find((m) => m.userId === target);
+  const closeModal = () => show(undefined);
+
+  const memberNames = useMemo(
+    () => new Map(group?.members.map((m) => [m.userId, m.username])),
+    [group],
+  );
+
+  // 汇总当前会话中已加载并解码的各类共享内容
+  const shared = useMemo(() => {
+    const images: Array<{ id: string; media: MediaPayload; sender: string; createdAt: string }> = [];
+    const videos: Array<{ id: string; media: MediaPayload; sender: string; createdAt: string }> = [];
+    const links: Array<{ id: string; url: string; sender: string; createdAt: string }> = [];
+    const burns: Array<{ m: Message; sender: string }> = [];
+
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i]!;
+      if (m.status === 'recalled' || m.status === 'destroyed') continue;
+      const sender =
+        m.senderId === self
+          ? '我'
+          : room.group
+            ? (memberNames.get(m.senderId) ?? '已离群成员')
+            : room.name;
+
+      if (m.burn.mode !== 'off') {
+        burns.push({ m, sender });
+        continue;
+      }
+      const p = payloads.get(m.id);
+      if (!p) continue;
+      if (p.type === 'image') {
+        images.push({ id: m.id, media: p, sender, createdAt: m.createdAt });
+        if (p.text) {
+          for (const url of extractLinks(p.text)) {
+            links.push({ id: `${m.id}-${url}`, url, sender, createdAt: m.createdAt });
+          }
+        }
+      } else if (p.type === 'video') {
+        videos.push({ id: m.id, media: p, sender, createdAt: m.createdAt });
+        if (p.text) {
+          for (const url of extractLinks(p.text)) {
+            links.push({ id: `${m.id}-${url}`, url, sender, createdAt: m.createdAt });
+          }
+        }
+      } else if (p.type === 'text') {
+        for (const url of extractLinks(p.text)) {
+          links.push({ id: `${m.id}-${url}`, url, sender, createdAt: m.createdAt });
+        }
+      }
+    }
+    return { images, videos, links, burns };
+  }, [messages, payloads, memberNames, room.group, room.name, self]);
+
+  function editName() {
+    if (!group) return;
+    change(group.name);
+    show('rename');
+  }
+
+  async function copyUrl(url: string) {
+    try {
+      await navigator.clipboard.writeText(url);
+      setCopiedUrl(url);
+      setTimeout(() => setCopiedUrl(''), 1500);
+    } catch {
+      // 忽略剪贴板不可用
+    }
+  }
+
+  const categoryRows: Array<{
+    id: SharedCategory;
+    Icon: typeof ImageIcon;
+    label: string;
+    count: number;
+  }> = [
+    { id: 'images', Icon: ImageIcon, label: `${shared.images.length} 张图片`, count: shared.images.length },
+    { id: 'videos', Icon: Video, label: `${shared.videos.length} 段视频`, count: shared.videos.length },
+    { id: 'links', Icon: Link2, label: `${shared.links.length} 条分享的链接`, count: shared.links.length },
+    { id: 'burns', Icon: Flame, label: `${shared.burns.length} 条阅后即焚`, count: shared.burns.length },
+  ];
+
+  const categoryTitles: Record<SharedCategory, string> = {
+    images: `图片（${shared.images.length}）`,
+    videos: `视频（${shared.videos.length}）`,
+    links: `分享的链接（${shared.links.length}）`,
+    burns: `阅后即焚（${shared.burns.length}）`,
+  };
+
+  return (
+    <aside aria-label="会话详情" className="flex h-full w-full flex-col bg-card">
+      <header className="flex h-15 shrink-0 items-center justify-between gap-2 border-b border-border/80 px-3">
+        <div className="flex min-w-0 items-center gap-1.5">
+          {activeCategory && (
+            <Button
+              variant="ghost"
+              aria-label="返回会话信息"
+              className="size-8 min-h-0 min-w-0 rounded-full p-0 text-muted-foreground"
+              onClick={() => setActiveCategory(null)}
+            >
+              <ArrowLeft size={17} />
+            </Button>
+          )}
+          <h3 className="truncate px-1 text-[15px] font-semibold">
+            {activeCategory
+              ? categoryTitles[activeCategory]
+              : room.group
+                ? '群聊信息'
+                : '联系人信息'}
+          </h3>
+        </div>
+        <Button
+          variant="ghost"
+          aria-label="关闭详情栏"
+          className="size-9 min-h-0 min-w-0 rounded-full p-0 text-muted-foreground"
+          onClick={close}
+        >
+          <X size={18} />
+        </Button>
+      </header>
+
+      {/* 二级分类详情视图 */}
+      {activeCategory ? (
+        <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-3">
+          {hasMoreHistory && (
+            <div className="mb-3 flex justify-center">
+              <Button
+                variant="outline"
+                className="h-8 rounded-full px-3.5 text-xs"
+                disabled={loadingHistory}
+                onClick={onLoadMoreHistory}
+              >
+                {loadingHistory ? '正在加载更早历史…' : '加载更早消息以补全统计'}
+              </Button>
+            </div>
+          )}
+
+          {activeCategory === 'images' &&
+            (shared.images.length === 0 ? (
+              <p className="py-12 text-center text-sm text-muted-foreground">当前暂无图片</p>
+            ) : (
+              <div className="grid grid-cols-3 gap-1.5">
+                {shared.images.map((item) => (
+                  <MediaTile key={item.id} media={item.media} square />
+                ))}
+              </div>
+            ))}
+
+          {activeCategory === 'videos' &&
+            (shared.videos.length === 0 ? (
+              <p className="py-12 text-center text-sm text-muted-foreground">当前暂无视频</p>
+            ) : (
+              <div className="space-y-3">
+                {shared.videos.map((item) => (
+                  <div
+                    key={item.id}
+                    className="overflow-hidden rounded-2xl border border-border/70 bg-muted/35 p-2"
+                  >
+                    <MediaTile media={item.media} />
+                    <div className="mt-1.5 flex items-center justify-between px-1 text-xs text-muted-foreground">
+                      <span className="truncate font-medium text-foreground">{item.sender}</span>
+                      <span className="tabular-nums">{formatDateTime(item.createdAt)}</span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            ))}
+
+          {activeCategory === 'links' &&
+            (shared.links.length === 0 ? (
+              <p className="py-12 text-center text-sm text-muted-foreground">当前暂无分享的链接</p>
+            ) : (
+              <ul className="space-y-2">
+                {shared.links.map((item) => {
+                  let host = item.url;
+                  try {
+                    host = new URL(item.url).hostname;
+                  } catch {
+                    // 保留原始字符串
+                  }
+                  return (
+                    <li
+                      key={item.id}
+                      className="rounded-2xl border border-border/70 bg-muted/35 p-3 text-sm"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <a
+                          href={item.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="min-w-0 flex-1 font-medium text-primary hover:underline"
+                        >
+                          <span className="block truncate text-xs text-muted-foreground">
+                            {host}
+                          </span>
+                          <span className="mt-0.5 block break-all text-[13px]">{item.url}</span>
+                        </a>
+                        <div className="flex shrink-0 items-center gap-0.5">
+                          <button
+                            type="button"
+                            aria-label="复制链接"
+                            title="复制链接"
+                            onClick={() => void copyUrl(item.url)}
+                            className="grid size-7 place-items-center rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground"
+                          >
+                            {copiedUrl === item.url ? <Check size={14} /> : <Copy size={14} />}
+                          </button>
+                          <a
+                            href={item.url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            aria-label="打开链接"
+                            title="打开链接"
+                            className="grid size-7 place-items-center rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground"
+                          >
+                            <ExternalLink size={14} />
+                          </a>
+                        </div>
+                      </div>
+                      <div className="mt-2 flex items-center justify-between text-[11px] text-muted-foreground">
+                        <span>{item.sender}</span>
+                        <span className="tabular-nums">{formatDateTime(item.createdAt)}</span>
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
+            ))}
+
+          {activeCategory === 'burns' &&
+            (shared.burns.length === 0 ? (
+              <p className="py-12 text-center text-sm text-muted-foreground">
+                当前暂无未销毁的阅后即焚消息
+              </p>
+            ) : (
+              <ul className="space-y-2">
+                {shared.burns.map(({ m, sender }) => (
+                  <li
+                    key={m.id}
+                    className="flex items-center gap-3 rounded-2xl border border-border/70 bg-muted/35 p-3"
+                  >
+                    <span className="grid size-9 shrink-0 place-items-center rounded-full bg-orange-500/15 text-orange-600 dark:text-orange-300">
+                      <Flame size={17} />
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate text-sm font-medium">{sender}</p>
+                      <p className="text-xs text-muted-foreground">
+                        {m.burn.mode === 'view_once'
+                          ? '查看一次'
+                          : m.burn.mode === 'seconds'
+                            ? `查看后 ${m.burn.seconds} 秒销毁`
+                            : '阅后即焚'}{' '}
+                        · {formatDateTime(m.createdAt)}
+                      </p>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            ))}
+        </div>
+      ) : (
+        <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
+          {/* 头部头像与基本信息 */}
+          <div className="flex flex-col items-center border-b border-border/70 px-5 py-6 text-center">
+            <EntityAvatar
+              seed={room.id}
+              name={group?.name ?? room.name}
+              group={room.group}
+              size="xl"
+            />
+            <h4 className="mt-3.5 max-w-full truncate text-lg font-bold">
+              {group?.name ?? room.name}
+            </h4>
+            <p className="mt-1 text-xs text-muted-foreground">
+              {room.group ? `${group ? group.members.length : '…'} 名成员` : '私聊联系人'}
+            </p>
+
+            {!room.group && (
+              <Button
+                variant="outline"
+                className="mt-4 w-full rounded-2xl"
+                onClick={() => {
+                  choose(room.id);
+                  show('verify');
+                }}
+              >
+                <ShieldCheck size={17} className="text-primary" />
+                核验设备安全码
+              </Button>
+            )}
+
+            {owner && (
+              <div className="mt-4 grid w-full grid-cols-2 gap-2">
+                <Button variant="outline" className="h-9 rounded-xl text-xs" onClick={editName}>
+                  <Pencil size={14} />
+                  修改群名
+                </Button>
+                <Button className="h-9 rounded-xl text-xs" onClick={() => show('add')}>
+                  <UserPlus size={14} />
+                  添加成员
+                </Button>
+              </div>
+            )}
+          </div>
+
+          {/* 群定时清空设置行 */}
+          {room.group && group && (
+            <div className="border-b border-border/70 px-3 py-2.5">
+              <button
+                type="button"
+                disabled={!owner}
+                onClick={() => owner && show('clear')}
+                className={cn(
+                  'flex w-full items-center gap-3 rounded-xl px-2.5 py-2.5 text-left text-sm transition-colors',
+                  owner ? 'hover:bg-muted/80' : 'cursor-default opacity-100',
+                )}
+              >
+                <Clock size={18} className="shrink-0 text-muted-foreground" />
+                <span className="min-w-0 flex-1">
+                  <span className="block font-medium text-foreground">定时自动清空</span>
+                  <span className="block text-xs text-muted-foreground">
+                    {autoClearLabel(group.autoClearDays)}
+                  </span>
+                </span>
+                {owner && <ChevronRight size={16} className="shrink-0 text-muted-foreground" />}
+              </button>
+            </div>
+          )}
+
+          {/* Telegram 风格分类共享内容列表 */}
+          <div className="border-b border-border/70 px-3 py-2.5">
+            <div className="space-y-0.5">
+              {categoryRows.map(({ id, Icon, label }) => (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => setActiveCategory(id)}
+                  className="flex w-full items-center gap-3.5 rounded-xl px-2.5 py-2.5 text-left text-[14px] text-foreground transition-colors hover:bg-muted/80"
+                >
+                  <Icon size={18} className="shrink-0 text-muted-foreground" />
+                  <span className="min-w-0 flex-1 truncate">{label}</span>
+                  <ChevronRight size={15} className="shrink-0 text-muted-foreground/70" />
+                </button>
+              ))}
+            </div>
+            {hasMoreHistory && (
+              <button
+                type="button"
+                disabled={loadingHistory}
+                onClick={onLoadMoreHistory}
+                className="mt-1.5 w-full rounded-xl px-2.5 py-1.5 text-left text-xs text-primary hover:bg-accent/60 disabled:opacity-50"
+              >
+                {loadingHistory ? '正在加载更早历史…' : '加载更早消息以查看完整统计'}
+              </button>
+            )}
+          </div>
+
+          {/* 群成员列表 */}
+          {room.group && group && (
+            <div className="px-3 py-3">
+              <div className="flex items-center justify-between px-2 pb-2 text-xs font-semibold tracking-wide text-muted-foreground">
+                <span className="flex items-center gap-1.5">
+                  <Users size={13.5} />
+                  成员（{group.members.length}）
+                </span>
+                <span className="font-normal">点击可核验设备</span>
+              </div>
+              <ul className="space-y-0.5">
+                {group.members.map((m) => (
+                  <li key={m.userId} className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      className="flex min-h-12 min-w-0 flex-1 items-center gap-2.5 rounded-2xl px-2 py-1.5 text-left transition-colors hover:bg-muted/80"
+                      onClick={() => {
+                        choose(m.userId);
+                        show('verify');
+                      }}
+                    >
+                      <EntityAvatar seed={m.userId} name={m.username} size="sm" />
+                      <span className="min-w-0 flex-1">
+                        <span className="flex items-center gap-1.5">
+                          <span className="truncate text-sm font-medium" title={m.username}>
+                            {m.username}
+                            {m.userId === self ? '（我）' : ''}
+                          </span>
+                          {m.role === 'owner' && (
+                            <span className="shrink-0 rounded-md bg-primary/14 px-1.5 py-0.5 text-[10px] font-semibold text-primary">
+                              群主
+                            </span>
+                          )}
+                        </span>
+                        <span className="block text-xs text-muted-foreground">
+                          {m.devices.length} 台设备
+                        </span>
+                      </span>
+                      <ShieldCheck
+                        aria-hidden="true"
+                        size={16}
+                        className="shrink-0 text-primary/80"
+                      />
+                      <span className="sr-only">核验设备</span>
+                    </button>
+                    {owner && m.userId !== self && (
+                      <Button
+                        variant="ghost"
+                        aria-label={`移除 ${m.username}`}
+                        title={`移除 ${m.username}`}
+                        className="size-8 min-h-0 min-w-0 shrink-0 rounded-full p-0 text-destructive hover:bg-destructive/10"
+                        onClick={() => {
+                          choose(m.userId);
+                          show('remove');
+                        }}
+                      >
+                        <UserMinus size={15} />
+                      </Button>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </div>
+      )}
+
+      {!activeCategory && room.group && group && (
+        <div className="shrink-0 border-t border-border/70 p-3">
+          <Button
+            variant="ghost"
+            className="w-full rounded-xl text-destructive hover:bg-destructive/10 hover:text-destructive"
+            onClick={() => show('leave')}
+          >
+            <LogOut size={16} />
+            退出群聊
+          </Button>
+        </div>
+      )}
+
+      {panel === 'verify' && (
+        <Verify
+          hub={hub}
+          id={room.group ? target : room.id}
+          name={room.group ? (member?.username ?? '') : room.name}
+          close={closeModal}
+        />
+      )}
+      {owner && group && panel === 'rename' && (
+        <Panel
+          title="修改群名"
+          label="保存"
+          close={closeModal}
+          disabled={!name.trim()}
+          submit={async () => {
+            await rename(group.id, name.trim());
+            updated();
+          }}
+        >
+          <Input
+            aria-label="群名"
+            required
+            maxLength={64}
+            value={name}
+            onChange={(e) => change(e.target.value)}
+          />
+        </Panel>
+      )}
+      {owner && group && panel === 'clear' && (
+        <GroupAutoClearPanel
+          groupName={group.name}
+          currentDays={group.autoClearDays}
+          close={closeModal}
+          onSave={async (autoClearDays, applyToExisting) => {
+            await updateGroup(group.id, { autoClearDays, applyToExisting });
+            updated();
+          }}
+        />
+      )}
+      {owner && group && panel === 'add' && (
+        <People mode="add" group={group} self={self} updated={updated} close={closeModal} />
+      )}
+      {owner && group && panel === 'remove' && member && (
+        <Panel
+          title={`移除 ${member.username}？`}
+          hint="移除后将无法继续接收群消息。"
+          close={closeModal}
+          danger
+          label="移除"
+          submit={async () => {
+            await remove(group.id, target);
+            updated();
+          }}
+        />
+      )}
+      {group && panel === 'leave' && (
+        <Panel
+          title="退出群聊？"
+          hint="退出后将无法读取群消息。群主退出时，群主身份自动转给最早加入的剩余成员；无人留群时群聊将删除。"
+          close={closeModal}
+          danger
+          label="退出群聊"
+          submit={async () => {
+            await remove(group.id, self);
+            hub.refresh();
+            back();
+          }}
+        />
+      )}
+    </aside>
+  );
+}
+
 export function Management({
   group,
   hub,
   self,
   back,
   updated,
+  onOpenInfo,
 }: {
   group: GroupDetail;
   hub: Hub;
   self: string;
   back: () => void;
   updated: () => void;
+  onOpenInfo: () => void;
 }) {
-  const [panel, show] = useState<'members' | 'rename' | 'add' | 'remove' | 'leave' | 'verify'>(),
-    [name, change] = useState(''),
-    [target, choose] = useState('');
+  const [panel, show] = useState<'rename' | 'add' | 'leave' | 'clear'>(),
+    [name, change] = useState('');
   const owner = group.ownerId === self,
-    member = group.members.find((m) => m.userId === target),
     close = () => show(undefined);
+
   function editName() {
     change(group.name);
     show('rename');
   }
+
   return (
     <>
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
-          <Button variant="ghost" aria-label="群聊操作" className="px-0">
-            <Ellipsis />
+          <Button
+            variant="ghost"
+            aria-label="群聊操作"
+            className="size-9 min-h-0 min-w-0 rounded-full p-0 text-muted-foreground hover:text-foreground"
+          >
+            <Ellipsis size={19} />
           </Button>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end">
-          <DropdownMenuItem onSelect={() => show('members')}>
+          <DropdownMenuItem onSelect={onOpenInfo}>
             <Users size={16} />
-            查看成员
+            查看成员与共享内容
           </DropdownMenuItem>
           {owner && (
             <>
@@ -188,94 +952,26 @@ export function Management({
                 <Pencil size={16} />
                 修改群名
               </DropdownMenuItem>
+              <DropdownMenuItem onSelect={() => show('clear')}>
+                <Clock size={16} />
+                定时清空设置
+              </DropdownMenuItem>
               <DropdownMenuItem onSelect={() => show('add')}>
                 <UserPlus size={16} />
                 添加成员
               </DropdownMenuItem>
             </>
           )}
-          <DropdownMenuItem className="text-destructive" onSelect={() => show('leave')}>
+          <DropdownMenuItem
+            className="text-destructive data-highlighted:bg-destructive/10"
+            onSelect={() => show('leave')}
+          >
             <LogOut size={16} />
             退出群聊
           </DropdownMenuItem>
         </DropdownMenuContent>
       </DropdownMenu>
-      {panel === 'members' && (
-        <Panel
-          drawer
-          title={group.name}
-          close={close}
-          hint={`${group.members.length} 名成员，点击成员核验设备`}
-        >
-          {owner && (
-            <div className="grid grid-cols-2 gap-2">
-              <Button variant="outline" onClick={editName}>
-                <Pencil />
-                修改群名
-              </Button>
-              <Button onClick={() => show('add')}>
-                <UserPlus />
-                添加成员
-              </Button>
-            </div>
-          )}
-          <ul className="min-w-0 divide-y text-sm">
-            {group.members.map((m) => (
-              <li key={m.userId} className="flex items-center gap-1 py-1">
-                <button
-                  className="flex min-h-12 min-w-0 flex-1 items-center gap-2 rounded-lg px-1 text-left hover:bg-muted"
-                  onClick={() => {
-                    choose(m.userId);
-                    show('verify');
-                  }}
-                >
-                  <Avatar name={m.username} />
-                  <span className="min-w-0">
-                    <span className="block truncate font-medium" title={m.username}>
-                      {m.username}
-                      {m.userId === self ? '（我）' : ''}
-                    </span>
-                    <small className="block text-muted-foreground">
-                      {m.role === 'owner' ? '群主' : '成员'}，{m.devices.length} 台设备
-                    </small>
-                  </span>
-                  <ShieldCheck
-                    aria-hidden="true"
-                    size={16}
-                    className="ml-auto shrink-0 text-primary"
-                  />
-                  <span className="sr-only">核验设备</span>
-                </button>
-                {owner && m.userId !== self && (
-                  <Button
-                    variant="ghost"
-                    className="text-destructive"
-                    onClick={() => {
-                      choose(m.userId);
-                      show('remove');
-                    }}
-                  >
-                    移除
-                  </Button>
-                )}
-              </li>
-            ))}
-          </ul>
-          <div className="border-t pt-3">
-            <Button
-              variant="ghost"
-              className="w-full text-destructive"
-              onClick={() => show('leave')}
-            >
-              <LogOut />
-              退出群聊
-            </Button>
-          </div>
-        </Panel>
-      )}
-      {panel === 'verify' && member && (
-        <Verify hub={hub} id={target} name={member.username} close={close} />
-      )}
+
       {owner && panel === 'rename' && (
         <Panel
           title="修改群名"
@@ -296,21 +992,19 @@ export function Management({
           />
         </Panel>
       )}
-      {owner && panel === 'add' && (
-        <People mode="add" group={group} self={self} updated={updated} close={close} />
-      )}
-      {owner && panel === 'remove' && member && (
-        <Panel
-          title={`移除 ${member.username}？`}
-          hint="移除后将无法继续接收群消息。"
+      {owner && panel === 'clear' && (
+        <GroupAutoClearPanel
+          groupName={group.name}
+          currentDays={group.autoClearDays}
           close={close}
-          danger
-          label="移除"
-          submit={async () => {
-            await remove(group.id, target);
+          onSave={async (autoClearDays, applyToExisting) => {
+            await updateGroup(group.id, { autoClearDays, applyToExisting });
             updated();
           }}
         />
+      )}
+      {owner && panel === 'add' && (
+        <People mode="add" group={group} self={self} updated={updated} close={close} />
       )}
       {panel === 'leave' && (
         <Panel

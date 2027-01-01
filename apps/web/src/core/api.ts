@@ -65,6 +65,39 @@ const adminFiles = z.object({
   limit: z.number().int().positive(),
   offset: z.number().int().nonnegative(),
 });
+const adminUser = z.object({
+  id,
+  username: id,
+  role: shared.userRoleSchema,
+  createdAt: date,
+  deviceCount: z.number().int().nonnegative(),
+  groupCount: z.number().int().nonnegative(),
+  messageCount: z.number().int().nonnegative(),
+});
+const adminGroup = z.object({
+  id,
+  name: id,
+  ownerId: id,
+  ownerName: z.string(),
+  createdAt: date,
+  updatedAt: date,
+  autoClearDays: shared.groupAutoClearDaysSchema,
+  memberCount: z.number().int().nonnegative(),
+  messageCount: z.number().int().nonnegative(),
+  activeMessageCount: z.number().int().nonnegative(),
+  attachmentCount: z.number().int().nonnegative(),
+  storageBytes: z.number().int().nonnegative(),
+  lastMessageAt: nullable,
+});
+const adminGroups = z.object({
+  groups: adminGroup.array(),
+  summary: z.object({
+    totalGroups: z.number().int().nonnegative(),
+    totalMessages: z.number().int().nonnegative(),
+    activeMessages: z.number().int().nonnegative(),
+    totalStorageBytes: z.number().int().nonnegative(),
+  }),
+});
 const device = z.object({ id, name: id, identityKey: shared.base64Key32Schema, createdAt: date });
 const devices = device.extend({ lastSeenAt: date }).array();
 const envelope = shared.messageEnvelopeInputSchema.omit({ recipientDeviceId: true });
@@ -89,12 +122,14 @@ const meta = z.object({
   recalledAt: nullable,
   destroyedAt: nullable,
   hasAttachments: z.boolean(),
+  readCount: z.number().int().min(1).default(1),
 });
 const groupMeta = meta.omit({ recipientId: true }).extend({ groupId: id, sessionId: id });
 const groupDetail = z.object({
   id,
   name: id,
   ownerId: id,
+  autoClearDays: shared.groupAutoClearDaysSchema,
   createdAt: date,
   members: z
     .object({
@@ -221,6 +256,34 @@ export class ApiClient {
       shared.adminSettingsSchema.parse(body),
     );
   }
+  adminUsers() {
+    return this.json(z.object({ users: adminUser.array() }), '/api/admin/users');
+  }
+  updateAdminUserRole(userId: string, role: shared.UserRole) {
+    return this.json(
+      z.object({ user: adminUser }),
+      `/api/admin/users/${segment(userId)}/role`,
+      'PATCH',
+      shared.updateAdminUserRoleRequestSchema.parse({ role }),
+    );
+  }
+  deleteAdminUser(userId: string) {
+    return this.empty(`/api/admin/users/${segment(userId)}`, 'DELETE');
+  }
+  adminGroups() {
+    return this.json(adminGroups, '/api/admin/groups');
+  }
+  updateAdminGroup(groupId: string, body: shared.UpdateAdminGroupRequest) {
+    return this.json(
+      z.object({ group: adminGroup }),
+      `/api/admin/groups/${segment(groupId)}`,
+      'PATCH',
+      shared.updateAdminGroupRequestSchema.parse(body),
+    );
+  }
+  deleteAdminGroup(groupId: string) {
+    return this.empty(`/api/admin/groups/${segment(groupId)}`, 'DELETE');
+  }
   invites() {
     return this.json(
       z.object({
@@ -333,6 +396,18 @@ export class ApiClient {
   recallGroupMessage(key: string, mid: string) {
     return this.empty(`${groupPath(key)}/messages/${segment(mid)}`, 'DELETE');
   }
+  markGroupMessagesRead(key: string, messageIds: string[]) {
+    return this.json(
+      z.object({
+        items: z
+          .object({ id, messageId: id, readCount: z.number().int().min(1) })
+          .array(),
+      }),
+      groupPath(key) + '/read',
+      'POST',
+      shared.markReadRequestSchema.parse({ messageIds }),
+    );
+  }
   conversations() {
     return this.json(
       z.object({
@@ -376,6 +451,18 @@ export class ApiClient {
   recall(key: string) {
     return this.empty('/api/messages/' + segment(key), 'DELETE');
   }
+  markMessagesRead(peer: string, messageIds: string[]) {
+    return this.json(
+      z.object({
+        items: z
+          .object({ id, messageId: id, readCount: z.number().int().min(1) })
+          .array(),
+      }),
+      `/api/conversations/${segment(peer)}/read`,
+      'POST',
+      shared.markReadRequestSchema.parse({ messageIds }),
+    );
+  }
   upload(body: Blob | ReadableStream<Uint8Array>) {
     return this.json(
       z.object({ id, size: z.number().int().positive() }),
@@ -392,6 +479,7 @@ const frame = <T extends shared.WsEventName, D extends z.ZodTypeAny>(type: T, da
   z.object({ type: z.literal(type), data });
 const message = z.object({ id, messageId: id });
 const groupEvent = message.extend({ groupId: id });
+const readItem = z.object({ id, messageId: id, readCount: z.number().int().min(1) });
 const events = z.discriminatedUnion('type', [
   frame(
     'group.updated',
@@ -400,11 +488,16 @@ const events = z.discriminatedUnion('type', [
   frame('group.deleted', z.object({ groupId: id, id })),
   frame('group.session_key', z.object({ groupId: id, sessionId: id, senderDeviceId: id })),
   frame('group.message.new', groupMeta),
+  frame(
+    'group.message.read',
+    z.object({ groupId: id, readerId: id, items: readItem.array() }),
+  ),
   frame('group.message.revealed', groupEvent.extend({ revealedAt: date, destroyAt: nullable })),
   frame('group.message.destroyed', groupEvent.extend({ destroyedAt: date })),
   frame('group.message.recalled', groupEvent.extend({ recalledAt: date })),
   frame('group.message.expired', groupEvent),
   frame('message.new', meta.extend({ recipientDeviceIds: id.array() })),
+  frame('message.read', z.object({ peerId: id, readerId: id, items: readItem.array() })),
   frame('message.revealed', message.extend({ recipientId: id, revealedAt: date })),
   frame('message.destroyed', message.extend({ destroyedAt: date })),
   frame('message.recalled', message.extend({ recalledAt: date })),

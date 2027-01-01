@@ -330,4 +330,147 @@ describe('管理员概览与服务器文件', () => {
     );
     expect(r4.status).toBe(401);
   });
+
+  it('后台成员管理支持查询、角色切换、删除保护与删号群主移交', async () => {
+    const { admin, bob } = await setup();
+    const guest = createApiClient(s.baseUrl);
+    expect((await guest.request('GET', '/api/admin/users')).status).toBe(401);
+    expect((await bob.request('GET', '/api/admin/users')).status).toBe(403);
+
+    const list = (await admin.request('GET', '/api/admin/users')).data as {
+      users: Array<{
+        id: string;
+        username: string;
+        role: 'admin' | 'user';
+        deviceCount: number;
+        groupCount: number;
+        messageCount: number;
+      }>;
+    };
+    expect(list.users).toHaveLength(2);
+    const adminRow = list.users.find((u) => u.username === ADMIN.username)!;
+    const bobRow = list.users.find((u) => u.username === BOB.username)!;
+    expect(adminRow).toMatchObject({ role: 'admin', deviceCount: 1 });
+    expect(bobRow).toMatchObject({ role: 'user', deviceCount: 0 });
+
+    // 不能修改或删除自身
+    expect(
+      (await admin.request('PATCH', `/api/admin/users/${adminRow.id}/role`, { role: 'user' }))
+        .status,
+    ).toBe(400);
+    expect((await admin.request('DELETE', `/api/admin/users/${adminRow.id}`)).status).toBe(400);
+
+    // 提权 bob 为管理员，再降回普通成员
+    const promoted = await admin.request('PATCH', `/api/admin/users/${bobRow.id}/role`, {
+      role: 'admin',
+    });
+    expect(promoted.status).toBe(200);
+    expect((promoted.data as { user: { role: string } }).user.role).toBe('admin');
+
+    const demoted = await admin.request('PATCH', `/api/admin/users/${bobRow.id}/role`, {
+      role: 'user',
+    });
+    expect(demoted.status).toBe(200);
+    expect((demoted.data as { user: { role: string } }).user.role).toBe('user');
+
+    // bob 创建群并拉 admin 进群；删除 bob 后群主自动移交给 admin
+    const g = await bob.request('POST', '/api/groups', {
+      name: 'Bob 群',
+      memberIds: [adminRow.id],
+    });
+    expect(g.status).toBe(201);
+    const groupId = (g.data as { group: { id: string } }).group.id;
+
+    expect((await admin.request('DELETE', `/api/admin/users/${bobRow.id}`)).status).toBe(204);
+    const detail = (await admin.request('GET', `/api/groups/${groupId}`)).data as {
+      group: { ownerId: string; members: Array<{ userId: string }> };
+    };
+    expect(detail.group.ownerId).toBe(adminRow.id);
+    expect(detail.group.members).toHaveLength(1);
+  });
+
+  it('后台群聊管理支持统计空间/消息，单群定时清空支持可选是否应用到已有历史消息', async () => {
+    let now = Date.parse('2026-06-01T00:00:00.000Z');
+    s = await startTestServer({ clock: () => now });
+    const admin = createApiClient(s.baseUrl);
+    expect((await admin.request('POST', '/api/setup/admin', ADMIN)).status).toBe(201);
+    const device = await admin.request('POST', '/api/devices', {
+      name: 'admin-dev',
+      identityKey: randomKeyB64(),
+      oneTimeKeys: [{ keyId: 'k1', key: randomKeyB64(1) }],
+    });
+    admin.deviceId = (device.data as { device: { id: string } }).device.id;
+
+    const gRes = await admin.request('POST', '/api/groups', { name: '清空策略测试群' });
+    expect(gRes.status).toBe(201);
+    const groupId = (gRes.data as { group: { id: string } }).group.id;
+
+    // 上传附件并发送一条旧消息（模拟 10 天前发出）
+    const blob = await admin.request('POST', '/api/attachments', Buffer.from('0123456789'), {
+      'content-type': 'application/octet-stream',
+    });
+    const aid = (blob.data as { id: string }).id;
+    const oldMsg = await admin.request('POST', `/api/groups/${groupId}/messages`, {
+      senderDeviceId: admin.deviceId,
+      sessionId: 'sess-1',
+      ciphertext: 'c2VjcmV0',
+      burn: { mode: 'off' },
+      retention: { mode: 'forever' },
+      attachmentIds: [aid],
+    });
+    expect(oldMsg.status).toBe(201);
+    expect((oldMsg.data as { message: { expiresAt: string | null } }).message.expiresAt).toBeNull();
+
+    // 推进 10 天
+    now += 10 * 86_400_000;
+
+    // 先仅设置 7 天清空但不勾选 applyToExisting：旧消息保持有效，新消息自动带 7 天 expiresAt
+    const patchOnlyNew = await admin.request('PATCH', `/api/admin/groups/${groupId}`, {
+      autoClearDays: 7,
+      applyToExisting: false,
+    });
+    expect(patchOnlyNew.status).toBe(200);
+    expect(
+      (patchOnlyNew.data as { group: { autoClearDays: number; activeMessageCount: number } }).group,
+    ).toMatchObject({ autoClearDays: 7, activeMessageCount: 1 });
+
+    const newMsg = await admin.request('POST', `/api/groups/${groupId}/messages`, {
+      senderDeviceId: admin.deviceId,
+      sessionId: 'sess-1',
+      ciphertext: 'bmV3bXNn',
+      burn: { mode: 'off' },
+      retention: { mode: 'forever' },
+    });
+    expect(newMsg.status).toBe(201);
+    const newExp = (newMsg.data as { message: { expiresAt: string | null } }).message.expiresAt;
+    expect(newExp).toBe(new Date(now + 7 * 86_400_000).toISOString());
+
+    // 查询群聊统计
+    const stats = (await admin.request('GET', '/api/admin/groups')).data as {
+      summary: { totalGroups: number; totalMessages: number; activeMessages: number; totalStorageBytes: number };
+      groups: Array<{ id: string; storageBytes: number; messageCount: number; activeMessageCount: number }>;
+    };
+    expect(stats.summary).toMatchObject({
+      totalGroups: 1,
+      totalMessages: 2,
+      activeMessages: 2,
+      totalStorageBytes: 10,
+    });
+
+    // 勾选 applyToExisting=true 再次设置 7 天清空：10 天前的旧消息立即被清扫，刚发的新消息保留
+    const patchApply = await admin.request('PATCH', `/api/admin/groups/${groupId}`, {
+      autoClearDays: 7,
+      applyToExisting: true,
+    });
+    expect(patchApply.status).toBe(200);
+    expect(
+      (patchApply.data as { group: { activeMessageCount: number; storageBytes: number } }).group,
+    ).toMatchObject({ activeMessageCount: 1, storageBytes: 0 });
+
+    // 解散群聊
+    expect((await admin.request('DELETE', `/api/admin/groups/${groupId}`)).status).toBe(204);
+    expect(
+      ((await admin.request('GET', '/api/admin/groups')).data as { groups: unknown[] }).groups,
+    ).toHaveLength(0);
+  });
 });

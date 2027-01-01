@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { RefreshCw, Ticket } from 'lucide-react';
+import { Copy, Link2, RefreshCw, Ticket } from 'lucide-react';
 import {
   INVITE_DEFAULT_EXPIRES_SECONDS,
   INVITE_MAX_EXPIRES_SECONDS,
@@ -8,8 +8,8 @@ import {
 } from '@seplex/shared';
 import { api } from '@/lib/device';
 import { explain, formatDateTime } from '@/lib/account';
+import { cn } from '@/lib/utils';
 import { Button } from './ui/button';
-import { Card, CardContent, CardHeader, CardTitle } from './ui/card';
 import { Label } from './ui/label';
 import { Sheet, SheetClose, SheetContent, SheetDescription, SheetTitle } from './ui/sheet';
 import { Skeleton } from './ui/skeleton';
@@ -119,18 +119,21 @@ export function Invites() {
   }
 
   const alert = error && (
-    <p role="alert" className="text-sm text-destructive">
+    <p role="alert" className="rounded-xl bg-destructive/10 p-3 text-sm text-destructive">
       {error}
     </p>
   );
+
   return (
-    <>
-      <Card className="flex items-center justify-between gap-4 p-5">
+    <div className="grid max-w-3xl min-w-0 divide-y divide-border/75">
+      <div className="flex items-center justify-between gap-4 pb-6">
         <div>
-          <Label htmlFor="public-registration" className="text-base font-semibold">
+          <Label htmlFor="public-registration" className="text-sm font-medium">
             公开注册
           </Label>
-          <p className="mt-1 text-sm text-muted-foreground">开启后无需邀请码即可注册。</p>
+          <p className="mt-0.5 text-xs text-muted-foreground">
+            开启后，访问站点的用户无需邀请码即可直接创建普通账号。
+          </p>
         </div>
         <input
           id="public-registration"
@@ -141,24 +144,24 @@ export function Invites() {
           disabled={busy || open === undefined}
           onChange={() => void toggleRegistration()}
         />
-      </Card>
-      <Card className="min-w-0">
-        <CardHeader className="flex items-center justify-between pt-5">
-          <CardTitle className="flex items-center gap-2 text-base font-semibold">
-            <Ticket size={18} className="text-muted-foreground" />
+      </div>
+      <div className="min-w-0 pt-6">
+        <div className="flex items-center justify-between pb-4">
+          <h3 className="flex items-center gap-2 text-base font-semibold">
+            <Ticket size={17} className="text-primary" />
             邀请管理
-          </CardTitle>
+          </h3>
           <Button
             variant="ghost"
-            className="px-0"
+            className="size-8.5 min-h-0 min-w-0 rounded-full p-0 text-muted-foreground"
             aria-label="刷新邀请列表"
             disabled={busy}
             onClick={() => void refresh()}
           >
-            <RefreshCw className={busy ? 'animate-spin' : undefined} />
+            <RefreshCw size={15} className={busy ? 'animate-spin' : undefined} />
           </Button>
-        </CardHeader>
-        <CardContent className="space-y-4 pt-1">
+        </div>
+        <div className="space-y-4">
           <form
             className="flex flex-wrap items-end gap-3 border-b border-border/70 pb-5"
             onSubmit={(event) => {
@@ -169,7 +172,7 @@ export function Invites() {
             <div className="grid w-full gap-1.5 sm:w-28">
               <Label
                 htmlFor="invite-uses"
-                className="text-[13px] font-normal text-muted-foreground"
+                className="text-xs font-medium text-muted-foreground"
               >
                 使用次数
               </Label>
@@ -181,20 +184,20 @@ export function Invites() {
                 max={INVITE_MAX_USES}
                 value={uses}
                 disabled={busy}
-                className="h-11 w-full rounded-lg border border-input bg-card px-3 text-base transition-colors focus-visible:border-primary focus-visible:ring-2 focus-visible:ring-primary/15 focus-visible:outline-none disabled:opacity-55"
+                className="h-10 w-full rounded-xl border border-input bg-card px-3 text-sm transition-colors focus-visible:border-primary focus-visible:ring-2 focus-visible:ring-primary/15 focus-visible:outline-none disabled:opacity-55"
                 onChange={(e) => setUses(e.target.value)}
               />
             </div>
             <div className="grid min-w-32 flex-1 gap-1.5 sm:flex-none sm:basis-40">
               <Label
                 htmlFor="invite-duration"
-                className="text-[13px] font-normal text-muted-foreground"
+                className="text-xs font-medium text-muted-foreground"
               >
                 有效期
               </Label>
               <select
                 id="invite-duration"
-                className="h-11 w-full rounded-lg border border-input bg-card px-2.5 text-base transition-colors focus-visible:border-primary focus-visible:ring-2 focus-visible:ring-primary/15 focus-visible:outline-none disabled:opacity-55"
+                className="h-10 w-full rounded-xl border border-input bg-card px-3 text-sm transition-colors focus-visible:border-primary focus-visible:ring-2 focus-visible:ring-primary/15 focus-visible:outline-none disabled:opacity-55"
                 value={seconds}
                 disabled={busy}
                 onChange={(e) => setSeconds(Number(e.target.value))}
@@ -210,7 +213,7 @@ export function Invites() {
               <div className="grid w-full gap-1.5 sm:w-36">
                 <Label
                   htmlFor="invite-minutes"
-                  className="text-[13px] font-normal text-muted-foreground"
+                  className="text-xs font-medium text-muted-foreground"
                 >
                   有效分钟数
                 </Label>
@@ -223,46 +226,41 @@ export function Invites() {
                     max={INVITE_MAX_EXPIRES_SECONDS / 60}
                     value={minutes}
                     disabled={busy}
-                    className="h-11 w-full rounded-lg border border-input bg-card px-3 text-base transition-colors focus-visible:border-primary focus-visible:ring-2 focus-visible:ring-primary/15 focus-visible:outline-none disabled:opacity-55"
+                    className="h-10 w-full rounded-xl border border-input bg-card px-3 text-sm transition-colors focus-visible:border-primary focus-visible:ring-2 focus-visible:ring-primary/15 focus-visible:outline-none disabled:opacity-55"
                     onChange={(e) => setMinutes(e.target.value)}
                   />
-                  <span className="shrink-0 text-sm text-muted-foreground">分钟</span>
+                  <span className="shrink-0 text-xs text-muted-foreground">分钟</span>
                 </div>
               </div>
             )}
-            <Button disabled={busy} type="submit" className="w-full sm:w-auto">
+            <Button disabled={busy} type="submit" className="h-10 w-full rounded-full px-5 sm:w-auto">
               {busy ? '处理中…' : '创建邀请'}
             </Button>
           </form>
-          <p className="text-sm text-muted-foreground">每次注册消耗一次使用次数。</p>
+          <p className="text-xs text-muted-foreground">每次成功注册消耗一次使用次数。</p>
           {!target && alert}
           {items === undefined && !error && (
-            <ul aria-label="正在加载邀请" className="divide-y">
+            <ul aria-label="正在加载邀请" className="divide-y divide-border/70">
               {Array.from({ length: 2 }, (_, index) => (
                 <li key={index} className="space-y-2 pt-4 pb-3 last:pb-0">
                   <div className="flex items-center gap-2">
                     <Skeleton className="h-5 w-64 max-w-[70%]" />
-                    <Skeleton className="h-4 w-8" />
+                    <Skeleton className="h-5 w-12 rounded-full" />
                   </div>
                   <Skeleton className="h-4 w-full" />
-                  <div className="flex flex-wrap gap-x-5 gap-y-1">
-                    <Skeleton className="h-5 w-24" />
-                    <Skeleton className="h-4 w-32" />
-                    <Skeleton className="h-4 w-36" />
-                  </div>
                   <div className="flex flex-wrap gap-2">
-                    <Skeleton className="h-11 w-24 rounded-lg" />
-                    <Skeleton className="h-11 w-24 rounded-lg" />
+                    <Skeleton className="h-9 w-24 rounded-full" />
+                    <Skeleton className="h-9 w-24 rounded-full" />
                   </div>
                 </li>
               ))}
             </ul>
           )}
           {!busy && !error && items?.length === 0 && (
-            <p className="py-4 text-center text-sm text-muted-foreground">暂无邀请</p>
+            <p className="py-6 text-center text-sm text-muted-foreground">暂无邀请记录</p>
           )}
           {items && items.length > 0 && (
-            <ul className="divide-y">
+            <ul className="divide-y divide-border/70">
               {items.map((item) => {
                 const status = statusOf(item, now);
                 const link = `${location.origin}${location.pathname}#/register?invite=${encodeURIComponent(item.code)}`;
@@ -270,26 +268,32 @@ export function Invites() {
                   <li
                     key={item.id}
                     data-invite-id={item.id}
-                    className="space-y-2 pt-4 pb-3 last:pb-0"
+                    className="space-y-2.5 pt-4 pb-4 last:pb-0"
                   >
                     <div className="flex flex-wrap items-center gap-2">
-                      <code className="min-w-0 select-all break-all">{item.code}</code>
+                      <code className="min-w-0 rounded-lg bg-muted px-2 py-1 font-mono text-xs select-all break-all">
+                        {item.code}
+                      </code>
                       <span
-                        className={
+                        className={cn(
+                          'rounded-full px-2.5 py-0.5 text-xs font-medium',
                           status === '有效'
-                            ? 'text-sm text-muted-foreground'
-                            : 'text-sm text-destructive'
-                        }
+                            ? 'bg-success/12 text-success'
+                            : status === '已吊销'
+                              ? 'bg-destructive/12 text-destructive'
+                              : 'bg-muted text-muted-foreground',
+                        )}
                       >
                         {status}
                       </span>
                     </div>
                     {status === '有效' && (
-                      <p className="text-sm">
-                        注册链接：<span className="select-all break-all text-primary">{link}</span>
+                      <p className="text-xs text-muted-foreground">
+                        注册链接：
+                        <span className="select-all break-all font-medium text-primary">{link}</span>
                       </p>
                     )}
-                    <div className="flex flex-wrap gap-x-5 gap-y-1 text-sm text-muted-foreground">
+                    <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
                       <span className="font-medium text-foreground">
                         剩余 {item.remainingUses} / {item.maxUses} 次
                       </span>
@@ -302,23 +306,25 @@ export function Invites() {
                       {status === '有效' && (
                         <Button
                           variant="outline"
-                          className="px-3"
+                          className="h-8.5 min-h-0 rounded-full px-3.5 text-xs"
                           onClick={() => void copy(link, '链接')}
                         >
+                          <Link2 size={14} />
                           复制链接
                         </Button>
                       )}
                       <Button
                         variant="outline"
-                        className="px-3"
+                        className="h-8.5 min-h-0 rounded-full px-3.5 text-xs"
                         onClick={() => void copy(item.code, '邀请码')}
                       >
+                        <Copy size={14} />
                         复制邀请码
                       </Button>
                       {(status === '有效' || status === '已过期') && (
                         <Button
                           variant="ghost"
-                          className="px-3 text-destructive"
+                          className="h-8.5 min-h-0 rounded-full px-3.5 text-xs text-destructive hover:bg-destructive/10"
                           disabled={busy}
                           onClick={() => {
                             setError('');
@@ -334,7 +340,7 @@ export function Invites() {
               })}
             </ul>
           )}
-        </CardContent>
+        </div>
         <Sheet
           open={!!target}
           onOpenChange={(open) => {
@@ -363,7 +369,7 @@ export function Invites() {
           </SheetContent>
         </Sheet>
         <Toast message={notice} onClose={() => setNotice('')} />
-      </Card>
-    </>
+      </div>
+    </div>
   );
 }

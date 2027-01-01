@@ -1,11 +1,38 @@
 import { useEffect, useState } from 'react';
+import { Check, Copy, MonitorSmartphone, ShieldCheck } from 'lucide-react';
 import { createSas } from '@/core/olm';
 import { api } from '@/lib/device';
 import { explain } from '@/lib/account';
+import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import type { Hub, Person, Signal } from './model';
 import { Panel } from './Panel';
+
+function CopyButton({ value, label }: { value: string; label: string }) {
+  const [copied, setCopied] = useState(false);
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1800);
+    } catch {
+      // 剪贴板不可用时用户仍可手动选中复制
+    }
+  }
+  return (
+    <Button
+      type="button"
+      variant="ghost"
+      aria-label={label}
+      className="h-7 min-h-0 min-w-0 shrink-0 gap-1 rounded-lg px-2 text-xs text-primary"
+      onClick={() => void copy()}
+    >
+      {copied ? <Check size={13} /> : <Copy size={13} />}
+      {copied ? '已复制' : '复制'}
+    </Button>
+  );
+}
 
 export function Verify({
   hub,
@@ -21,6 +48,7 @@ export function Verify({
   const [person, set] = useState<Person>(),
     [identity, pick] = useState(''),
     [error, fail] = useState('');
+
   useEffect(() => {
     let live = true;
     api
@@ -40,51 +68,90 @@ export function Verify({
       hub.listeners.delete(changed);
     };
   }, [id, hub]);
+
   return (
     <Panel
-      title={`核验设备 ${name}`}
+      title={`核验设备安全码 · ${name}`}
       close={close}
-      hint="请通过当面或可信语音通道逐项核对，指纹不符时停止发送敏感信息。"
+      hint="请通过当面或可信独立渠道逐项核对，如安全码不一致请暂停发送敏感信息。"
     >
-      <p className="rounded-lg bg-primary/5 p-3 text-xs text-muted-foreground">
-        本机身份公钥
-        <code className="mt-1 block select-all break-all text-sm text-primary">
+      <div className="rounded-2xl border border-primary/20 bg-accent/55 p-3.5">
+        <div className="flex items-center justify-between gap-2">
+          <span className="flex items-center gap-1.5 text-xs font-semibold text-primary">
+            <ShieldCheck size={14} />
+            本机身份公钥
+          </span>
+          <CopyButton value={hub.chat.identityKey} label="复制本机身份公钥" />
+        </div>
+        <code className="mt-1.5 block font-mono text-xs select-all break-all text-foreground/90">
           {hub.chat.identityKey}
         </code>
-      </p>
-      {error ? (
-        <p role="alert" className="text-sm text-destructive">
-          {error}
-        </p>
-      ) : !person ? (
-        <p role="status" className="py-6 text-center text-sm text-muted-foreground">
-          加载设备中…
-        </p>
-      ) : !person.devices.length ? (
-        <p className="py-6 text-center text-sm text-muted-foreground">暂无活跃设备</p>
-      ) : (
-        person.devices.map((d) => (
-          <button
-            key={d.id}
-            disabled={d.id === hub.chat.deviceId}
-            aria-pressed={identity === d.identityKey}
-            className="min-w-0 rounded-lg border px-3 py-2 text-left text-sm enabled:hover:bg-muted disabled:text-muted-foreground aria-pressed:border-primary aria-pressed:bg-primary/5"
-            onClick={() => pick(d.identityKey)}
-          >
-            {d.name}，{d.id === hub.chat.deviceId ? '本机' : '选择核验'}
-            <code className="block break-all">{d.identityKey}</code>
-          </button>
-        ))
-      )}
+      </div>
+
+      <div className="space-y-2">
+        <p className="text-xs font-semibold text-muted-foreground">第 1 步：选择对方活跃设备</p>
+        {error ? (
+          <p role="alert" className="rounded-xl bg-destructive/10 p-3 text-sm text-destructive">
+            {error}
+          </p>
+        ) : !person ? (
+          <p role="status" className="py-5 text-center text-sm text-muted-foreground">
+            加载设备中…
+          </p>
+        ) : !person.devices.length ? (
+          <p className="py-5 text-center text-sm text-muted-foreground">暂无活跃设备</p>
+        ) : (
+          <div className="space-y-1.5">
+            {person.devices.map((d) => {
+              const isSelf = d.id === hub.chat.deviceId;
+              const selected = identity === d.identityKey;
+              return (
+                <button
+                  key={d.id}
+                  type="button"
+                  disabled={isSelf}
+                  aria-pressed={selected}
+                  className={cn(
+                    'flex w-full min-w-0 items-start gap-2.5 rounded-2xl border px-3.5 py-2.5 text-left text-sm transition-colors',
+                    selected
+                      ? 'border-primary bg-accent/65'
+                      : 'border-border/80 bg-card enabled:hover:bg-muted/70 disabled:opacity-60',
+                  )}
+                  onClick={() => pick(d.identityKey)}
+                >
+                  <MonitorSmartphone
+                    size={17}
+                    className={cn('mt-0.5 shrink-0', selected ? 'text-primary' : 'text-muted-foreground')}
+                  />
+                  <span className="min-w-0 flex-1">
+                    <span className="flex items-center gap-1.5 font-medium">
+                      <span className="truncate">{d.name}</span>
+                      <span className="shrink-0 rounded-md bg-muted px-1.5 py-0.5 text-[11px] font-normal text-muted-foreground">
+                        {isSelf ? '本机' : selected ? '已选择' : '点击核验'}
+                      </span>
+                    </span>
+                    <code className="mt-1 block font-mono text-[11.5px] break-all text-muted-foreground">
+                      {d.identityKey}
+                    </code>
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
       {identity && <Exchange key={identity} local={hub.chat.identityKey} remote={identity} />}
     </Panel>
   );
 }
+
 function Exchange({ local, remote }: { local: string; remote: string }) {
   const [sas, set] = useState<Awaited<ReturnType<typeof createSas>>>(),
     [pub, change] = useState(''),
     [code, result] = useState(''),
     [error, fail] = useState('');
+
   useEffect(() => {
     let live = true;
     const opening = createSas(local);
@@ -100,42 +167,68 @@ function Exchange({ local, remote }: { local: string; remote: string }) {
     };
   }, [local]);
   useEffect(() => () => sas?.free(), [sas]);
+
+  const pubkey = sas?.getPubkey() ?? '';
+  const groups = code ? code.trim().split(/\s+/) : [];
+
   return (
-    <div className="grid min-w-0 gap-3 text-sm">
-      <p>双方选择彼此的设备，通过可信渠道交换下方临时公钥。请勿关闭窗口。</p>
-      <code className="select-all break-all rounded-lg bg-muted p-3">{sas?.getPubkey()}</code>
+    <div className="grid min-w-0 gap-3 border-t border-border/70 pt-3 text-sm">
+      <p className="text-xs font-semibold text-muted-foreground">
+        第 2 步：交换临时公钥并生成安全码（请保持窗口开启）
+      </p>
+      <div className="rounded-2xl bg-muted/75 p-3">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-xs font-medium text-muted-foreground">本机本次临时公钥</span>
+          {pubkey && <CopyButton value={pubkey} label="复制临时公钥" />}
+        </div>
+        <code className="mt-1 block font-mono text-xs select-all break-all">{pubkey || '生成中…'}</code>
+      </div>
+
       {code ? (
-        <>
-          <strong
-            role="status"
-            className="rounded-lg bg-primary/5 p-3 text-center font-mono text-lg text-primary"
-          >
-            {code}
-          </strong>
-          <p>请与对方逐组比对六组数字，全部一致才算通过。</p>
-        </>
+        <div className="space-y-3 rounded-2xl border border-success/30 bg-success/10 p-4 text-center">
+          <p className="text-xs font-semibold text-success">请与对方逐组核对以下安全码</p>
+          <div role="status" className="grid grid-cols-3 gap-2">
+            {groups.map((part, idx) => (
+              <strong
+                key={idx}
+                className="rounded-xl bg-card px-2 py-2.5 font-mono text-lg tracking-wider text-foreground shadow-xs"
+              >
+                {part}
+              </strong>
+            ))}
+          </div>
+          <p className="text-xs text-muted-foreground">全部六组数字完全一致即表示设备身份可信。</p>
+        </div>
       ) : (
         <>
           <Input
             aria-label="对方临时公钥"
-            placeholder="粘贴对方临时公钥"
+            placeholder="粘贴对方发来的临时公钥"
             value={pub}
-            onChange={(e) => change(e.target.value)}
+            onChange={(e) => {
+              change(e.target.value);
+              if (error) fail('');
+            }}
           />
           <Button
+            className="rounded-xl"
             disabled={!sas || !pub.trim()}
             onClick={() => {
               try {
                 if (!/^[A-Za-z0-9+/]{43}=?$/.test(pub.trim())) throw new Error();
                 result(sas!.confirm(pub.trim(), remote));
               } catch {
-                fail('临时公钥无效，请关闭后重新核验');
+                fail('临时公钥无效，请确认完整粘贴或关闭后重新核验');
               }
             }}
           >
             生成安全码
           </Button>
-          {error && <p role="alert">{error}</p>}
+          {error && (
+            <p role="alert" className="rounded-xl bg-destructive/10 px-3 py-2 text-xs text-destructive">
+              {error}
+            </p>
+          )}
         </>
       )}
     </div>

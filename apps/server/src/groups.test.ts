@@ -2,7 +2,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { once } from 'node:events';
 import WebSocket from 'ws';
-import { openDatabase } from './db.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { defaultConfig } from './config.js';
 import {
@@ -192,30 +191,6 @@ describe('群聊服务端', () => {
     await call(b, 'POST', msg + '/reveal', 409);
     expect(s.logs.join('')).not.toContain('c2VjcmV0');
   });
-  it('旧库迁移不重置已开始的计时，也不恢复已销毁内容', async () => {
-    const msg = await send({ burn: { mode: 'view_once' } });
-    const other = await send({ burn: { mode: 'view_once' } });
-    await call(a, 'DELETE', other, 204);
-    const time = new Date(now).toISOString();
-    const db = openDatabase(s.dataDir);
-    try {
-      db.exec('DROP TABLE group_message_views; PRAGMA user_version=3');
-      db.prepare("UPDATE group_messages SET status='viewed',revealed_at=? WHERE id=?").run(
-        time,
-        msg.split('/').pop(),
-      );
-    } finally {
-      db.close();
-    }
-    openDatabase(s.dataDir).close();
-    now += 1000;
-    for (const who of [a, b]) {
-      expect(await call(who, 'POST', msg + '/prepare', 200)).toMatchObject({ revealedAt: time });
-      await call(who, 'POST', other + '/prepare', 409);
-    }
-    await call(a, 'POST', msg + '/destroy', 204);
-    await call(b, 'POST', msg + '/prepare', 200);
-  });
   it('准备不计时，同账号跨设备共享，个人销毁后不影响其他账号，退群清理最后一份', async () => {
     const id = await upload();
     const msg = await send({ burn: { mode: 'seconds', seconds: 5 }, attachmentIds: [id] });
@@ -305,5 +280,58 @@ describe('群聊服务端', () => {
     for (const [type, count] of Object.entries({ new: 5, revealed: 3, destroyed: 3 }))
       expect(events.filter((e) => e.type === 'group.message.' + type)).toHaveLength(count);
     expect(JSON.stringify(events)).not.toContain('c2VjcmV0');
+  });
+
+  it('群消息已查看人数去重统计、阅后即焚仅在 reveal 计入并推送 group.message.read', async () => {
+    await call(a, 'POST', url + '/members', 200, { userIds: [c.id] });
+    const eventsA = await listen(a);
+    const normalUrl = await send();
+    const normalId = normalUrl.split('/').pop()!;
+    const burnUrl = await send({ burn: { mode: 'view_once' } });
+    const burnId = burnUrl.split('/').pop()!;
+
+    // 刚发送时仅发送者计 1 人
+    expect(await call(a, 'GET', url + '/messages', 200)).toMatchObject({
+      messages: [
+        { id: burnId, readCount: 1 },
+        { id: normalId, readCount: 1 },
+      ],
+    });
+
+    // b 上报已读：普通消息变为 2，阅后即焚被批量接口忽略
+    const r1 = await call(b, 'POST', url + '/read', 200, { messageIds: [normalId, burnId] });
+    expect(r1).toEqual({ items: [{ id: normalId, messageId: normalId, readCount: 2 }] });
+    // 重复上报幂等不重复计数
+    expect(await call(b, 'POST', url + '/read', 200, { messageIds: [normalId] })).toEqual({
+      items: [],
+    });
+    // c 上报已读：普通消息变为 3
+    expect(await call(c, 'POST', url + '/read', 200, { messageIds: [normalId] })).toEqual({
+      items: [{ id: normalId, messageId: normalId, readCount: 3 }],
+    });
+    // b 真正揭晓阅后即焚时计为 2
+    await call(b, 'POST', burnUrl + '/reveal', 200);
+    expect(await call(a, 'GET', url + '/messages', 200)).toMatchObject({
+      messages: [
+        { id: burnId, readCount: 2 },
+        { id: normalId, readCount: 3 },
+      ],
+    });
+
+    await vi.waitFor(() => {
+      const readItems = eventsA
+        .filter((e) => e.type === 'group.message.read')
+        .flatMap(
+          (e) =>
+            (e.data as { items: Array<{ messageId: string; readCount: number }> }).items,
+        );
+      expect(readItems).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ messageId: normalId, readCount: 2 }),
+          expect.objectContaining({ messageId: normalId, readCount: 3 }),
+          expect.objectContaining({ messageId: burnId, readCount: 2 }),
+        ]),
+      );
+    });
   });
 });

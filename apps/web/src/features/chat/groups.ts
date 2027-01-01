@@ -1,5 +1,11 @@
 import { z } from 'zod';
-import { CLIENT_HEADER, CLIENT_HEADER_VALUE, DEVICE_HEADER } from '@seplex/shared';
+import {
+  CLIENT_HEADER,
+  CLIENT_HEADER_VALUE,
+  DEVICE_HEADER,
+  groupAutoClearDaysSchema,
+  type UpdateGroupRequest,
+} from '@seplex/shared';
 import { ApiError } from '@/core/api';
 import { api } from '@/lib/device';
 
@@ -12,6 +18,7 @@ const segment = (v: string) => encodeURIComponent(key.parse(v));
 const summary = z.object({
   id: key,
   name: z.string().min(1).max(64),
+  autoClearDays: groupAutoClearDaysSchema,
   memberCount: z.number().int(),
   lastMessageAt: z.string().datetime({ offset: true }).nullable(),
 });
@@ -46,12 +53,18 @@ async function request(path: string, method = 'GET', body?: unknown) {
 export async function listGroups() {
   return z.object({ groups: summary.array() }).parse(await request('')).groups;
 }
-export async function createGroup(name: string, memberIds: string[]) {
+export async function createGroup(
+  name: string,
+  memberIds: string[],
+  autoClearDays: number | null = null,
+) {
   return z
     .object({ group: summary.pick({ id: true, name: true }) })
-    .parse(await request('', 'POST', { name, memberIds })).group;
+    .parse(await request('', 'POST', { name, memberIds, autoClearDays })).group;
 }
-export const rename = (id: string, name: string) => request('/' + segment(id), 'PATCH', { name });
+export const updateGroup = (id: string, body: UpdateGroupRequest) =>
+  request('/' + segment(id), 'PATCH', body);
+export const rename = (id: string, name: string) => updateGroup(id, { name });
 export const add = (id: string, userIds: string[]) =>
   request(`/${segment(id)}/members`, 'POST', { userIds });
 export const remove = (id: string, user: string) =>

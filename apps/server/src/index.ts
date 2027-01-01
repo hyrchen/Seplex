@@ -34,14 +34,19 @@ import {
   createMessageRequestSchema,
   historyQuerySchema,
   loginRequestSchema,
+  markReadRequestSchema,
   registerRequestSchema,
   registrationSettingsSchema,
   replenishOneTimeKeysRequestSchema,
   retentionPolicySchema,
   setupAdminRequestSchema,
+  updateAdminGroupRequestSchema,
+  updateAdminUserRoleRequestSchema,
   type AdminFileInfo,
+  type AdminGroupInfo,
   type AdminSettings,
   type AdminStorageFile,
+  type AdminUserInfo,
   type BurnPolicy,
   type MessageMeta,
   type RetentionPolicy,
@@ -505,10 +510,14 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     return expiredCount;
   };
 
+  const privateReadCountStmt = db.prepare(
+    'SELECT COUNT(*) FROM message_reads WHERE message_id = ? AND user_id != ?',
+  );
   const messageMeta = (row: MessageRow, hasAttachments?: boolean): MessageMeta => {
     const att =
       hasAttachments ??
       Boolean(db.prepare('SELECT 1 FROM attachments WHERE message_id = ? LIMIT 1').get(row.id));
+    const otherReads = Number(privateReadCountStmt.pluck().get(row.id, row.sender_id) ?? 0);
     return {
       id: row.id,
       senderId: row.sender_id,
@@ -523,6 +532,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       recalledAt: row.recalled_at,
       destroyedAt: row.destroyed_at,
       hasAttachments: att,
+      readCount: 1 + otherReads,
     };
   };
 
@@ -941,6 +951,268 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       limit,
       offset,
     };
+  });
+
+  // ---------- 管理员：成员管理与群聊管理 ----------
+  app.get('/api/admin/users', async (req) => {
+    requireAdmin(req);
+    const rows = db
+      .prepare(
+        `SELECT u.id, u.username, u.role, u.created_at AS createdAt,
+          (SELECT COUNT(*) FROM devices WHERE user_id = u.id) AS deviceCount,
+          (SELECT COUNT(*) FROM group_members WHERE user_id = u.id) AS groupCount,
+          (SELECT COUNT(*) FROM messages WHERE sender_id = u.id) +
+            (SELECT COUNT(*) FROM group_messages WHERE sender_id = u.id) AS messageCount
+         FROM users u
+         ORDER BY CASE WHEN u.role = 'admin' THEN 0 ELSE 1 END, u.created_at ASC`,
+      )
+      .all() as AdminUserInfo[];
+    return { users: rows };
+  });
+
+  app.patch<{ Params: { id: string } }>('/api/admin/users/:id/role', async (req) => {
+    const actor = requireAdmin(req);
+    const { role } = parseBody(updateAdminUserRoleRequestSchema, req.body);
+    const target = db
+      .prepare('SELECT id, username, role, created_at FROM users WHERE id = ?')
+      .get(req.params.id) as UserRow | undefined;
+    if (!target) throw new AppError(404, API_ERROR_CODES.NOT_FOUND, '成员不存在');
+    if (target.id === actor.id) {
+      throw new AppError(400, API_ERROR_CODES.VALIDATION_ERROR, '不能修改自己的角色');
+    }
+    if (target.role === 'admin' && role !== 'admin') {
+      const adminCount = Number(
+        (db.prepare("SELECT COUNT(*) AS c FROM users WHERE role = 'admin'").get() as { c: number })
+          .c,
+      );
+      if (adminCount <= 1) {
+        throw new AppError(400, API_ERROR_CODES.VALIDATION_ERROR, '至少保留一位管理员');
+      }
+    }
+    db.prepare('UPDATE users SET role = ? WHERE id = ?').run(role, target.id);
+    const updatedUser = db
+      .prepare(
+        `SELECT u.id, u.username, u.role, u.created_at AS createdAt,
+          (SELECT COUNT(*) FROM devices WHERE user_id = u.id) AS deviceCount,
+          (SELECT COUNT(*) FROM group_members WHERE user_id = u.id) AS groupCount,
+          (SELECT COUNT(*) FROM messages WHERE sender_id = u.id) +
+            (SELECT COUNT(*) FROM group_messages WHERE sender_id = u.id) AS messageCount
+         FROM users u WHERE u.id = ?`,
+      )
+      .get(target.id) as AdminUserInfo;
+    return { user: updatedUser };
+  });
+
+  app.delete<{ Params: { id: string } }>('/api/admin/users/:id', async (req, reply) => {
+    const actor = requireAdmin(req);
+    const target = db
+      .prepare('SELECT id, username, role FROM users WHERE id = ?')
+      .get(req.params.id) as Pick<UserRow, 'id' | 'username' | 'role'> | undefined;
+    if (!target) throw new AppError(404, API_ERROR_CODES.NOT_FOUND, '成员不存在');
+    if (target.id === actor.id) {
+      throw new AppError(400, API_ERROR_CODES.VALIDATION_ERROR, '不能删除当前登录的管理员账号');
+    }
+    if (target.role === 'admin') {
+      const adminCount = Number(
+        (db.prepare("SELECT COUNT(*) AS c FROM users WHERE role = 'admin'").get() as { c: number })
+          .c,
+      );
+      if (adminCount <= 1) {
+        throw new AppError(400, API_ERROR_CODES.VALIDATION_ERROR, '不能删除最后一位管理员');
+      }
+    }
+    const nowIso = toIso(nowMs());
+    const blobsToDelete: string[] = [];
+    const updatedGroups: Array<{
+      groupId: string;
+      id: string;
+      name: string;
+      ownerId: string;
+      memberIds: string[];
+    }> = [];
+    db.transaction(() => {
+      // 处理该用户创建的群聊：有其他成员则移交群主，否则随账号删除并清理附件
+      const ownedGroups = db
+        .prepare('SELECT id, name FROM groups WHERE owner_id = ?')
+        .all(target.id) as Array<{ id: string; name: string }>;
+      for (const g of ownedGroups) {
+        const others = db
+          .prepare(
+            'SELECT user_id FROM group_members WHERE group_id = ? AND user_id != ? ORDER BY joined_at, rowid',
+          )
+          .pluck()
+          .all(g.id, target.id) as string[];
+        if (others.length === 0) {
+          const gFiles = db
+            .prepare(
+              'DELETE FROM attachments WHERE group_message_id IN (SELECT id FROM group_messages WHERE group_id = ?) RETURNING id',
+            )
+            .pluck()
+            .all(g.id) as string[];
+          blobsToDelete.push(...gFiles);
+          db.prepare('DELETE FROM groups WHERE id = ?').run(g.id);
+        } else {
+          const nextOwner = others[0]!;
+          db.prepare("UPDATE group_members SET role = 'owner' WHERE group_id = ? AND user_id = ?").run(
+            g.id,
+            nextOwner,
+          );
+          db.prepare('UPDATE groups SET owner_id = ?, updated_at = ? WHERE id = ?').run(
+            nextOwner,
+            nowIso,
+            g.id,
+          );
+          updatedGroups.push({
+            groupId: g.id,
+            id: g.id,
+            name: g.name,
+            ownerId: nextOwner,
+            memberIds: others,
+          });
+        }
+      }
+      // 收集该用户持有的其余附件，并在删除用户后从磁盘清除
+      const ownBlobs = db
+        .prepare('SELECT id FROM attachments WHERE owner_id = ?')
+        .pluck()
+        .all(target.id) as string[];
+      blobsToDelete.push(...ownBlobs);
+      db.prepare('DELETE FROM users WHERE id = ?').run(target.id);
+    })();
+    for (const blobId of new Set(blobsToDelete)) unlinkBlob(blobId);
+    for (const g of updatedGroups) {
+      for (const uid of g.memberIds) hub.sendToUser(uid, WS_EVENTS.GROUP_UPDATED, g);
+    }
+    return reply.code(204).send();
+  });
+
+  function readAdminGroup(groupId: string): AdminGroupInfo | undefined {
+    return db
+      .prepare(
+        `SELECT g.id, g.name, g.owner_id AS ownerId,
+          COALESCE(u.username, '—') AS ownerName,
+          g.created_at AS createdAt,
+          g.updated_at AS updatedAt,
+          g.auto_clear_days AS autoClearDays,
+          (SELECT COUNT(*) FROM group_members WHERE group_id = g.id) AS memberCount,
+          (SELECT COUNT(*) FROM group_messages WHERE group_id = g.id) AS messageCount,
+          (SELECT COUNT(*) FROM group_messages WHERE group_id = g.id AND status IN ('active', 'viewed')) AS activeMessageCount,
+          (SELECT COUNT(*) FROM attachments a JOIN group_messages gm ON gm.id = a.group_message_id WHERE gm.group_id = g.id) AS attachmentCount,
+          COALESCE((SELECT SUM(a.size) FROM attachments a JOIN group_messages gm ON gm.id = a.group_message_id WHERE gm.group_id = g.id), 0) AS storageBytes,
+          (SELECT MAX(created_at) FROM group_messages WHERE group_id = g.id) AS lastMessageAt
+         FROM groups g
+         LEFT JOIN users u ON u.id = g.owner_id
+         WHERE g.id = ?`,
+      )
+      .get(groupId) as AdminGroupInfo | undefined;
+  }
+
+  app.get('/api/admin/groups', async (req) => {
+    requireAdmin(req);
+    sweepExpired();
+    const groups = db
+      .prepare(
+        `SELECT g.id, g.name, g.owner_id AS ownerId,
+          COALESCE(u.username, '—') AS ownerName,
+          g.created_at AS createdAt,
+          g.updated_at AS updatedAt,
+          g.auto_clear_days AS autoClearDays,
+          (SELECT COUNT(*) FROM group_members WHERE group_id = g.id) AS memberCount,
+          (SELECT COUNT(*) FROM group_messages WHERE group_id = g.id) AS messageCount,
+          (SELECT COUNT(*) FROM group_messages WHERE group_id = g.id AND status IN ('active', 'viewed')) AS activeMessageCount,
+          (SELECT COUNT(*) FROM attachments a JOIN group_messages gm ON gm.id = a.group_message_id WHERE gm.group_id = g.id) AS attachmentCount,
+          COALESCE((SELECT SUM(a.size) FROM attachments a JOIN group_messages gm ON gm.id = a.group_message_id WHERE gm.group_id = g.id), 0) AS storageBytes,
+          (SELECT MAX(created_at) FROM group_messages WHERE group_id = g.id) AS lastMessageAt
+         FROM groups g
+         LEFT JOIN users u ON u.id = g.owner_id
+         ORDER BY storageBytes DESC, messageCount DESC, g.created_at DESC`,
+      )
+      .all() as AdminGroupInfo[];
+    const summary = groups.reduce(
+      (acc, g) => ({
+        totalGroups: acc.totalGroups + 1,
+        totalMessages: acc.totalMessages + g.messageCount,
+        activeMessages: acc.activeMessages + g.activeMessageCount,
+        totalStorageBytes: acc.totalStorageBytes + g.storageBytes,
+      }),
+      { totalGroups: 0, totalMessages: 0, activeMessages: 0, totalStorageBytes: 0 },
+    );
+    return { groups, summary };
+  });
+
+  app.patch<{ Params: { id: string } }>('/api/admin/groups/:id', async (req) => {
+    requireAdmin(req);
+    const { autoClearDays, applyToExisting } = parseBody(updateAdminGroupRequestSchema, req.body);
+    const existing = db
+      .prepare('SELECT id, name, owner_id FROM groups WHERE id = ?')
+      .get(req.params.id) as { id: string; name: string; owner_id: string } | undefined;
+    if (!existing) throw new AppError(404, API_ERROR_CODES.NOT_FOUND, '群聊不存在');
+    const time = toIso(nowMs());
+    db.transaction(() => {
+      db.prepare('UPDATE groups SET auto_clear_days = ?, updated_at = ? WHERE id = ?').run(
+        autoClearDays,
+        time,
+        existing.id,
+      );
+      if (applyToExisting && autoClearDays !== null) {
+        const ttlMs = autoClearDays * 86_400_000;
+        const rows = db
+          .prepare(
+            `SELECT id, created_at, expires_at FROM group_messages WHERE group_id = ? AND status IN ('active', 'viewed')`,
+          )
+          .all(existing.id) as Array<{ id: string; created_at: string; expires_at: string | null }>;
+        const updateExp = db.prepare('UPDATE group_messages SET expires_at = ? WHERE id = ?');
+        for (const row of rows) {
+          const candidate = Date.parse(row.created_at) + ttlMs;
+          const current = row.expires_at ? Date.parse(row.expires_at) : Infinity;
+          if (candidate < current) updateExp.run(toIso(candidate), row.id);
+        }
+      }
+    })();
+    if (applyToExisting && autoClearDays !== null) {
+      sweepExpired();
+    }
+    const memberIds = db
+      .prepare('SELECT user_id FROM group_members WHERE group_id = ?')
+      .pluck()
+      .all(existing.id) as string[];
+    for (const uid of memberIds) {
+      hub.sendToUser(uid, WS_EVENTS.GROUP_UPDATED, {
+        groupId: existing.id,
+        id: existing.id,
+        name: existing.name,
+        ownerId: existing.owner_id,
+        memberIds,
+      });
+    }
+    return { group: readAdminGroup(existing.id)! };
+  });
+
+  app.delete<{ Params: { id: string } }>('/api/admin/groups/:id', async (req, reply) => {
+    requireAdmin(req);
+    const existing = db.prepare('SELECT id FROM groups WHERE id = ?').get(req.params.id) as
+      | { id: string }
+      | undefined;
+    if (!existing) throw new AppError(404, API_ERROR_CODES.NOT_FOUND, '群聊不存在');
+    const memberIds = db
+      .prepare('SELECT user_id FROM group_members WHERE group_id = ?')
+      .pluck()
+      .all(existing.id) as string[];
+    const files = db.transaction(() => {
+      const removedFiles = db
+        .prepare(
+          'DELETE FROM attachments WHERE group_message_id IN (SELECT id FROM group_messages WHERE group_id = ?) RETURNING id',
+        )
+        .pluck()
+        .all(existing.id) as string[];
+      db.prepare('DELETE FROM groups WHERE id = ?').run(existing.id);
+      return removedFiles;
+    })();
+    for (const f of files) unlinkBlob(f);
+    for (const uid of memberIds) {
+      hub.sendToUser(uid, WS_EVENTS.GROUP_DELETED, { groupId: existing.id, id: existing.id });
+    }
+    return reply.code(204).send();
   });
 
   // ---------- 用户与设备 ----------
@@ -1399,6 +1671,50 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     },
   );
 
+  app.post<{ Params: { peerId: string } }>(
+    '/api/conversations/:peerId/read',
+    {
+      config: { rateLimit: { max: config.rateLimitGeneral, timeWindow: config.rateLimitWindowMs } },
+    },
+    async (req) => {
+      const user = requireUser(req);
+      const { messageIds } = parseBody(markReadRequestSchema, req.body);
+      const uniqueIds = [...new Set(messageIds)];
+      const nowIso = toIso(nowMs());
+      const selectMsg = db.prepare(
+        `SELECT id, sender_id FROM messages
+         WHERE id = ? AND sender_id = ? AND recipient_id = ? AND burn_mode = 'off' AND status IN ('active', 'viewed')`,
+      );
+      const insertRead = db.prepare(
+        'INSERT OR IGNORE INTO message_reads(message_id, user_id, read_at) VALUES (?, ?, ?)',
+      );
+      const updatedItems: Array<{ id: string; messageId: string; readCount: number }> = [];
+      db.transaction(() => {
+        for (const mid of uniqueIds) {
+          const row = selectMsg.get(mid, req.params.peerId, user.id) as
+            | { id: string; sender_id: string }
+            | undefined;
+          if (!row) continue;
+          const res = insertRead.run(row.id, user.id, nowIso);
+          if (res.changes > 0) {
+            const others = Number(privateReadCountStmt.pluck().get(row.id, row.sender_id) ?? 0);
+            updatedItems.push({ id: row.id, messageId: row.id, readCount: 1 + others });
+          }
+        }
+      })();
+      if (updatedItems.length > 0) {
+        const payload = {
+          peerId: req.params.peerId,
+          readerId: user.id,
+          items: updatedItems,
+        };
+        hub.sendToUser(req.params.peerId, WS_EVENTS.MESSAGE_READ, payload);
+        hub.sendToUser(user.id, WS_EVENTS.MESSAGE_READ, payload);
+      }
+      return { items: updatedItems };
+    },
+  );
+
   const registerBurnAction = (action: 'prepare' | 'reveal') =>
     app.post<{ Params: { id: string } }>(
       `/api/messages/:id/${action}`,
@@ -1438,12 +1754,27 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
             revealedAt,
             row.id,
           );
+          const readInserted = db
+            .prepare(
+              'INSERT OR IGNORE INTO message_reads(message_id, user_id, read_at) VALUES (?, ?, ?)',
+            )
+            .run(row.id, user.id, revealedAt);
           hub.sendToUser(row.sender_id, WS_EVENTS.MESSAGE_REVEALED, {
             id: row.id,
             messageId: row.id,
             recipientId: row.recipient_id,
             revealedAt,
           });
+          if (readInserted.changes > 0) {
+            const others = Number(privateReadCountStmt.pluck().get(row.id, row.sender_id) ?? 0);
+            const readPayload = {
+              peerId: row.sender_id,
+              readerId: user.id,
+              items: [{ id: row.id, messageId: row.id, readCount: 1 + others }],
+            };
+            hub.sendToUser(row.sender_id, WS_EVENTS.MESSAGE_READ, readPayload);
+            hub.sendToUser(user.id, WS_EVENTS.MESSAGE_READ, readPayload);
+          }
         }
         const burn = rowToBurn(row);
         const destroyAt =

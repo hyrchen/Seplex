@@ -1,10 +1,11 @@
 import type { ComponentProps } from 'react';
 import { cn } from '@/lib/utils';
+
 export function Card({ className, ...props }: ComponentProps<'div'>) {
   return (
     <div
       data-slot="card"
-      className={cn('min-w-0 rounded-2xl border border-border/80 bg-card shadow-xs', className)}
+      className={cn('min-w-0 rounded-2xl border border-border/80 bg-card', className)}
       {...props}
     />
   );
@@ -16,7 +17,7 @@ export function CardHeader({ className, ...props }: ComponentProps<'div'>) {
 }
 export function CardTitle({ className, ...props }: ComponentProps<'h2'>) {
   return (
-    <h2 data-slot="card-title" className={cn('font-semibold text-lg', className)} {...props} />
+    <h2 data-slot="card-title" className={cn('text-base font-medium', className)} {...props} />
   );
 }
 export function CardContent({ className, ...props }: ComponentProps<'div'>) {

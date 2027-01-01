@@ -7,7 +7,14 @@ import { Megolm, type Inbound, type Outbound } from './megolm.js';
 import { needsRotation } from './group.js';
 
 const now = new Date().toISOString();
-const group: GroupDetail = { id: 'g', name: '群', ownerId: 'a', createdAt: now, members: [] };
+const group: GroupDetail = {
+  id: 'g',
+  name: '群',
+  ownerId: 'a',
+  autoClearDays: null,
+  createdAt: now,
+  members: [],
+};
 function member(id: string, identityKey: string): GroupDetail['members'][number] {
   return {
     userId: id,
@@ -113,6 +120,7 @@ async function room() {
         recalledAt: null,
         destroyedAt: null,
         hasAttachments: !!body.attachmentIds?.length,
+        readCount: 1,
       };
       messages.push(message);
       return { message };

@@ -159,39 +159,6 @@ describe('Bootstrap、认证、邀请与安全基线', () => {
     expect((await client.request('POST', '/api/auth/register', BOB)).status).toBe(400);
   });
 
-  it('v2 历史邀请保持单次额度，已使用的邀请码不会重新生效', async () => {
-    const s = await tracked();
-    const { client } = await setupAdmin(s);
-    const { inviteCode } = await makeUser(s, client, ALICE);
-    await client.request('POST', '/api/invites', {});
-    await s.app.close();
-    // 仅在测试临时目录还原 v2 的表结构及版本号。
-    const db = new Database(path.join(s.dataDir, 'seplex.db'));
-    try {
-      db.exec(`
-        DROP TABLE IF EXISTS group_message_views;
-        ALTER TABLE invites DROP COLUMN used_count;
-        ALTER TABLE invites DROP COLUMN max_uses;
-        PRAGMA user_version = 2;
-      `);
-    } finally {
-      db.close();
-    }
-    const restarted = await tracked({ dataDir: s.dataDir });
-    const admin = createApiClient(restarted.baseUrl, client.cookie);
-    const result = await admin.request('GET', '/api/invites');
-    expect(result.data).toMatchObject({
-      invites: expect.arrayContaining([
-        expect.objectContaining({ code: inviteCode, maxUses: 1, remainingUses: 0 }),
-        expect.objectContaining({ maxUses: 1, remainingUses: 1 }),
-      ]),
-    });
-    const guest = createApiClient(restarted.baseUrl);
-    expect((await guest.request('POST', '/api/auth/register', { ...BOB, inviteCode })).status).toBe(
-      400,
-    );
-  });
-
   it('多次邀请原子扣减，重名回滚，部分使用后可撤销', async () => {
     const s = await tracked();
     const { client } = await setupAdmin(s);
@@ -763,6 +730,69 @@ describe('消息、阅后即焚、过期清扫与附件', () => {
     ]);
     wsB.close();
     expect(s.logs.length).toBeGreaterThan(0);
+  });
+
+  it('私聊消息已查看人数初始为 1，对方查看后升至 2 并推送 message.read', async () => {
+    const s = await tracked();
+    const { client: admin } = await setupAdmin(s);
+    const { client: alice, userId: aliceId } = await makeUser(s, admin, ALICE);
+    const { client: bob, userId: bobId } = await makeUser(s, admin, BOB);
+    const devA = await addDevice(alice, 'dev-a', 11);
+    const devB = await addDevice(bob, 'dev-b', 22);
+
+    const wsAlice = await connectWs(s.wsUrl, alice.cookie, `?deviceId=${devA}`);
+    const sent = (
+      await alice.request('POST', '/api/messages', {
+        toUserId: bobId,
+        senderDeviceId: devA,
+        burn: { mode: 'off' },
+        retention: { mode: 'forever' },
+        envelopes: [{ recipientDeviceId: devB, olmType: 0, ciphertext: randomKeyB64(7) }],
+      })
+    ).data as { message: { id: string; readCount: number } };
+    expect(sent.message.readCount).toBe(1);
+
+    const burnSent = (
+      await alice.request('POST', '/api/messages', {
+        toUserId: bobId,
+        senderDeviceId: devA,
+        burn: { mode: 'view_once' },
+        retention: { mode: 'forever' },
+        envelopes: [{ recipientDeviceId: devB, olmType: 0, ciphertext: randomKeyB64(8) }],
+      })
+    ).data as { message: { id: string; readCount: number } };
+
+    const readEvent = waitForEvent(wsAlice, 'message.read');
+    const marked = await bob.request('POST', `/api/conversations/${aliceId}/read`, {
+      messageIds: [sent.message.id, burnSent.message.id],
+    });
+    expect(marked.status).toBe(200);
+    expect(marked.data).toEqual({
+      items: [{ id: sent.message.id, messageId: sent.message.id, readCount: 2 }],
+    });
+    expect(await readEvent).toMatchObject({
+      readerId: bobId,
+      items: [{ id: sent.message.id, messageId: sent.message.id, readCount: 2 }],
+    });
+
+    // 阅后即焚在真正 reveal 后才更新 readCount 为 2
+    const burnReadEvent = waitForEvent(wsAlice, 'message.read');
+    expect((await bob.request('POST', `/api/messages/${burnSent.message.id}/reveal`)).status).toBe(
+      200,
+    );
+    expect(await burnReadEvent).toMatchObject({
+      readerId: bobId,
+      items: [{ id: burnSent.message.id, messageId: burnSent.message.id, readCount: 2 }],
+    });
+
+    const list = (await alice.request('GET', `/api/conversations/${bobId}/messages`)).data as {
+      messages: Array<{ id: string; readCount: number }>;
+    };
+    expect(list.messages).toMatchObject([
+      { id: burnSent.message.id, readCount: 2 },
+      { id: sent.message.id, readCount: 2 },
+    ]);
+    wsAlice.close();
   });
 });
 

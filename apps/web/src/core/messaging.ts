@@ -30,8 +30,8 @@ const media = ref.extend({
 });
 export const payloadSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('text'), text: z.string().min(1) }),
-  z.object({ type: z.literal('image'), attachment: media }),
-  z.object({ type: z.literal('video'), attachment: media }),
+  z.object({ type: z.literal('image'), attachment: media, text: z.string().min(1).optional() }),
+  z.object({ type: z.literal('video'), attachment: media, text: z.string().min(1).optional() }),
 ]);
 export type Payload = z.infer<typeof payloadSchema>;
 export async function uploadEncrypted(
