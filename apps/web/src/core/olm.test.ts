@@ -1,6 +1,6 @@
 import { it, expect } from 'vitest';
 import { OlmDevice, createSas } from './olm.js';
-import { createDeviceRequestSchema } from '@sepril/shared';
+import { createDeviceRequestSchema } from '@seplex/shared';
 
 it('多条 PreKey、双向棘轮、乱序、防重放与持久化', async () => {
   const a = await OlmDevice.open(),

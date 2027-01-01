@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from 'react';
-import type { PublicUser, SetupStatus } from '@sepril/shared';
+import type { PublicUser, SetupStatus } from '@seplex/shared';
 import { Eye, EyeOff, ShieldCheck } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -8,7 +8,7 @@ import { Card } from '@/components/ui/card';
 import { api } from '@/lib/device';
 import { authPage, explain, type route } from '@/lib/account';
 
-export function Brand({ title = 'Sepril' }: { title?: string }) {
+export function Brand({ title = 'Seplex' }: { title?: string }) {
   return (
     <div className="flex items-center gap-2.5 text-2xl font-semibold">
       <span className="grid size-11 shrink-0 place-items-center rounded-[14px] bg-primary text-primary-foreground">

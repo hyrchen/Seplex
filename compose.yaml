@@ -1,18 +1,18 @@
 services:
-  sepril:
-    image: ghcr.io/hyrchen/sepril:latest
-    container_name: sepril
+  seplex:
+    image: ghcr.io/hyrchen/seplex:latest
+    container_name: seplex
     restart: unless-stopped
     ports:
       - "8443:8443"
     environment:
-      - SEPRIL_TRUST_PROXY=0
-      - SEPRIL_MAX_UPLOAD_MB=100
-      - SEPRIL_MAX_GROUP_MEMBERS=50
-      - SEPRIL_SESSION_DAYS=30
+      - SEPLEX_TRUST_PROXY=0
+      - SEPLEX_MAX_UPLOAD_MB=100
+      - SEPLEX_MAX_GROUP_MEMBERS=50
+      - SEPLEX_SESSION_DAYS=30
     volumes:
-      - sepril-data:/data
+      - seplex-data:/data
 
 volumes:
-  sepril-data:
-    name: sepril-data
+  seplex-data:
+    name: seplex-data

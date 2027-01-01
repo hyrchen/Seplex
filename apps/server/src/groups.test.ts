@@ -16,7 +16,7 @@ import {
 it('群人数默认 50，仅接受正整数', () => {
   expect(loadConfig({}).maxGroupMembers).toBe(50);
   for (const n of ['0', '-1', '1.2', 'abc'])
-    expect(() => loadConfig({ SEPRIL_MAX_GROUP_MEMBERS: n })).toThrow();
+    expect(() => loadConfig({ SEPLEX_MAX_GROUP_MEMBERS: n })).toThrow();
 });
 
 describe('群聊服务端', () => {
@@ -66,7 +66,7 @@ describe('群聊服务端', () => {
     s = await startTestServer({
       clock: () => now,
       enableSweep: false,
-      env: { SEPRIL_MAX_GROUP_MEMBERS: '3', SEPRIL_BURN_GRACE_SECONDS: '1' },
+      env: { SEPLEX_MAX_GROUP_MEMBERS: '3', SEPLEX_BURN_GRACE_SECONDS: '1' },
     });
     a = await register('alice');
     b = await register('bob', a);
@@ -165,7 +165,7 @@ describe('群聊服务端', () => {
     const route = url + '/messages';
     await call(c, 'GET', route, 404);
     await call(c, 'POST', route, 404, payload());
-    await call(b, 'GET', route, 403, undefined, { 'x-sepril-device-id': '' });
+    await call(b, 'GET', route, 403, undefined, { 'x-seplex-device-id': '' });
     await call(a, 'POST', route, 403, { ...payload(), senderDeviceId: b.deviceId });
     for (const bad of [
       { burn: { mode: 'seconds', seconds: 86401 } },
@@ -231,7 +231,7 @@ describe('群聊服务端', () => {
     expect(await call(b, 'POST', msg + '/prepare', 200)).toEqual(prepared);
     await call(b, 'GET', '/api/attachments/' + id, 200);
     const first = await call(b, 'POST', msg + '/reveal', 200);
-    const original = { 'x-sepril-device-id': b.deviceId };
+    const original = { 'x-seplex-device-id': b.deviceId };
     const { device } = await call(b, 'POST', '/api/devices', 201, {
       name: '另一设备',
       identityKey: randomKeyB64(22),

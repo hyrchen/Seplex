@@ -1,5 +1,5 @@
 <div align="center">
-  <h1>Sepril</h1>
+  <h1>Seplex</h1>
   <p>让小团队在自己的服务器上开展端到端加密群聊和私聊</p>
 </div>
 
@@ -13,16 +13,16 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/hyrchen/Sepril/releases"><img src="https://img.shields.io/github/v/release/hyrchen/Sepril?label=Release&amp;color=3b82f6" alt="Release" /></a>
-  <a href="https://github.com/hyrchen/Sepril/blob/main/LICENSE"><img src="https://img.shields.io/github/license/hyrchen/Sepril?color=10b981" alt="License" /></a>
-  <a href="https://github.com/hyrchen/Sepril/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/hyrchen/Sepril/ci.yml?branch=main&amp;label=CI" alt="CI" /></a>
+  <a href="https://github.com/hyrchen/Seplex/releases"><img src="https://img.shields.io/github/v/release/hyrchen/Seplex?label=Release&amp;color=3b82f6" alt="Release" /></a>
+  <a href="https://github.com/hyrchen/Seplex/blob/main/LICENSE"><img src="https://img.shields.io/github/license/hyrchen/Seplex?color=10b981" alt="License" /></a>
+  <a href="https://github.com/hyrchen/Seplex/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/hyrchen/Seplex/ci.yml?branch=main&amp;label=CI" alt="CI" /></a>
 </p>
 
 ---
 
 ## ✨ 为什么做这个聊天工具
 
-小团队既需要一个固定的讨论空间，也希望自己决定谁能加入、数据存在哪里、消息保留多久。Sepril 把服务部署在自己的主机上，成员用浏览器就能参与讨论。
+小团队既需要一个固定的讨论空间，也希望自己决定谁能加入、数据存在哪里、消息保留多久。Seplex 把服务部署在自己的主机上，成员用浏览器就能参与讨论。
 
 - 在团队服务器上建立项目群，邀请协作者加入，项目结束后移除成员。
 - 在家庭 NAS 上分享照片和视频，为临时消息单独设置删除时间。
@@ -56,15 +56,15 @@
 
 ```bash
 docker run -d \
-  --name sepril \
+  --name seplex \
   --restart unless-stopped \
   -p 8443:8443 \
-  -e SEPRIL_TRUST_PROXY="0" \
-  -e SEPRIL_MAX_UPLOAD_MB="100" \
-  -e SEPRIL_MAX_GROUP_MEMBERS="50" \
-  -e SEPRIL_SESSION_DAYS="30" \
-  -v sepril-data:/data \
-  ghcr.io/hyrchen/sepril:latest
+  -e SEPLEX_TRUST_PROXY="0" \
+  -e SEPLEX_MAX_UPLOAD_MB="100" \
+  -e SEPLEX_MAX_GROUP_MEMBERS="50" \
+  -e SEPLEX_SESSION_DAYS="30" \
+  -v seplex-data:/data \
+  ghcr.io/hyrchen/seplex:latest
 ```
 
 也可以使用 Docker Compose：根目录已提供 `compose.yaml`，执行以下命令即可启动：
@@ -75,11 +75,11 @@ docker compose up -d
 
 使用 Compose 时，先下载仓库根目录的 [compose.yaml](./compose.yaml)，在文件所在目录执行启动命令。两种方式都可以按需调整[环境变量](#-环境变量)。如果尚未发布 `latest`，请先将命令或 `compose.yaml` 中的镜像标签换为 `2.0.0`。
 
-修改对外端口时只调整 `8443:8443` 左侧的端口，并同步更新反向代理的目标端口。数据库和附件保存在挂载到 `/data` 的 `sepril-data` 卷中，重建容器时请保留该卷。
+修改对外端口时只调整 `8443:8443` 左侧的端口，并同步更新反向代理的目标端口。数据库和附件保存在挂载到 `/data` 的 `seplex-data` 卷中，重建容器时请保留该卷。
 
-按下方“反向代理”示例配置 HTTPS 入口，转发 `/ws` 的 WebSocket 升级请求，设置 `X-Forwarded-Proto: https`，并确保代理的请求体上限不低于 `SEPRIL_MAX_UPLOAD_MB`（默认 100 MB）。
+按下方“反向代理”示例配置 HTTPS 入口，转发 `/ws` 的 WebSocket 升级请求，设置 `X-Forwarded-Proto: https`，并确保代理的请求体上限不低于 `SEPLEX_MAX_UPLOAD_MB`（默认 100 MB）。
 
-首次启动后执行 `docker logs sepril`，找到 `Setup token:` 后的一次性凭证。在浏览器中打开反向代理的 HTTPS 地址，使用该凭证初始化管理员。登录 Cookie 始终带有 `Secure` 属性，直接访问 `http://IP:8443` 无法保持登录。
+首次启动后执行 `docker logs seplex`，找到 `Setup token:` 后的一次性凭证。在浏览器中打开反向代理的 HTTPS 地址，使用该凭证初始化管理员。登录 Cookie 始终带有 `Secure` 属性，直接访问 `http://IP:8443` 无法保持登录。
 
 ## 📖 使用说明
 
@@ -87,16 +87,16 @@ docker compose up -d
 
 | 变量 | 必填 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `SEPRIL_TRUST_PROXY` | 否 | `0` | 仅在可信代理后设为 `1` 或 `true`，详见下方反向代理说明。 |
-| `SEPRIL_MAX_UPLOAD_MB` | 否 | `100` | 单个密文附件的大小上限，单位为 MB。 |
-| `SEPRIL_MAX_GROUP_MEMBERS` | 否 | `50` | 每群人数上限，含群主，须为正整数。 |
-| `SEPRIL_SESSION_DAYS` | 否 | `30` | 登录会话有效期，单位为天。 |
-| `SEPRIL_BURN_GRACE_SECONDS` | 否 | `30` | 秒级阅后即焚的清理宽限，单位为秒。 |
-| `SEPRIL_EXPIRY_SWEEP_MS` | 否 | `20000` | 过期数据清扫间隔，单位为毫秒。 |
-| `SEPRIL_HOST` | 否 | `0.0.0.0` | 容器内监听地址。 |
-| `SEPRIL_PORT` | 否 | `8443` | 容器内服务端口，修改后需同步调整端口映射右侧。 |
-| `SEPRIL_DATA_DIR` | 否 | `/data` | 持久化目录，须与数据卷挂载路径一致。 |
-| `SEPRIL_WEB_DIR` | 否 | `apps/web/dist` | 静态资源目录，设为 `off` 或 `none` 可关闭静态托管。 |
+| `SEPLEX_TRUST_PROXY` | 否 | `0` | 仅在可信代理后设为 `1` 或 `true`，详见下方反向代理说明。 |
+| `SEPLEX_MAX_UPLOAD_MB` | 否 | `100` | 单个密文附件的大小上限，单位为 MB。 |
+| `SEPLEX_MAX_GROUP_MEMBERS` | 否 | `50` | 每群人数上限，含群主，须为正整数。 |
+| `SEPLEX_SESSION_DAYS` | 否 | `30` | 登录会话有效期，单位为天。 |
+| `SEPLEX_BURN_GRACE_SECONDS` | 否 | `30` | 秒级阅后即焚的清理宽限，单位为秒。 |
+| `SEPLEX_EXPIRY_SWEEP_MS` | 否 | `20000` | 过期数据清扫间隔，单位为毫秒。 |
+| `SEPLEX_HOST` | 否 | `0.0.0.0` | 容器内监听地址。 |
+| `SEPLEX_PORT` | 否 | `8443` | 容器内服务端口，修改后需同步调整端口映射右侧。 |
+| `SEPLEX_DATA_DIR` | 否 | `/data` | 持久化目录，须与数据卷挂载路径一致。 |
+| `SEPLEX_WEB_DIR` | 否 | `apps/web/dist` | 静态资源目录，设为 `off` 或 `none` 可关闭静态托管。 |
 
 ### 🔑 初始化、登录与邀请注册
 
@@ -104,7 +104,7 @@ docker compose up -d
 
 已有账号可直接登录。管理员在设置中选择邀请有效期和可用次数，创建后可复制注册链接或邀请码，也可吊销尚有余量的邀请。旧邀请码沿用一次限制。公开注册默认关闭；管理员开启后，任何能访问站点的人都能不填邀请码注册普通账号。关闭后恢复邀请制，不影响已有账号。
 
-管理员进入“设置”后默认打开“管理概览”，可查看成员、群聊、消息、设备、有效邀请和存储占用，以及 `sepril.db`、WAL、共享内存等服务器数据文件信息；“服务器文件”页列出加密附件的文件元数据（上传者、大小、创建时间、关联群聊/私聊、缺失或未登记状态），不提供内容下载。
+管理员进入“设置”后默认打开“管理概览”，可查看成员、群聊、消息、设备、有效邀请和存储占用，以及 `seplex.db`、WAL、共享内存等服务器数据文件信息；“服务器文件”页列出加密附件的文件元数据（上传者、大小、创建时间、关联群聊/私聊、缺失或未登记状态），不提供内容下载。
 
 将注册链接或邀请码私下交给受邀人。对方打开链接或登录页选择“邀请注册”，填写邀请码、用户名和密码即可加入。
 
@@ -156,7 +156,7 @@ docker compose up -d
 
 ### 🔒 数据流与零明文边界
 
-浏览器先加密再上传。服务端通过 WebSocket 通知设备，设备再按权限获取密文并在本地解密。聊天数据以私聊密文信封、群密钥信封、群消息密文、密文附件 blob 和必要元数据的形式保存。SQLite 使用 WAL 模式，数据库位于 `/data/sepril.db`，附件位于 `/data/blobs/`。
+浏览器先加密再上传。服务端通过 WebSocket 通知设备，设备再按权限获取密文并在本地解密。聊天数据以私聊密文信封、群密钥信封、群消息密文、密文附件 blob 和必要元数据的形式保存。SQLite 使用 WAL 模式，数据库位于 `/data/seplex.db`，附件位于 `/data/blobs/`。
 
 零明文指消息正文和附件内容，不代表匿名。服务端仍可见账号、设备公钥、群名、成员关系、发送者、时间、密文大小及保留策略。
 
@@ -209,15 +209,15 @@ location / {
 }
 ```
 
-仅当容器端口只允许可信代理访问，且代理会覆盖客户端传入的转发头时，才可按需设置 `SEPRIL_TRUST_PROXY=1`，让服务端识别原始客户端 IP 和请求协议。
+仅当容器端口只允许可信代理访问，且代理会覆盖客户端传入的转发头时，才可按需设置 `SEPLEX_TRUST_PROXY=1`，让服务端识别原始客户端 IP 和请求协议。
 
 ### 🐳 证书、备份与升级
 
-TLS 证书及私钥由反向代理管理和续期，无需挂载到 Sepril 容器。
+TLS 证书及私钥由反向代理管理和续期，无需挂载到 Seplex 容器。
 
-备份前先停容器，再完整备份 `/data`，包括数据库、仍存在的 WAL 文件及附件。请限制备份的访问权限。升级时先备份，再替换镜像并重建容器，保留原 `sepril-data` 卷。
+备份前先停容器，再完整备份 `/data`，包括数据库、仍存在的 WAL 文件及附件。请限制备份的访问权限。升级时先备份，再替换镜像并重建容器，保留原 `seplex-data` 卷。
 
-默认使用 `latest`。如需固定版本，可将镜像标签换为已发布的完整版本号，例如 `ghcr.io/hyrchen/sepril:2.0.0`。容器以 `node` 用户运行，复用已有数据目录时请确保该用户有读写权限。
+默认使用 `latest`。如需固定版本，可将镜像标签换为已发布的完整版本号，例如 `ghcr.io/hyrchen/seplex:2.0.0`。容器以 `node` 用户运行，复用已有数据目录时请确保该用户有读写权限。
 
 ## 🧱 技术栈
 
@@ -243,7 +243,7 @@ TLS 证书及私钥由反向代理管理和续期，无需挂载到 Sepril 容�
 ## 🗂️ 项目结构
 
 ```text
-Sepril/
+Seplex/
 ├── .github/           # Issue 模板与 GitHub Actions 工作流
 ├── apps/
 │   ├── server/        # API、WebSocket、SQLite 和附件存储
@@ -289,8 +289,8 @@ node tests/blackbox/run.mjs
 本机运行时可访问 `http://127.0.0.1:8443` 自测。Docker 冒烟脚本默认通过该 HTTP 地址验证服务；浏览器登录测试请使用 HTTPS 反向代理。
 
 ```powershell
-docker build -t sepril:local .
-pwsh -File tests/docker-smoke.ps1 -Image sepril:local
+docker build -t seplex:local .
+pwsh -File tests/docker-smoke.ps1 -Image seplex:local
 ```
 
 ## 🔐 安全报告

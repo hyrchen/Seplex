@@ -65,7 +65,7 @@ describe('管理员概览与服务器文件', () => {
       };
     };
     expect(Date.parse(data.generatedAt)).not.toBeNaN();
-    expect(data.system).toEqual({ title: 'Sepril', publicRegistration: false });
+    expect(data.system).toEqual({ title: 'Seplex', publicRegistration: false });
     expect(data.counts).toMatchObject({
       users: 2,
       admins: 1,
@@ -87,9 +87,9 @@ describe('管理员概览与服务器文件', () => {
     );
     expect(data.storage.systemFiles).toEqual(
       expect.arrayContaining([
-        expect.objectContaining({ key: 'database', name: 'sepril.db', exists: true }),
-        expect.objectContaining({ key: 'wal', name: 'sepril.db-wal' }),
-        expect.objectContaining({ key: 'shm', name: 'sepril.db-shm' }),
+        expect.objectContaining({ key: 'database', name: 'seplex.db', exists: true }),
+        expect.objectContaining({ key: 'wal', name: 'seplex.db-wal' }),
+        expect.objectContaining({ key: 'shm', name: 'seplex.db-shm' }),
       ]),
     );
   });

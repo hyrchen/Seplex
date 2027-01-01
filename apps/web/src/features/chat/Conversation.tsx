@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import type { GroupDetail } from '@sepril/shared';
+import type { GroupDetail } from '@seplex/shared';
 import { ArrowLeft, ShieldCheck, LockKeyhole } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { api } from '@/lib/device';

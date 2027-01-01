@@ -1,5 +1,5 @@
 {
-  "name": "sepril",
+  "name": "seplex",
   "version": "0.0.0",
   "private": true,
   "type": "module",
@@ -12,10 +12,10 @@
     "packages/shared"
   ],
   "scripts": {
-    "build": "npm run build --workspace @sepril/shared && npm run build --workspaces --if-present",
-    "typecheck": "npm run build --workspace @sepril/shared && npm run typecheck --workspaces --if-present",
+    "build": "npm run build --workspace @seplex/shared && npm run build --workspaces --if-present",
+    "typecheck": "npm run build --workspace @seplex/shared && npm run typecheck --workspaces --if-present",
     "lint": "eslint .",
-    "test": "npm run build --workspace @sepril/shared && npm run test --workspaces --if-present"
+    "test": "npm run build --workspace @seplex/shared && npm run test --workspaces --if-present"
   },
   "prettier": {
     "semi": true,

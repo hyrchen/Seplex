@@ -2,7 +2,7 @@ import { expect, it, vi } from 'vitest';
 import { ApiClient } from './api.js';
 import { openMessaging } from './messaging.js';
 import type { Storage } from './storage.js';
-import type { CreateDeviceRequest, CreateMessageRequest, MessageMeta } from '@sepril/shared';
+import type { CreateDeviceRequest, CreateMessageRequest, MessageMeta } from '@seplex/shared';
 
 it('两台收件设备可准备、确认失败可重试，沿用账号时钟且撤回后拒绝查看', async () => {
   const users = ['a', 'b'].map((id) => ({ id, username: id, role: 'user' as const }));

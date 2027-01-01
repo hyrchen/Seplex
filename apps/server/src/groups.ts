@@ -14,7 +14,7 @@ import {
   type GroupMemberInfo,
   type GroupMessageMeta,
   type WsEventData,
-} from '@sepril/shared';
+} from '@seplex/shared';
 import type { Db, GroupMessageRow } from './db.js';
 import type { ServerConfig } from './config.js';
 import type { WsHub } from './ws.js';

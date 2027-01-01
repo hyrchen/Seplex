@@ -38,17 +38,17 @@ function posIntEnv(raw: string | undefined, fallback: number): number {
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
-  const webRaw = env.SEPRIL_WEB_DIR;
+  const webRaw = env.SEPLEX_WEB_DIR;
   return {
-    host: env.SEPRIL_HOST ?? '0.0.0.0',
-    port: numEnv(env.SEPRIL_PORT, 8443),
-    dataDir: path.resolve(env.SEPRIL_DATA_DIR ?? '/data'),
-    trustProxy: env.SEPRIL_TRUST_PROXY === '1' || env.SEPRIL_TRUST_PROXY === 'true',
-    maxUploadMb: numEnv(env.SEPRIL_MAX_UPLOAD_MB, 100),
-    maxGroupMembers: posIntEnv(env.SEPRIL_MAX_GROUP_MEMBERS, 50),
-    burnGraceSeconds: numEnv(env.SEPRIL_BURN_GRACE_SECONDS, 30),
-    sessionDays: numEnv(env.SEPRIL_SESSION_DAYS, 30),
-    expirySweepMs: numEnv(env.SEPRIL_EXPIRY_SWEEP_MS, 20000),
+    host: env.SEPLEX_HOST ?? '0.0.0.0',
+    port: numEnv(env.SEPLEX_PORT, 8443),
+    dataDir: path.resolve(env.SEPLEX_DATA_DIR ?? '/data'),
+    trustProxy: env.SEPLEX_TRUST_PROXY === '1' || env.SEPLEX_TRUST_PROXY === 'true',
+    maxUploadMb: numEnv(env.SEPLEX_MAX_UPLOAD_MB, 100),
+    maxGroupMembers: posIntEnv(env.SEPLEX_MAX_GROUP_MEMBERS, 50),
+    burnGraceSeconds: numEnv(env.SEPLEX_BURN_GRACE_SECONDS, 30),
+    sessionDays: numEnv(env.SEPLEX_SESSION_DAYS, 30),
+    expirySweepMs: numEnv(env.SEPLEX_EXPIRY_SWEEP_MS, 20000),
     webDir:
       webRaw === 'off' || webRaw === 'none'
         ? null

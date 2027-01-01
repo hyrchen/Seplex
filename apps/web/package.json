@@ -1,5 +1,5 @@
 {
-  "name": "@sepril/web",
+  "name": "@seplex/web",
   "version": "0.0.0",
   "private": true,
   "type": "module",
@@ -12,7 +12,7 @@
   },
   "dependencies": {
     "@matrix-org/olm": "^3.2.15",
-    "@sepril/shared": "*",
+    "@seplex/shared": "*",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
     "lucide-react": "^0.577.0",

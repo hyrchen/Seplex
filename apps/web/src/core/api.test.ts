@@ -17,8 +17,8 @@ it('设备头、Cookie、路径编码、流与错误', async () => {
   expect(init?.credentials).toBe('include');
   expect(init?.signal).toBeInstanceOf(AbortSignal);
   const h = new Headers(init?.headers);
-  expect(h.get('x-sepril-client')).toBe('web');
-  expect(h.get('x-sepril-device-id')).toBe('d');
+  expect(h.get('x-seplex-client')).toBe('web');
+  expect(h.get('x-seplex-device-id')).toBe('d');
   await api.recall('m');
   expect(request).toHaveBeenCalledWith(
     '/api/messages/m',

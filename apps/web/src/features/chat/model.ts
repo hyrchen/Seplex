@@ -1,4 +1,4 @@
-import type { GroupMessageListItem, MessageListItem } from '@sepril/shared';
+import type { GroupMessageListItem, MessageListItem } from '@seplex/shared';
 import type { openMessaging } from '@/core/messaging';
 import { burnState } from '@/core/policy';
 import type { ApiClient, WsEvent } from '@/core/api';

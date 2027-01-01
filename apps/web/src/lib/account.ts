@@ -1,4 +1,4 @@
-import { RETENTION_PRESET_SECONDS, type RetentionPolicy } from '@sepril/shared';
+import { RETENTION_PRESET_SECONDS, type RetentionPolicy } from '@seplex/shared';
 import { ApiError } from '@/core/api';
 
 export function route(hash: string, search: string) {

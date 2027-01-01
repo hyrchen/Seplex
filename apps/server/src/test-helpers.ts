@@ -25,15 +25,15 @@ export async function startTestServer(
   } = {},
 ): Promise<TestServer> {
   const ownDir = !opts.dataDir;
-  const dataDir = opts.dataDir ?? fs.mkdtempSync(path.join(os.tmpdir(), 'sepril-test-'));
+  const dataDir = opts.dataDir ?? fs.mkdtempSync(path.join(os.tmpdir(), 'seplex-test-'));
   const logs: string[] = [];
   const stdoutLines: string[] = [];
   const app = await buildApp({
     env: {
-      SEPRIL_HOST: '127.0.0.1',
-      SEPRIL_PORT: '0',
-      SEPRIL_DATA_DIR: dataDir,
-      SEPRIL_WEB_DIR: 'off',
+      SEPLEX_HOST: '127.0.0.1',
+      SEPLEX_PORT: '0',
+      SEPLEX_DATA_DIR: dataDir,
+      SEPLEX_WEB_DIR: 'off',
       ...opts.env,
     },
     config: { host: '127.0.0.1', port: 0, ...opts.overrides },
@@ -81,15 +81,15 @@ export function createApiClient(baseUrl: string, cookie?: string, deviceId?: str
     deviceId,
     request: async (method, url, body, extraHeaders = {}) => {
       const headers: Record<string, string> = {
-        'x-sepril-client': 'web',
+        'x-seplex-client': 'web',
         ...extraHeaders,
       };
       if (body !== undefined && !(body instanceof Uint8Array) && !Buffer.isBuffer(body)) {
         headers['content-type'] = 'application/json';
       }
       if (client.cookie) headers.cookie = client.cookie;
-      if (client.deviceId && !('x-sepril-device-id' in headers))
-        headers['x-sepril-device-id'] = client.deviceId;
+      if (client.deviceId && !('x-seplex-device-id' in headers))
+        headers['x-seplex-device-id'] = client.deviceId;
       const res = await fetch(`${baseUrl}${url}`, {
         method,
         headers,
@@ -102,10 +102,10 @@ export function createApiClient(baseUrl: string, cookie?: string, deviceId?: str
       });
       const setCookies = res.headers.getSetCookie?.() ?? [];
       if (setCookies.length) {
-        const sc = setCookies.find((c) => c.startsWith('sepril_session='));
+        const sc = setCookies.find((c) => c.startsWith('seplex_session='));
         if (sc) {
           const val = sc.split(';')[0]?.split('=')[1] ?? '';
-          client.cookie = val ? `sepril_session=${val}` : undefined;
+          client.cookie = val ? `seplex_session=${val}` : undefined;
         }
       }
       let data: unknown = null;

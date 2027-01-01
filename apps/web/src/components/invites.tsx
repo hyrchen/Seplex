@@ -5,7 +5,7 @@ import {
   INVITE_MAX_EXPIRES_SECONDS,
   INVITE_MAX_USES,
   type InviteInfo,
-} from '@sepril/shared';
+} from '@seplex/shared';
 import { api } from '@/lib/device';
 import { explain, formatDateTime } from '@/lib/account';
 import { Button } from './ui/button';

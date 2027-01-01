@@ -1,5 +1,5 @@
 import type Olm from '@matrix-org/olm';
-import { base64CiphertextSchema, type GroupDetail } from '@sepril/shared';
+import { base64CiphertextSchema, type GroupDetail } from '@seplex/shared';
 import { derivePickleKey, initOlm } from './olm.js';
 
 interface Session {

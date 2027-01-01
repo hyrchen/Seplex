@@ -2,7 +2,7 @@ import sodium from 'libsodium-wrappers-sumo';
 import { bytesToBase64, base64ToBytes, concatBytes, randomBytes, utf8 } from './bytes.js';
 export const CHUNK_SIZE = 1 << 20;
 type Input = Uint8Array | Blob | ReadableStream<Uint8Array>;
-// 32 字节头：SP01、块长 u32、总长度 u64、随机前缀 16 字节，整数均为大端。
+// 32 字节头：SX01、块长 u32、总长度 u64、随机前缀 16 字节，整数均为大端。
 // 每块附 16 字节认证标签，nonce = 前缀 || u64(index)，每个文件使用新密钥。
 function chunks(size: number) {
   if (!Number.isSafeInteger(size) || size <= 0) throw new RangeError('附件为空或长度非法');
@@ -50,13 +50,13 @@ function transform(input: Input, key: Uint8Array, id: string, plainSize?: number
       const header = encrypt ? new Uint8Array(32) : await exact(32);
       const view = new DataView(header.buffer, header.byteOffset, 32);
       if (encrypt) {
-        header.set(utf8.encode('SP01'));
+        header.set(utf8.encode('SX01'));
         view.setUint32(4, CHUNK_SIZE);
         view.setBigUint64(8, BigInt(plainSize));
         header.set(randomBytes(16), 16);
         yield header.slice();
       }
-      if (utf8.decode(header.subarray(0, 4)) !== 'SP01' || view.getUint32(4) !== CHUNK_SIZE)
+      if (utf8.decode(header.subarray(0, 4)) !== 'SX01' || view.getUint32(4) !== CHUNK_SIZE)
         throw new Error('附件格式错误');
       const size = Number(view.getBigUint64(8)),
         total = chunks(size);

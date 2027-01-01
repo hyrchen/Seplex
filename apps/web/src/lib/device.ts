@@ -1,4 +1,4 @@
-import type { PublicUser } from '@sepril/shared';
+import type { PublicUser } from '@seplex/shared';
 import { ApiClient, ApiError } from '@/core/api';
 import { openStorage, type LocalDevice } from '@/core/storage';
 import { OlmDevice } from '@/core/olm';

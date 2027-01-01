@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import * as shared from '@sepril/shared';
+import * as shared from '@seplex/shared';
 const id = z.string().min(1),
   date = z.string().datetime({ offset: true }),
   nullable = date.nullable();

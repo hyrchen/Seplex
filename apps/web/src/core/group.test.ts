@@ -1,5 +1,5 @@
 import { expect, it, vi } from 'vitest';
-import type { CreateDeviceRequest, GroupDetail, GroupMessageListItem } from '@sepril/shared';
+import type { CreateDeviceRequest, GroupDetail, GroupMessageListItem } from '@seplex/shared';
 import { ApiClient, parseWsEvent } from './api.js';
 import { openMessaging } from './messaging.js';
 import type { LocalDevice, Storage } from './storage.js';
@@ -275,8 +275,8 @@ it('群密钥 REST 路径、请求头和请求体', async () => {
   for (const [path, init] of request.mock.calls) {
     expect(path).toBe('/api/groups/g%2Fh/session-keys');
     const headers = new Headers(init?.headers);
-    expect(headers.get('x-sepril-device-id')).toBe('a');
-    expect(headers.get('x-sepril-client')).toBe('web');
+    expect(headers.get('x-seplex-device-id')).toBe('a');
+    expect(headers.get('x-seplex-client')).toBe('web');
   }
   expect(request.mock.calls[0]![1]).toMatchObject({ method: 'POST', body: JSON.stringify(body) });
   expect(request.mock.calls[1]![1]?.method).toBe('GET');

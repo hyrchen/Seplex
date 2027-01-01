@@ -1,5 +1,5 @@
 import { openDB, type DBSchema } from 'idb';
-import type { MessageMeta, RetentionPolicy, PublicUser } from '@sepril/shared';
+import type { MessageMeta, RetentionPolicy, PublicUser } from '@seplex/shared';
 import type { Snapshot } from './olm.js';
 import type { Payload } from './messaging.js';
 import type { Inbound, Outbound } from './megolm.js';
@@ -27,7 +27,7 @@ interface Schema extends DBSchema {
   prefs: { key: string; value: RetentionPolicy };
 }
 export async function openStorage(userId: string) {
-  const db = await openDB<Schema>('sepril:' + userId, 2, {
+  const db = await openDB<Schema>('seplex:' + userId, 2, {
     upgrade(db, oldVersion) {
       db.createObjectStore('inbound', { keyPath: ['groupId', 'senderDeviceId', 'sessionId'] });
       db.createObjectStore('outbound', { keyPath: ['groupId', 'senderDeviceId'] });

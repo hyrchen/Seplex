@@ -20,14 +20,14 @@ COPY apps/web apps/web
 RUN npm run build && test -s apps/web/dist/index.html
 
 FROM manifests AS production-deps
-RUN npm ci --omit=dev --workspace=@sepril/server --workspace=@sepril/shared --no-audit --no-fund \
+RUN npm ci --omit=dev --workspace=@seplex/server --workspace=@seplex/shared --no-audit --no-fund \
   && node -e "new (require('better-sqlite3'))(':memory:').close()"
 
 FROM node:22-bookworm-slim AS runtime
 ENV NODE_ENV=production \
-    SEPRIL_DATA_DIR=/data \
-    SEPRIL_PORT=8443 \
-    SEPRIL_HOST=0.0.0.0 \
+    SEPLEX_DATA_DIR=/data \
+    SEPLEX_PORT=8443 \
+    SEPLEX_HOST=0.0.0.0 \
     HOME=/home/node
 WORKDIR /app
 RUN mkdir /data && chown node:node /data
@@ -42,7 +42,7 @@ USER node
 VOLUME ["/data"]
 EXPOSE 8443
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-  CMD node -e "require('node:http').get('http://127.0.0.1:${SEPRIL_PORT:-8443}/healthz', \
+  CMD node -e "require('node:http').get('http://127.0.0.1:${SEPLEX_PORT:-8443}/healthz', \
       res => process.exit(res.statusCode === 200 ? 0 : 1)).on('error', () => process.exit(1))"
 
 CMD ["node", "apps/server/dist/index.js"]

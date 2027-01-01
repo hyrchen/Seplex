@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import type { AdminFileScope, AdminFileStatus } from '@sepril/shared';
+import type { AdminFileScope, AdminFileStatus } from '@seplex/shared';
 import {
   ChevronLeft,
   ChevronRight,
@@ -180,7 +180,7 @@ export function AdminOverview({
                     data.storage.systemFiles.find((file) => file.key === 'database')?.size ?? 0,
                   )}
                 </dd>
-                <dd className="text-xs text-muted-foreground">sepril.db</dd>
+                <dd className="text-xs text-muted-foreground">seplex.db</dd>
               </div>
               <div>
                 <dt className="text-xs text-muted-foreground">附件记录 / 磁盘文件</dt>

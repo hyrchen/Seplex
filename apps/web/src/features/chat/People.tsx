@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react';
-import type { GroupDetail } from '@sepril/shared';
+import type { GroupDetail } from '@seplex/shared';
 import { ShieldCheck, Ellipsis, Pencil, UserPlus, LogOut, Users } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';

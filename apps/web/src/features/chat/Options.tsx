@@ -4,7 +4,7 @@ import {
   RETENTION_MAX_DURATION_SECONDS,
   type BurnPolicy,
   type RetentionPolicy,
-} from '@sepril/shared';
+} from '@seplex/shared';
 import { resolveRetention, expiresAt } from '@/core/policy';
 import { formatDateTime, retentionOptions } from '@/lib/account';
 import { Input } from '@/components/ui/input';

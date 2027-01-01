@@ -7,7 +7,7 @@ import {
   type GroupDetail,
   type GroupMessageListItem,
   type MessageEnvelopeInput,
-} from '@sepril/shared';
+} from '@seplex/shared';
 import type { ApiClient, WsEvent } from './api.js';
 import type { Payload, payloadSchema } from './messaging.js';
 import type { OlmDevice } from './olm.js';

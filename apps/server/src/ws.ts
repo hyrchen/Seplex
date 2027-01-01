@@ -6,7 +6,7 @@ import {
   SESSION_COOKIE_NAME,
   wsClientFrameSchema,
   type WsEventData,
-} from '@sepril/shared';
+} from '@seplex/shared';
 import type { Db } from './db.js';
 
 interface Connection {

@@ -7,7 +7,7 @@ import {
   type RetentionPolicy,
   type MessageListItem,
   type MessageMeta,
-} from '@sepril/shared';
+} from '@seplex/shared';
 import { ApiClient, type WsEvent } from './api.js';
 import { OlmDevice } from './olm.js';
 import { createGroupMessaging } from './group.js';

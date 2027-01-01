@@ -90,8 +90,8 @@ function waitForEvent(
 }
 
 describe('配置与 HTTP 启动', () => {
-  it.each(['on', 'off'])('忽略 SEPRIL_TLS=%s，HTTP /healthz 正常且安全头齐全', async (value) => {
-    const s = await tracked({ env: { SEPRIL_TLS: value } });
+  it.each(['on', 'off'])('忽略 SEPLEX_TLS=%s，HTTP /healthz 正常且安全头齐全', async (value) => {
+    const s = await tracked({ env: { SEPLEX_TLS: value } });
     const res = await fetch(`${s.baseUrl}/healthz`);
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ status: 'ok' });
@@ -109,15 +109,15 @@ describe('配置与 HTTP 启动', () => {
   });
 
   it('静态资源目录提供 SPA fallback，且不吞掉未知 /api', async () => {
-    const webDir = fs.mkdtempSync(path.join(process.env.TEMP ?? '.', 'sepril-web-'));
-    fs.writeFileSync(path.join(webDir, 'index.html'), '<html>sepril-spa</html>');
+    const webDir = fs.mkdtempSync(path.join(process.env.TEMP ?? '.', 'seplex-web-'));
+    fs.writeFileSync(path.join(webDir, 'index.html'), '<html>seplex-spa</html>');
     fs.writeFileSync(path.join(webDir, 'asset-abc123.js'), 'console.log(1)');
-    const s = await tracked({ env: { SEPRIL_WEB_DIR: webDir } });
+    const s = await tracked({ env: { SEPLEX_WEB_DIR: webDir } });
     const idx = await fetch(`${s.baseUrl}/`);
     expect(idx.status).toBe(200);
     expect(idx.headers.get('cache-control')).toContain('no-cache');
     const deep = await fetch(`${s.baseUrl}/chat/abc`);
-    expect(await deep.text()).toContain('sepril-spa');
+    expect(await deep.text()).toContain('seplex-spa');
     const asset = await fetch(`${s.baseUrl}/asset-abc123.js`);
     expect(asset.headers.get('cache-control')).toContain('max-age=31536000');
     const notFoundApi = await fetch(`${s.baseUrl}/api/nope`);
@@ -136,7 +136,7 @@ describe('Bootstrap、认证、邀请与安全基线', () => {
     const settings = '/api/settings/registration';
     expect((await guest.request('GET', status)).data).toEqual({
       needsSetup: true,
-      title: 'Sepril',
+      title: 'Seplex',
       publicRegistration: false,
     });
     const token = s.stdoutLines.find((l) => l.startsWith('Setup token: '))!.slice(13);
@@ -172,7 +172,7 @@ describe('Bootstrap、认证、邀请与安全基线', () => {
     await client.request('POST', '/api/invites', {});
     await s.app.close();
     // 仅在测试临时目录还原 v2 的表结构及版本号。
-    const db = new Database(path.join(s.dataDir, 'sepril.db'));
+    const db = new Database(path.join(s.dataDir, 'seplex.db'));
     try {
       db.exec(`
         DROP TABLE IF EXISTS group_message_views;
@@ -250,7 +250,7 @@ describe('Bootstrap、认证、邀请与安全基线', () => {
     const ok = await anon.request('POST', '/api/setup/admin', { token, ...ADMIN });
     expect(ok.status).toBe(201);
     expect((ok.data as { user: { role: string } }).user.role).toBe('admin');
-    expect(anon.cookie).toContain('sepril_session=');
+    expect(anon.cookie).toContain('seplex_session=');
     expect(fs.existsSync(path.join(s.dataDir, 'setup-token.txt'))).toBe(false);
 
     const again = await anon.request('POST', '/api/setup/admin', { token, ...ADMIN });
@@ -340,7 +340,7 @@ describe('Bootstrap、认证、邀请与安全基线', () => {
     expect(expired.status).toBe(400);
   });
 
-  it('登录/me/logout、错误密码 401、缺少 x-sepril-client 403、限流 429、未登录 401', async () => {
+  it('登录/me/logout、错误密码 401、缺少 x-seplex-client 403、限流 429、未登录 401', async () => {
     const s = await tracked();
     const { client: admin } = await setupAdmin(s);
     const anon = createApiClient(s.baseUrl);
@@ -397,7 +397,7 @@ describe('设备密钥与归属', () => {
       'POST',
       '/api/devices/keys/claim',
       { userId: adminId, deviceIds: [devAdmin] },
-      { 'x-sepril-device-id': '' },
+      { 'x-seplex-device-id': '' },
     );
     expect(noHeader.status).toBe(403);
 
@@ -489,7 +489,7 @@ describe('消息、阅后即焚、过期清扫与附件', () => {
         retention: { mode: 'forever' },
         envelopes: [{ recipientDeviceId: devB, olmType: 0, ciphertext: cipherText }],
       },
-      { 'x-sepril-device-id': '' },
+      { 'x-seplex-device-id': '' },
     );
     expect(invalidHeader.status).toBe(403);
     const msgRes = await alice.request('POST', '/api/messages', {
@@ -593,14 +593,14 @@ describe('消息、阅后即焚、过期清扫与附件', () => {
     expect(
       (
         await bob.request('POST', `/api/messages/${burnId}/destroy`, undefined, {
-          'x-sepril-device-id': devB2,
+          'x-seplex-device-id': devB2,
         })
       ).status,
     ).toBe(403);
     const prepare = `/api/messages/${burnId}/prepare`;
     expect((await alice.request('POST', prepare)).status).toBe(404);
     expect(
-      (await bob.request('POST', prepare, undefined, { 'x-sepril-device-id': devB2 })).status,
+      (await bob.request('POST', prepare, undefined, { 'x-seplex-device-id': devB2 })).status,
     ).toBe(403);
     expect((await bob.request('POST', prepare)).data).toMatchObject({
       envelope: { ciphertext: burnCipher },
@@ -697,7 +697,7 @@ describe('消息、阅后即焚、过期清扫与附件', () => {
     socket.close();
     expect(fs.readdirSync(path.join(s.dataDir, 'blobs'))).toEqual([]);
     expect((await admin.request('GET', `/api/attachments/${orphan.id}`)).status).toBe(404);
-    const db = new Database(path.join(s.dataDir, 'sepril.db'), { readonly: true });
+    const db = new Database(path.join(s.dataDir, 'seplex.db'), { readonly: true });
     try {
       expect(db.prepare('SELECT status, expires_at FROM messages').all()).toEqual([
         { status: 'destroyed', expires_at: expect.any(String) },
@@ -788,7 +788,7 @@ describe('WebSocket、权限、日志脱敏与持久化', () => {
   it('WS 握手鉴权、typing 转发、presence 与密钥变更广播、设备 lastSeenAt 更新', async () => {
     const s = await tracked();
     await expect(connectWs(s.wsUrl)).rejects.toThrow('401');
-    await expect(connectWs(s.wsUrl, 'sepril_session=invalid-token')).rejects.toThrow('401');
+    await expect(connectWs(s.wsUrl, 'seplex_session=invalid-token')).rejects.toThrow('401');
 
     const { client: admin, adminId } = await setupAdmin(s);
     const { client: alice, userId: aliceId } = await makeUser(s, admin, ALICE);
@@ -854,14 +854,14 @@ describe('WebSocket、权限、日志脱敏与持久化', () => {
     const allLogs = s.logs.join('');
     expect(allLogs).not.toContain(password);
     expect(allLogs).not.toContain(cipher);
-    expect(allLogs).not.toContain('sepril_session');
+    expect(allLogs).not.toContain('seplex_session');
     expect(allLogs).not.toContain(token);
     expect(allLogs).toContain('"method"');
     expect(allLogs).toContain('"statusCode"');
   });
 
   it('同一 DATA_DIR 重启后用户、设备、消息与附件仍在，OTPK/会话摘要持久化', async () => {
-    const dir = fs.mkdtempSync(path.join(process.env.TEMP ?? '.', 'sepril-persist-'));
+    const dir = fs.mkdtempSync(path.join(process.env.TEMP ?? '.', 'seplex-persist-'));
     const s1 = await startTestServer({ dataDir: dir });
     const { client: admin } = await setupAdmin(s1);
     const { client: alice, userId: aliceId } = await makeUser(s1, admin, ALICE);

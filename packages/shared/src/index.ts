@@ -20,10 +20,10 @@ export const ONE_TIME_KEYS_MAX_PER_REQUEST = 100;
 export const ONE_TIME_KEYS_POOL_MAX = 100;
 
 // Cookie 与自定义安全请求头
-export const SESSION_COOKIE_NAME = 'sepril_session';
-export const CLIENT_HEADER = 'x-sepril-client';
+export const SESSION_COOKIE_NAME = 'seplex_session';
+export const CLIENT_HEADER = 'x-seplex-client';
 export const CLIENT_HEADER_VALUE = 'web';
-export const DEVICE_HEADER = 'x-sepril-device-id';
+export const DEVICE_HEADER = 'x-seplex-device-id';
 
 // WebSocket 事件名常量
 export const WS_EVENTS = {

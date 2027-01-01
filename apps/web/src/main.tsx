@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react';
 import { createRoot } from 'react-dom/client';
-import type { PublicUser } from '@sepril/shared';
+import type { PublicUser } from '@seplex/shared';
 import { MessagesSquare, Settings as Gear, ShieldCheck } from 'lucide-react';
 import { ApiError } from '@/core/api';
 import { api, prepare, type Session, signOut } from '@/lib/device';
@@ -80,7 +80,7 @@ const readRoute = () => route(location.hash, location.search);
 function App() {
   const [status, setStatus] = useState<Awaited<ReturnType<typeof api.setupStatus>>>();
   useEffect(() => {
-    document.title = status?.title ?? 'Sepril';
+    document.title = status?.title ?? 'Seplex';
   }, [status?.title]);
   const [page, setPage] = useState(readRoute),
     [guest, setGuest] = useState(false),
@@ -175,7 +175,7 @@ function App() {
   if (session)
     return (
       <Shell
-        title={status?.title ?? 'Sepril'}
+        title={status?.title ?? 'Seplex'}
         session={session}
         settings={page.page === 'settings'}
         onReset={(logout) => void reset(session, logout)}

@@ -3,7 +3,7 @@ import {
   retentionPolicySchema,
   type RetentionPolicy,
   type BurnPolicy,
-} from '@sepril/shared';
+} from '@seplex/shared';
 // 内部时间统一为 Unix 毫秒，null 表示无期限。
 export function expiresAt(policy: RetentionPolicy, now = Date.now()) {
   const p = retentionPolicySchema.parse(policy);

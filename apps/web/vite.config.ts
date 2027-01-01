@@ -18,7 +18,7 @@ export default defineConfig({
     react(),
     tailwindcss(),
     {
-      name: 'sepril-local-olm',
+      name: 'seplex-local-olm',
       configureServer(server) {
         server.middlewares.use((req, res, next) => {
           const path = req.url ?? '';

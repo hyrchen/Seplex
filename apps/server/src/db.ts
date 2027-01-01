@@ -7,7 +7,7 @@ export type Db = Database.Database;
 export function openDatabase(dataDir: string): Db {
   fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
   fs.mkdirSync(path.join(dataDir, 'blobs'), { recursive: true, mode: 0o700 });
-  const db = new Database(path.join(dataDir, 'sepril.db'));
+  const db = new Database(path.join(dataDir, 'seplex.db'));
   db.pragma('journal_mode = WAL');
   db.pragma('foreign_keys = ON');
   migrate(db);

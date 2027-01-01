@@ -1,5 +1,5 @@
 name: Bug Report / 缺陷反馈
-description: Report a reproducible bug in Sepril / 提交可复现的问题
+description: Report a reproducible bug in Seplex / 提交可复现的问题
 title: "[Bug] "
 labels:
   - bug
@@ -35,7 +35,7 @@ body:
     id: version
     attributes:
       label: Version / 版本
-      description: Sepril version, image tag or commit hash. / Sepril 版本、镜像标签或 commit hash。
+      description: Seplex version, image tag or commit hash. / Seplex 版本、镜像标签或 commit hash。
       placeholder: e.g. v1.0.0, 1.0.0 or 0cfa22f / 例如 v1.0.0、1.0.0 或 0cfa22f
     validations:
       required: true

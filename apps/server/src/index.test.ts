@@ -15,13 +15,13 @@ describe('服务配置与访问日志', () => {
     });
     expect(
       loadConfig({
-        SEPRIL_HOST: '127.0.0.1',
-        SEPRIL_PORT: '0',
-        SEPRIL_TRUST_PROXY: '1',
-        SEPRIL_WEB_DIR: 'off',
+        SEPLEX_HOST: '127.0.0.1',
+        SEPLEX_PORT: '0',
+        SEPLEX_TRUST_PROXY: '1',
+        SEPLEX_WEB_DIR: 'off',
       }),
     ).toMatchObject({ host: '127.0.0.1', port: 0, trustProxy: true, webDir: null });
-    expect(loadConfig({ SEPRIL_TLS: 'no' })).toEqual(loadConfig({}));
+    expect(loadConfig({ SEPLEX_TLS: 'no' })).toEqual(loadConfig({}));
   });
   it('访问日志只保留白名单字段并移除查询串', () => {
     let log = '';

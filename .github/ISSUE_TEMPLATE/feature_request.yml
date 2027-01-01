@@ -23,7 +23,7 @@ body:
     id: proposal
     attributes:
       label: Expected Improvement / 期望改进
-      description: What would you like Sepril to do? / 你希望 Sepril 怎么做？
+      description: What would you like Seplex to do? / 你希望 Seplex 怎么做？
       placeholder: Describe the feature or behavior you want. / 描述你希望新增的功能或行为。
 
   - type: textarea

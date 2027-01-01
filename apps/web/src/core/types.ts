@@ -1,2 +1,2 @@
-import type { MessageListItem } from '@sepril/shared';
+import type { MessageListItem } from '@seplex/shared';
 export type Envelope = NonNullable<MessageListItem['envelope']>;

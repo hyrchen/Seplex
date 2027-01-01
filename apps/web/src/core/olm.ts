@@ -1,5 +1,5 @@
 import type Olm from '@matrix-org/olm';
-import type { CreateDeviceRequest } from '@sepril/shared';
+import type { CreateDeviceRequest } from '@seplex/shared';
 import { randomBytes } from './bytes.js';
 import type { Envelope } from './types.js';
 
@@ -39,7 +39,7 @@ export async function derivePickleKey(deviceKey: Uint8Array) {
         name: 'HKDF',
         hash: 'SHA-256',
         salt: new Uint8Array(32),
-        info: new TextEncoder().encode('sepril/pickle/v1'),
+        info: new TextEncoder().encode('seplex/pickle/v1'),
       },
       material,
       256,
@@ -211,7 +211,7 @@ export async function createSas(identity: string) {
       if (context || raw(pub) === sas.get_pubkey()) throw new Error('无效 SAS 交换');
       sas.set_their_key(raw(pub));
       context =
-        'sepril/sas/v1:' +
+        'seplex/sas/v1:' +
         JSON.stringify(
           [
             [identity, sas.get_pubkey()],

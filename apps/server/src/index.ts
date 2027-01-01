@@ -37,7 +37,7 @@ import {
   type BurnPolicy,
   type MessageMeta,
   type RetentionPolicy,
-} from '@sepril/shared';
+} from '@seplex/shared';
 import { loadConfig, type ServerConfig } from './config.js';
 import { registerGroups } from './groups.js';
 import { openDatabase, type Db, type MessageRow } from './db.js';
@@ -526,7 +526,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   const registrationOpen = () => readSetting.get('public_registration') === '1';
   app.get('/api/setup/status', async () => ({
     needsSetup: !hasAdmin(),
-    title: readSetting.get('system_title') ?? 'Sepril',
+    title: readSetting.get('system_title') ?? 'Seplex',
     publicRegistration: registrationOpen(),
   }));
   app.put('/api/settings/registration', async (req) => {
@@ -560,7 +560,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         db.prepare(
           "INSERT INTO users(id, username, password_hash, role, created_at) VALUES (?, ?, ?, 'admin', ?)",
         ).run(id, body.username, passwordHash, createdAt);
-        writeSetting.run('system_title', body.title ?? 'Sepril');
+        writeSetting.run('system_title', body.title ?? 'Seplex');
         db.prepare('DELETE FROM meta WHERE key = ?').run('bootstrap_token_printed');
       });
       tx.immediate();
@@ -730,9 +730,9 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
 
   // ---------- 管理员概览与服务器文件 ----------
   const systemFiles = [
-    { key: 'database', name: 'sepril.db' },
-    { key: 'wal', name: 'sepril.db-wal' },
-    { key: 'shm', name: 'sepril.db-shm' },
+    { key: 'database', name: 'seplex.db' },
+    { key: 'wal', name: 'seplex.db-wal' },
+    { key: 'shm', name: 'seplex.db-shm' },
   ] as const;
   function readSystemFiles(): AdminStorageFile[] {
     return systemFiles.map(({ key, name }) => {
@@ -807,7 +807,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     return {
       generatedAt: toIso(nowMs()),
       system: {
-        title: readSetting.get('system_title') ?? 'Sepril',
+        title: readSetting.get('system_title') ?? 'Seplex',
         publicRegistration: registrationOpen(),
       },
       counts: {

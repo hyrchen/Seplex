@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { CLIENT_HEADER, CLIENT_HEADER_VALUE, DEVICE_HEADER } from '@sepril/shared';
+import { CLIENT_HEADER, CLIENT_HEADER_VALUE, DEVICE_HEADER } from '@seplex/shared';
 import { ApiError } from '@/core/api';
 import { api } from '@/lib/device';
 
