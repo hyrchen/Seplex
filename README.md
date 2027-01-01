@@ -65,13 +65,9 @@ docker run -d \
 docker compose up -d
 ```
 
-使用 Compose 时，先下载仓库根目录的 [compose.yaml](./compose.yaml)，在文件所在目录执行启动命令。两种方式都可以按需调整[环境变量](#-环境变量)。如果尚未发布 `latest`，请先将命令或 `compose.yaml` 中的镜像标签换为 `2.0.0`。
-
-修改对外端口时只调整 `8443:8443` 左侧的端口，并同步更新反向代理的目标端口。数据库和附件保存在挂载到 `/data` 的 `seplex-data` 卷中，重建容器时请保留该卷。
-
 按下方“反向代理”示例配置 HTTPS 入口，转发 `/ws` 的 WebSocket 升级请求，设置 `X-Forwarded-Proto: https`，并确保代理的请求体上限不低于 `SEPLEX_MAX_UPLOAD_MB`（默认 100 MB）。
 
-首次启动后执行 `docker logs seplex`，找到 `Setup token:` 后的一次性凭证。在浏览器中打开反向代理的 HTTPS 地址，使用该凭证初始化管理员。登录 Cookie 始终带有 `Secure` 属性，直接访问 `http://IP:8443` 无法保持登录。
+首次启动后执行 `docker logs seplex`，找到 `Setup token:` 后的一次性凭证，使用该凭证初始化管理员。登录 Cookie 始终带有 `Secure` 属性，直接访问 `http://IP:8443` 无法保持登录。
 
 ## 📖 使用说明
 
