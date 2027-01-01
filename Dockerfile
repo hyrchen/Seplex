@@ -35,7 +35,20 @@ FROM node:22-bookworm-slim AS runtime
 ENV NODE_ENV=production \
     HOME=/home/node
 WORKDIR /app
-RUN mkdir /data && chown node:node /data
+RUN mkdir /data && chown node:node /data \
+  && printf '%s\n' \
+    '#!/bin/sh' \
+    'set -eu' \
+    'if [ "$(id -u)" = "0" ]; then' \
+    '  mkdir -p /data' \
+    '  find /data \( ! -user node -o ! -group node \) -exec chown node:node {} +' \
+    '  exec setpriv --reuid="$(id -u node)" --regid="$(id -g node)" --init-groups -- "$@"' \
+    'fi' \
+    'exec "$@"' \
+    > /usr/local/bin/docker-entrypoint.sh \
+  && chmod 755 /usr/local/bin/docker-entrypoint.sh \
+  && sh -n /usr/local/bin/docker-entrypoint.sh \
+  && setpriv --reuid="$(id -u node)" --regid="$(id -g node)" --init-groups -- true
 COPY --from=production-deps /app/node_modules ./node_modules
 COPY --from=build /app/packages/shared/package.json ./packages/shared/
 COPY --from=build /app/packages/shared/dist ./packages/shared/dist
@@ -43,11 +56,11 @@ COPY --from=build /app/apps/server/package.json ./apps/server/
 COPY --from=build /app/apps/server/dist ./apps/server/dist
 COPY --from=build /app/apps/web/dist ./apps/web/dist
 
-USER node
 VOLUME ["/data"]
 EXPOSE 8443
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
   CMD node -e "require('node:http').get('http://127.0.0.1:8443/healthz', \
       res => process.exit(res.statusCode === 200 ? 0 : 1)).on('error', () => process.exit(1))"
 
+ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
 CMD ["node", "apps/server/dist/index.js"]
