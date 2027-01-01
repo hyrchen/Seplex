@@ -1501,9 +1501,9 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       cacheControl: false,
       setHeaders: (res, filePath) => {
         if (!/[-.][a-zA-Z0-9_-]{6,}\.[^./]+$/.test(path.basename(filePath))) {
-          res.setHeader('Cache-Control', 'no-cache');
+          res.header('Cache-Control', 'no-cache');
         } else {
-          res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          res.header('Cache-Control', 'public, max-age=31536000, immutable');
         }
       },
     });

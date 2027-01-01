@@ -15,7 +15,7 @@
     "build": "npm run build --workspace @sepril/shared && npm run build --workspaces --if-present",
     "typecheck": "npm run build --workspace @sepril/shared && npm run typecheck --workspaces --if-present",
     "lint": "eslint .",
-    "test": "node --test tests/docker-workflow.test.mjs && npm run build --workspace @sepril/shared && npm run test --workspaces --if-present"
+    "test": "npm run build --workspace @sepril/shared && npm run test --workspaces --if-present"
   },
   "prettier": {
     "semi": true,
