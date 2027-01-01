@@ -9,10 +9,11 @@ import {
   Ticket,
   LayoutDashboard,
   HardDrive,
+  SlidersHorizontal,
 } from 'lucide-react';
 import { api, signOut, type Session, type Device } from '@/lib/device';
 import { explain, formatDateTime, retentionOptions, policyFromValue } from '@/lib/account';
-import { AdminFiles, AdminOverview } from './admin';
+import { AdminFiles, AdminOverview, AdminSystemSettings } from './admin';
 import { Invites } from './invites';
 import { Avatar, AvatarFallback } from './ui/avatar';
 import { Button } from './ui/button';
@@ -25,9 +26,11 @@ import { Toast } from './ui/toast';
 export function Settings({
   session,
   onReset,
+  onTitleChange,
 }: {
   session: Session;
   onReset: (logout: boolean) => void;
+  onTitleChange?: (title: string) => void;
 }) {
   const { user, storage, deviceId } = session;
   const [section, setSection] = useState(user.role === 'admin' ? 'overview' : 'account');
@@ -37,6 +40,7 @@ export function Settings({
     ...(user.role === 'admin'
       ? [
           { id: 'overview', label: '管理概览', Icon: LayoutDashboard },
+          { id: 'system', label: '系统设置', Icon: SlidersHorizontal },
           { id: 'files', label: '服务器文件', Icon: HardDrive },
           { id: 'invites', label: '注册与邀请', Icon: Ticket },
         ]
@@ -250,6 +254,9 @@ export function Settings({
               onRefresh={() => setOverviewReload((n) => n + 1)}
               onShowFiles={() => setSection('files')}
             />
+          )}
+          {section === 'system' && user.role === 'admin' && (
+            <AdminSystemSettings onTitleChange={onTitleChange} />
           )}
           {section === 'files' && user.role === 'admin' && <AdminFiles />}
           {section === 'invites' && user.role === 'admin' && <Invites />}

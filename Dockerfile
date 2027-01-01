@@ -25,9 +25,6 @@ RUN npm ci --omit=dev --workspace=@seplex/server --workspace=@seplex/shared --no
 
 FROM node:22-bookworm-slim AS runtime
 ENV NODE_ENV=production \
-    SEPLEX_DATA_DIR=/data \
-    SEPLEX_PORT=8443 \
-    SEPLEX_HOST=0.0.0.0 \
     HOME=/home/node
 WORKDIR /app
 RUN mkdir /data && chown node:node /data
@@ -42,7 +39,7 @@ USER node
 VOLUME ["/data"]
 EXPOSE 8443
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-  CMD node -e "require('node:http').get('http://127.0.0.1:${SEPLEX_PORT:-8443}/healthz', \
+  CMD node -e "require('node:http').get('http://127.0.0.1:8443/healthz', \
       res => process.exit(res.statusCode === 200 ? 0 : 1)).on('error', () => process.exit(1))"
 
 CMD ["node", "apps/server/dist/index.js"]

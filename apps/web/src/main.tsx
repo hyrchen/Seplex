@@ -18,11 +18,13 @@ function Shell({
   title,
   settings,
   onReset,
+  onTitleChange,
 }: {
   title: string;
   session: Session;
   settings: boolean;
   onReset: (logout: boolean) => void;
+  onTitleChange: (title: string) => void;
 }) {
   return (
     <div className="app-shell flex min-w-0 flex-1 flex-col-reverse md:flex-row">
@@ -68,7 +70,7 @@ function Shell({
       </nav>
       <main className="flex min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain">
         {settings ? (
-          <Settings session={session} onReset={onReset} />
+          <Settings session={session} onReset={onReset} onTitleChange={onTitleChange} />
         ) : (
           <ChatPage session={session} title={title} />
         )}
@@ -179,6 +181,9 @@ function App() {
         session={session}
         settings={page.page === 'settings'}
         onReset={(logout) => void reset(session, logout)}
+        onTitleChange={(title) =>
+          setStatus((current) => (current ? { ...current, title } : current))
+        }
       />
     );
   return (

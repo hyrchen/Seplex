@@ -5,11 +5,6 @@ services:
     restart: unless-stopped
     ports:
       - "8443:8443"
-    environment:
-      - SEPLEX_TRUST_PROXY=0
-      - SEPLEX_MAX_UPLOAD_MB=100
-      - SEPLEX_MAX_GROUP_MEMBERS=50
-      - SEPLEX_SESSION_DAYS=30
     volumes:
       - seplex-data:/data
 

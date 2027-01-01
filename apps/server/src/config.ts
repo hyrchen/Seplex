@@ -23,38 +23,18 @@ export function defaultWebDir(): string {
   return path.resolve(here, '../../web/dist');
 }
 
-function numEnv(raw: string | undefined, fallback: number): number {
-  if (raw === undefined || raw === '') return fallback;
-  const n = Number(raw);
-  if (!Number.isFinite(n) || n < 0) throw new Error(`无效的数字配置: ${raw}`);
-  return n;
-}
-
-function posIntEnv(raw: string | undefined, fallback: number): number {
-  if (raw === undefined || raw === '') return fallback;
-  const n = Number(raw);
-  if (!Number.isSafeInteger(n) || n <= 0) throw new Error(`无效的正整数配置: ${raw}`);
-  return n;
-}
-
-export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
-  const webRaw = env.SEPLEX_WEB_DIR;
+export function defaultConfig(): ServerConfig {
   return {
-    host: env.SEPLEX_HOST ?? '0.0.0.0',
-    port: numEnv(env.SEPLEX_PORT, 8443),
-    dataDir: path.resolve(env.SEPLEX_DATA_DIR ?? '/data'),
-    trustProxy: env.SEPLEX_TRUST_PROXY === '1' || env.SEPLEX_TRUST_PROXY === 'true',
-    maxUploadMb: numEnv(env.SEPLEX_MAX_UPLOAD_MB, 100),
-    maxGroupMembers: posIntEnv(env.SEPLEX_MAX_GROUP_MEMBERS, 50),
-    burnGraceSeconds: numEnv(env.SEPLEX_BURN_GRACE_SECONDS, 30),
-    sessionDays: numEnv(env.SEPLEX_SESSION_DAYS, 30),
-    expirySweepMs: numEnv(env.SEPLEX_EXPIRY_SWEEP_MS, 20000),
-    webDir:
-      webRaw === 'off' || webRaw === 'none'
-        ? null
-        : webRaw
-          ? path.resolve(webRaw)
-          : defaultWebDir(),
+    host: '0.0.0.0',
+    port: 8443,
+    dataDir: path.resolve('/data'),
+    trustProxy: false,
+    maxUploadMb: 100,
+    maxGroupMembers: 50,
+    burnGraceSeconds: 30,
+    sessionDays: 30,
+    expirySweepMs: 20000,
+    webDir: defaultWebDir(),
     rateLimitGeneral: 300,
     rateLimitStrict: 10,
     rateLimitWindowMs: 60_000,

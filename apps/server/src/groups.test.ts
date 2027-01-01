@@ -4,7 +4,7 @@ import { once } from 'node:events';
 import WebSocket from 'ws';
 import { openDatabase } from './db.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { loadConfig } from './config.js';
+import { defaultConfig } from './config.js';
 import {
   createApiClient,
   randomKeyB64,
@@ -13,10 +13,8 @@ import {
   type TestServer,
 } from './test-helpers.js';
 
-it('群人数默认 50，仅接受正整数', () => {
-  expect(loadConfig({}).maxGroupMembers).toBe(50);
-  for (const n of ['0', '-1', '1.2', 'abc'])
-    expect(() => loadConfig({ SEPLEX_MAX_GROUP_MEMBERS: n })).toThrow();
+it('群人数默认 50', () => {
+  expect(defaultConfig().maxGroupMembers).toBe(50);
 });
 
 describe('群聊服务端', () => {
@@ -43,7 +41,7 @@ describe('群聊服务端', () => {
             (await call(admin, 'POST', '/api/invites', 201, {})).invite as { code: string }
           ).code,
         }
-      : { token: s.stdoutLines[0]?.split(': ')[1] };
+      : {};
     const { user } = await call(
       client,
       'POST',
@@ -66,7 +64,7 @@ describe('群聊服务端', () => {
     s = await startTestServer({
       clock: () => now,
       enableSweep: false,
-      env: { SEPLEX_MAX_GROUP_MEMBERS: '3', SEPLEX_BURN_GRACE_SECONDS: '1' },
+      overrides: { maxGroupMembers: 3, burnGraceSeconds: 1 },
     });
     a = await register('alice');
     b = await register('bob', a);

@@ -49,7 +49,7 @@ export function Auth({
     setError('');
     try {
       const { user } = setup
-        ? await api.setupAdmin({ ...credentials, token: code, title })
+        ? await api.setupAdmin({ ...credentials, title })
         : register
           ? await api.register({ ...credentials, inviteCode: code || undefined })
           : await api.login(credentials);
@@ -74,7 +74,11 @@ export function Auth({
                 : '邀请注册'
               : '登录'}
         </h1>
-        {setup && <p className="mt-2 text-sm text-muted-foreground">从容器日志复制初始化凭证。</p>}
+        {setup && (
+          <p className="mt-2 text-sm text-muted-foreground">
+            创建首个管理员账号，完成后可在后台配置系统参数。
+          </p>
+        )}
         <form
           onSubmit={submit}
           className={setup ? 'mt-6 grid min-w-0 gap-5' : 'mt-5 grid min-w-0 gap-5'}
@@ -85,20 +89,20 @@ export function Auth({
               <Input id="title" name="title" required maxLength={64} defaultValue={status.title} />
             </div>
           )}
-          {!login && (
+          {register && (
             <div className="space-y-2">
               <Label htmlFor="code">
-                {setup ? '初始化凭证' : status.publicRegistration ? '邀请码（选填）' : '邀请码'}
+                {status.publicRegistration ? '邀请码（选填）' : '邀请码'}
               </Label>
               <Input
-                required={setup || !status.publicRegistration}
+                required={!status.publicRegistration}
                 id="code"
                 name="code"
-                type={setup ? 'password' : 'text'}
+                type="text"
                 autoComplete="off"
                 autoCapitalize="none"
-                defaultValue={register ? location.invite : ''}
-                maxLength={setup ? undefined : 128}
+                defaultValue={location.invite}
+                maxLength={128}
               />
             </div>
           )}

@@ -15,11 +15,18 @@ import {
   DEVICE_HEADER,
   INVITE_DEFAULT_EXPIRES_SECONDS,
   INVITE_MAX_EXPIRES_SECONDS,
+  MAX_GROUP_MEMBERS_MAX,
+  MAX_GROUP_MEMBERS_MIN,
+  MAX_UPLOAD_MB_MAX,
+  MAX_UPLOAD_MB_MIN,
   ONE_TIME_KEYS_POOL_MAX,
   RETENTION_MAX_DURATION_SECONDS,
   SESSION_COOKIE_NAME,
+  SESSION_DAYS_MAX,
+  SESSION_DAYS_MIN,
   WS_EVENTS,
   adminFilesQuerySchema,
+  adminSettingsSchema,
   burnPolicySchema,
   claimKeysRequestSchema,
   createDeviceRequestSchema,
@@ -33,12 +40,13 @@ import {
   retentionPolicySchema,
   setupAdminRequestSchema,
   type AdminFileInfo,
+  type AdminSettings,
   type AdminStorageFile,
   type BurnPolicy,
   type MessageMeta,
   type RetentionPolicy,
 } from '@seplex/shared';
-import { loadConfig, type ServerConfig } from './config.js';
+import { defaultConfig, type ServerConfig } from './config.js';
 import { registerGroups } from './groups.js';
 import { openDatabase, type Db, type MessageRow } from './db.js';
 import { AppError, errorPayload } from './errors.js';
@@ -51,10 +59,8 @@ const VIEW_ONCE_FALLBACK_MS = 1800_000;
 const ORPHAN_ATTACHMENT_MS = 24 * 3600 * 1000;
 
 export interface BuildAppOptions {
-  env?: NodeJS.ProcessEnv;
   config?: Partial<ServerConfig>;
   logStream?: LogSink;
-  stdout?: (line: string) => void;
   clock?: () => number;
   enableSweep?: boolean;
 }
@@ -126,44 +132,57 @@ function rowToRetention(row: Omit<MessageRow, 'recipient_id'>): RetentionPolicy 
 }
 
 export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyInstance> {
-  const envConfig = loadConfig(options.env ?? process.env);
-  const config: ServerConfig = { ...envConfig, ...options.config };
-  fs.mkdirSync(config.dataDir, { recursive: true, mode: 0o700 });
-  const blobsDir = path.join(config.dataDir, 'blobs');
+  const defaults = defaultConfig();
+  const overrides = options.config ?? {};
+  const dataDir = path.resolve(overrides.dataDir ?? defaults.dataDir);
+  fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  const blobsDir = path.join(dataDir, 'blobs');
   fs.mkdirSync(blobsDir, { recursive: true, mode: 0o700 });
 
   const nowMs = () => (options.clock ? options.clock() : Date.now());
-  const stdout = options.stdout ?? ((line: string) => process.stdout.write(`${line}\n`));
-  const db: Db = openDatabase(config.dataDir);
+  const db: Db = openDatabase(dataDir);
+  const readSetting = db.prepare('SELECT value FROM meta WHERE key = ?').pluck();
+  const writeSetting = db.prepare('INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)');
+  const readIntSetting = (key: string, min: number, max: number, fallback: number): number => {
+    const raw = readSetting.get(key) as string | undefined;
+    if (raw === undefined) return fallback;
+    const n = Number(raw);
+    return Number.isSafeInteger(n) && n >= min && n <= max ? n : fallback;
+  };
+  const config: ServerConfig = {
+    ...defaults,
+    trustProxy: readSetting.get('setting_trust_proxy') === '1',
+    maxUploadMb: readIntSetting(
+      'setting_max_upload_mb',
+      MAX_UPLOAD_MB_MIN,
+      MAX_UPLOAD_MB_MAX,
+      defaults.maxUploadMb,
+    ),
+    maxGroupMembers: readIntSetting(
+      'setting_max_group_members',
+      MAX_GROUP_MEMBERS_MIN,
+      MAX_GROUP_MEMBERS_MAX,
+      defaults.maxGroupMembers,
+    ),
+    sessionDays: readIntSetting(
+      'setting_session_days',
+      SESSION_DAYS_MIN,
+      SESSION_DAYS_MAX,
+      defaults.sessionDays,
+    ),
+    ...overrides,
+    dataDir,
+  };
 
-  const setupTokenPath = path.join(config.dataDir, 'setup-token.txt');
-  let bootstrapToken: string | null = null;
+  // 清理旧版本可能遗留的初始化凭证文件。
+  fs.rmSync(path.join(config.dataDir, 'setup-token.txt'), { force: true });
   const hasAdmin = () =>
     Boolean(db.prepare("SELECT 1 FROM users WHERE role = 'admin' LIMIT 1").get());
 
-  if (!hasAdmin()) {
-    // 若已有持久化 token 文件且尚未初始化，可继续复用或重新生成；首次启动生成并打印一次
-    const metaPrinted = db
-      .prepare("SELECT value FROM meta WHERE key = 'bootstrap_token_printed'")
-      .get() as { value: string } | undefined;
-    if (fs.existsSync(setupTokenPath) && metaPrinted?.value === '1') {
-      bootstrapToken = fs.readFileSync(setupTokenPath, 'utf8').trim();
-      if (!/^[A-Za-z0-9_-]{43}$/.test(bootstrapToken)) throw new Error('初始化凭证文件损坏');
-    } else {
-      bootstrapToken = randomToken(32);
-      fs.writeFileSync(setupTokenPath, bootstrapToken, { mode: 0o600 });
-      db.prepare(
-        "INSERT OR REPLACE INTO meta(key, value) VALUES ('bootstrap_token_printed', '1')",
-      ).run();
-      stdout(`Setup token: ${bootstrapToken}`);
-    }
-  } else if (fs.existsSync(setupTokenPath)) {
-    fs.rmSync(setupTokenPath, { force: true });
-  }
-
   const app = Fastify({
     logger: false,
-    trustProxy: config.trustProxy,
+    // 动态读取后台配置，使反向代理信任开关保存后立即生效。
+    trustProxy: () => config.trustProxy,
     forceCloseConnections: true,
     bodyLimit: 34 * 1024 * 1024,
   });
@@ -521,9 +540,14 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   app.get('/healthz', async () => ({ status: 'ok' }));
 
   // ---------- 初始化、认证、邀请 ----------
-  const readSetting = db.prepare('SELECT value FROM meta WHERE key = ?').pluck();
-  const writeSetting = db.prepare('INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)');
   const registrationOpen = () => readSetting.get('public_registration') === '1';
+  const currentAdminSettings = (): AdminSettings => ({
+    title: String(readSetting.get('system_title') ?? 'Seplex'),
+    trustProxy: config.trustProxy,
+    maxUploadMb: config.maxUploadMb,
+    maxGroupMembers: config.maxGroupMembers,
+    sessionDays: config.sessionDays,
+  });
   app.get('/api/setup/status', async () => ({
     needsSetup: !hasAdmin(),
     title: readSetting.get('system_title') ?? 'Seplex',
@@ -536,6 +560,27 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     // 返回已持久化的状态，不直接把请求体回显到响应（避免反射型 XSS 告警）
     return { publicRegistration: registrationOpen() };
   });
+  app.get('/api/admin/settings', async (req) => {
+    requireAdmin(req);
+    return currentAdminSettings();
+  });
+  app.put('/api/admin/settings', async (req) => {
+    requireAdmin(req);
+    const next = parseBody(adminSettingsSchema, req.body);
+    const tx = db.transaction(() => {
+      writeSetting.run('system_title', next.title);
+      writeSetting.run('setting_trust_proxy', next.trustProxy ? '1' : '0');
+      writeSetting.run('setting_max_upload_mb', String(next.maxUploadMb));
+      writeSetting.run('setting_max_group_members', String(next.maxGroupMembers));
+      writeSetting.run('setting_session_days', String(next.sessionDays));
+    });
+    tx();
+    config.trustProxy = next.trustProxy;
+    config.maxUploadMb = next.maxUploadMb;
+    config.maxGroupMembers = next.maxGroupMembers;
+    config.sessionDays = next.sessionDays;
+    return currentAdminSettings();
+  });
 
   app.post(
     '/api/setup/admin',
@@ -543,15 +588,10 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       config: { rateLimit: { max: config.rateLimitStrict, timeWindow: config.rateLimitWindowMs } },
     },
     async (req, reply) => {
-      if (hasAdmin() || !bootstrapToken) {
+      if (hasAdmin()) {
         throw new AppError(409, API_ERROR_CODES.SETUP_COMPLETED, '管理员已完成初始化');
       }
       const body = parseBody(setupAdminRequestSchema, req.body);
-      const tokenBuf = Buffer.from(body.token);
-      const expectBuf = Buffer.from(bootstrapToken);
-      if (tokenBuf.length !== expectBuf.length || !crypto.timingSafeEqual(tokenBuf, expectBuf)) {
-        throw new AppError(403, API_ERROR_CODES.SETUP_TOKEN_INVALID, '初始化凭证不正确');
-      }
       const passwordHash = await hashPassword(body.password);
       const id = crypto.randomUUID();
       const createdAt = toIso(nowMs());
@@ -565,8 +605,6 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         db.prepare('DELETE FROM meta WHERE key = ?').run('bootstrap_token_printed');
       });
       tx.immediate();
-      bootstrapToken = null;
-      fs.rmSync(setupTokenPath, { force: true });
       createSession(id, reply);
       reply.code(201);
       return { user: { id, username: body.username, role: 'admin' } };
@@ -1065,7 +1103,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     '/api/attachments',
     {
       config: { rateLimit: { max: config.rateLimitGeneral, timeWindow: config.rateLimitWindowMs } },
-      bodyLimit: config.maxUploadMb * 1024 * 1024 + 1024,
+      // 路由级上限对齐后台可配置最大值，实际单次上限在流式接收时按实时配置校验。
+      bodyLimit: MAX_UPLOAD_MB_MAX * 1024 * 1024 + 1024,
     },
     async (req, reply) => {
       const user = requireUser(req);
@@ -1080,10 +1119,15 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
           'Content-Type 须为 application/octet-stream',
         );
       }
+      const maxBytes = Math.floor(config.maxUploadMb * 1024 * 1024);
+      const contentLength = Number(req.headers['content-length']);
+      if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+        req.raw.resume();
+        throw new AppError(413, API_ERROR_CODES.PAYLOAD_TOO_LARGE, '附件超过大小上限');
+      }
       const id = crypto.randomUUID();
       const tmpPath = path.join(blobsDir, `.tmp-${id}`);
       const finalPath = path.join(blobsDir, id);
-      const maxBytes = Math.floor(config.maxUploadMb * 1024 * 1024);
       let size = 0;
       const file = await fs.promises.open(tmpPath, 'wx', 0o600);
       try {
@@ -1570,7 +1614,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
 const isMain = process.argv[1] ? import.meta.url === pathToFileURL(process.argv[1]).href : false;
 if (isMain) {
   const app = await buildApp();
-  const cfg = loadConfig(process.env);
+  const cfg = defaultConfig();
   try {
     await app.listen({ host: cfg.host, port: cfg.port });
   } catch (err) {

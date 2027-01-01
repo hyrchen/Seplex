@@ -21,15 +21,10 @@ afterAll(async () => {
 });
 
 async function setupAdmin(s: TestServer) {
-  const token = s.stdoutLines
-    .find((l) => l.startsWith('Setup token: '))
-    ?.slice('Setup token: '.length)
-    .trim();
-  if (!token) throw new Error('缺少初始化凭证');
   const client = createApiClient(s.baseUrl);
-  const res = await client.request('POST', '/api/setup/admin', { token, ...ADMIN });
+  const res = await client.request('POST', '/api/setup/admin', ADMIN);
   expect(res.status).toBe(201);
-  return { client, token, adminId: (res.data as { user: { id: string } }).user.id };
+  return { client, adminId: (res.data as { user: { id: string } }).user.id };
 }
 
 async function makeUser(
@@ -90,8 +85,8 @@ function waitForEvent(
 }
 
 describe('配置与 HTTP 启动', () => {
-  it.each(['on', 'off'])('忽略 SEPLEX_TLS=%s，HTTP /healthz 正常且安全头齐全', async (value) => {
-    const s = await tracked({ env: { SEPLEX_TLS: value } });
+  it('HTTP /healthz 正常且安全头齐全', async () => {
+    const s = await tracked();
     const res = await fetch(`${s.baseUrl}/healthz`);
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ status: 'ok' });
@@ -112,7 +107,7 @@ describe('配置与 HTTP 启动', () => {
     const webDir = fs.mkdtempSync(path.join(process.env.TEMP ?? '.', 'seplex-web-'));
     fs.writeFileSync(path.join(webDir, 'index.html'), '<html>seplex-spa</html>');
     fs.writeFileSync(path.join(webDir, 'asset-abc123.js'), 'console.log(1)');
-    const s = await tracked({ env: { SEPLEX_WEB_DIR: webDir } });
+    const s = await tracked({ overrides: { webDir } });
     const idx = await fetch(`${s.baseUrl}/`);
     expect(idx.status).toBe(200);
     expect(idx.headers.get('cache-control')).toContain('no-cache');
@@ -139,13 +134,11 @@ describe('Bootstrap、认证、邀请与安全基线', () => {
       title: 'Seplex',
       publicRegistration: false,
     });
-    const token = s.stdoutLines.find((l) => l.startsWith('Setup token: '))!.slice(13);
     expect(
-      (await admin.request('POST', '/api/setup/admin', { ...ADMIN, token, title: '  ' })).status,
+      (await admin.request('POST', '/api/setup/admin', { ...ADMIN, title: '  ' })).status,
     ).toBe(400);
     expect(
-      (await admin.request('POST', '/api/setup/admin', { ...ADMIN, token, title: ' 小组 ' }))
-        .status,
+      (await admin.request('POST', '/api/setup/admin', { ...ADMIN, title: ' 小组 ' })).status,
     ).toBe(201);
     expect((await guest.request('POST', '/api/auth/register', ALICE)).status).toBe(400);
     expect((await admin.request('PUT', settings, { publicRegistration: true })).status).toBe(200);
@@ -235,31 +228,19 @@ describe('Bootstrap、认证、邀请与安全基线', () => {
     expect(await register(second.code, 'five')).toBe(400);
   });
 
-  it('bootstrap token 仅首次输出、setup 成功、错误 token 403、二次 setup 409、重启不再输出', async () => {
+  it('无需初始化凭证即可创建首个管理员，二次 setup 返回 409，且不生成凭证文件', async () => {
     const s = await tracked();
-    const setupLines = s.stdoutLines.filter((l) => l.startsWith('Setup token:'));
-    expect(setupLines).toHaveLength(1);
-    expect(fs.existsSync(path.join(s.dataDir, 'setup-token.txt'))).toBe(true);
-    const token = setupLines[0]!.slice('Setup token: '.length);
+    expect(fs.existsSync(path.join(s.dataDir, 'setup-token.txt'))).toBe(false);
     const anon = createApiClient(s.baseUrl);
 
-    const bad = await anon.request('POST', '/api/setup/admin', { token: 'wrong-token', ...ADMIN });
-    expect(bad.status).toBe(403);
-    expect((bad.data as { error: { code: string } }).error.code).toBe('SETUP_TOKEN_INVALID');
-
-    const ok = await anon.request('POST', '/api/setup/admin', { token, ...ADMIN });
+    const ok = await anon.request('POST', '/api/setup/admin', ADMIN);
     expect(ok.status).toBe(201);
     expect((ok.data as { user: { role: string } }).user.role).toBe('admin');
     expect(anon.cookie).toContain('seplex_session=');
-    expect(fs.existsSync(path.join(s.dataDir, 'setup-token.txt'))).toBe(false);
 
-    const again = await anon.request('POST', '/api/setup/admin', { token, ...ADMIN });
+    const again = await anon.request('POST', '/api/setup/admin', ADMIN);
     expect(again.status).toBe(409);
     expect((again.data as { error: { code: string } }).error.code).toBe('SETUP_COMPLETED');
-
-    await s.app.close();
-    const s2 = await tracked({ dataDir: s.dataDir });
-    expect(s2.stdoutLines.filter((l) => l.startsWith('Setup token:'))).toHaveLength(0);
   });
 
   it('邀请创建/查询 revokedAt/注册单次失效/过期/吊销/重名/并发原子消费', async () => {
@@ -843,9 +824,9 @@ describe('WebSocket、权限、日志脱敏与持久化', () => {
     wsAdmin.close();
   });
 
-  it('日志不含密码、密文、Cookie 与 setup token 明文（不含 bootstrap stdout 输出）', async () => {
+  it('日志不含密码、密文与 Cookie 明文', async () => {
     const s = await tracked();
-    const { token } = await setupAdmin(s);
+    await setupAdmin(s);
     const password = ADMIN.password;
     const cipher = Buffer.from('very-secret-olm-ciphertext').toString('base64');
     const client = createApiClient(s.baseUrl);
@@ -855,12 +836,11 @@ describe('WebSocket、权限、日志脱敏与持久化', () => {
     expect(allLogs).not.toContain(password);
     expect(allLogs).not.toContain(cipher);
     expect(allLogs).not.toContain('seplex_session');
-    expect(allLogs).not.toContain(token);
     expect(allLogs).toContain('"method"');
     expect(allLogs).toContain('"statusCode"');
   });
 
-  it('同一 DATA_DIR 重启后用户、设备、消息与附件仍在，OTPK/会话摘要持久化', async () => {
+  it('同一数据目录重启后用户、设备、消息与附件仍在，OTPK/会话摘要持久化', async () => {
     const dir = fs.mkdtempSync(path.join(process.env.TEMP ?? '.', 'seplex-persist-'));
     const s1 = await startTestServer({ dataDir: dir });
     const { client: admin } = await setupAdmin(s1);
@@ -885,7 +865,6 @@ describe('WebSocket、权限、日志脱敏与持久化', () => {
     await s1.app.close();
 
     const s2 = await startTestServer({ dataDir: dir });
-    expect(s2.stdoutLines).toHaveLength(0);
     const login = await createApiClient(s2.baseUrl).request('POST', '/api/auth/login', ALICE);
     expect(login.status).toBe(200);
     const alice2 = createApiClient(s2.baseUrl, alice.cookie, devA);

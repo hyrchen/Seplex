@@ -62,7 +62,6 @@ const reasons: Record<string, string> = {
   INVITE_INVALID: '请填写有效的邀请码，确认未过期、未吊销且仍有剩余次数',
   USERNAME_TAKEN: '用户名已被使用',
   SETUP_COMPLETED: '管理员已初始化，请直接登录',
-  SETUP_TOKEN_INVALID: '初始化凭证无效，请核对容器日志',
   RATE_LIMITED: '请求过于频繁，请稍后重试',
   UNAUTHORIZED: '登录已过期，请刷新后重新登录',
   NETWORK_ERROR: '无法连接服务器，请检查网络后重试',

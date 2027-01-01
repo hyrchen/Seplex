@@ -1,5 +1,15 @@
-import { useEffect, useState } from 'react';
-import type { AdminFileScope, AdminFileStatus } from '@seplex/shared';
+import { useEffect, useState, type FormEvent } from 'react';
+import {
+  MAX_GROUP_MEMBERS_MAX,
+  MAX_GROUP_MEMBERS_MIN,
+  MAX_UPLOAD_MB_MAX,
+  MAX_UPLOAD_MB_MIN,
+  SESSION_DAYS_MAX,
+  SESSION_DAYS_MIN,
+  type AdminFileScope,
+  type AdminFileStatus,
+  type AdminSettings,
+} from '@seplex/shared';
 import {
   ChevronLeft,
   ChevronRight,
@@ -18,7 +28,10 @@ import { api } from '@/lib/device';
 import { explain, formatDateTime } from '@/lib/account';
 import { Button } from './ui/button';
 import { Card } from './ui/card';
+import { Input } from './ui/input';
+import { Label } from './ui/label';
 import { Skeleton } from './ui/skeleton';
+import { Toast } from './ui/toast';
 
 type Overview = Awaited<ReturnType<typeof api.adminOverview>>;
 type Files = Awaited<ReturnType<typeof api.adminFiles>>;
@@ -415,5 +428,214 @@ export function AdminFiles() {
         )}
       </div>
     </Card>
+  );
+}
+
+export function AdminSystemSettings({ onTitleChange }: { onTitleChange?: (title: string) => void }) {
+  const [saved, setSaved] = useState<AdminSettings>();
+  const [title, setTitle] = useState('');
+  const [trustProxy, setTrustProxy] = useState(false);
+  const [maxUploadMb, setMaxUploadMb] = useState('');
+  const [maxGroupMembers, setMaxGroupMembers] = useState('');
+  const [sessionDays, setSessionDays] = useState('');
+  const [reload, setReload] = useState(0);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+
+  useEffect(() => {
+    let active = true;
+    setError('');
+    api
+      .adminSettings()
+      .then((result) => {
+        if (!active) return;
+        setSaved(result);
+        setTitle(result.title);
+        setTrustProxy(result.trustProxy);
+        setMaxUploadMb(String(result.maxUploadMb));
+        setMaxGroupMembers(String(result.maxGroupMembers));
+        setSessionDays(String(result.sessionDays));
+      })
+      .catch((e) => {
+        if (active) setError(explain(e));
+      });
+    return () => {
+      active = false;
+    };
+  }, [reload]);
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (busy || !saved) return;
+    const trimmedTitle = title.trim();
+    const upload = Number(maxUploadMb);
+    const members = Number(maxGroupMembers);
+    const days = Number(sessionDays);
+    if (!trimmedTitle) return setError('请填写系统标题');
+    if (!Number.isSafeInteger(upload) || upload < MAX_UPLOAD_MB_MIN || upload > MAX_UPLOAD_MB_MAX) {
+      return setError(`单附件上限须为 ${MAX_UPLOAD_MB_MIN}–${MAX_UPLOAD_MB_MAX} 的整数`);
+    }
+    if (
+      !Number.isSafeInteger(members) ||
+      members < MAX_GROUP_MEMBERS_MIN ||
+      members > MAX_GROUP_MEMBERS_MAX
+    ) {
+      return setError(`每群人数上限须为 ${MAX_GROUP_MEMBERS_MIN}–${MAX_GROUP_MEMBERS_MAX} 的整数`);
+    }
+    if (!Number.isSafeInteger(days) || days < SESSION_DAYS_MIN || days > SESSION_DAYS_MAX) {
+      return setError(`会话有效期须为 ${SESSION_DAYS_MIN}–${SESSION_DAYS_MAX} 的整数`);
+    }
+    setBusy(true);
+    setError('');
+    try {
+      const updated = await api.updateAdminSettings({
+        title: trimmedTitle,
+        trustProxy,
+        maxUploadMb: upload,
+        maxGroupMembers: members,
+        sessionDays: days,
+      });
+      setSaved(updated);
+      setTitle(updated.title);
+      setTrustProxy(updated.trustProxy);
+      setMaxUploadMb(String(updated.maxUploadMb));
+      setMaxGroupMembers(String(updated.maxGroupMembers));
+      setSessionDays(String(updated.sessionDays));
+      onTitleChange?.(updated.title);
+      setNotice('系统设置已保存并立即生效');
+    } catch (e) {
+      setError(explain(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const dirty =
+    saved !== undefined &&
+    (title.trim() !== saved.title ||
+      trustProxy !== saved.trustProxy ||
+      Number(maxUploadMb) !== saved.maxUploadMb ||
+      Number(maxGroupMembers) !== saved.maxGroupMembers ||
+      Number(sessionDays) !== saved.sessionDays);
+
+  if (!saved) {
+    return (
+      <div className="grid min-w-0 gap-4">
+        {error ? (
+          <p role="alert" className="text-sm text-destructive">
+            {error}
+            <Button variant="link" onClick={() => setReload((n) => n + 1)}>
+              重试
+            </Button>
+          </p>
+        ) : (
+          <Skeleton className="h-96 rounded-2xl" />
+        )}
+      </div>
+    );
+  }
+
+  return (
+    <>
+      <Card className="min-w-0 p-5">
+        <form onSubmit={submit} className="grid min-w-0 gap-5">
+          <div className="space-y-2">
+            <Label htmlFor="sys-title" className="text-base font-semibold">
+              系统标题
+            </Label>
+            <Input
+              id="sys-title"
+              required
+              maxLength={64}
+              disabled={busy}
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+            />
+            <p className="text-xs text-muted-foreground">显示在登录页、导航栏和浏览器标签页。</p>
+          </div>
+          <div className="grid gap-5 border-t border-border/70 pt-5 sm:grid-cols-3">
+            <div className="space-y-2">
+              <Label htmlFor="sys-upload">单附件上限（MB）</Label>
+              <Input
+                id="sys-upload"
+                type="number"
+                required
+                min={MAX_UPLOAD_MB_MIN}
+                max={MAX_UPLOAD_MB_MAX}
+                step={1}
+                disabled={busy}
+                value={maxUploadMb}
+                onChange={(e) => setMaxUploadMb(e.target.value)}
+              />
+              <p className="text-xs text-muted-foreground">
+                反向代理的请求体上限须不低于此值。
+              </p>
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="sys-group-members">每群人数上限</Label>
+              <Input
+                id="sys-group-members"
+                type="number"
+                required
+                min={MAX_GROUP_MEMBERS_MIN}
+                max={MAX_GROUP_MEMBERS_MAX}
+                step={1}
+                disabled={busy}
+                value={maxGroupMembers}
+                onChange={(e) => setMaxGroupMembers(e.target.value)}
+              />
+              <p className="text-xs text-muted-foreground">含群主，不影响已有群聊当前成员。</p>
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="sys-session-days">登录会话有效期（天）</Label>
+              <Input
+                id="sys-session-days"
+                type="number"
+                required
+                min={SESSION_DAYS_MIN}
+                max={SESSION_DAYS_MAX}
+                step={1}
+                disabled={busy}
+                value={sessionDays}
+                onChange={(e) => setSessionDays(e.target.value)}
+              />
+              <p className="text-xs text-muted-foreground">修改后对新登录会话生效。</p>
+            </div>
+          </div>
+          <div className="flex items-start justify-between gap-4 border-t border-border/70 pt-5">
+            <div>
+              <Label htmlFor="sys-trust-proxy" className="text-base font-semibold">
+                信任反向代理转发头
+              </Label>
+              <p className="mt-1 text-sm text-muted-foreground">
+                仅当容器端口只允许可信代理访问，且代理会覆盖客户端转发头时开启，用于按真实客户端
+                IP 限流。
+              </p>
+            </div>
+            <input
+              id="sys-trust-proxy"
+              type="checkbox"
+              role="switch"
+              className="mt-0.5 h-6 w-11 shrink-0 cursor-pointer appearance-none rounded-full bg-input p-0.5 transition-colors before:block before:size-5 before:rounded-full before:bg-white before:shadow-sm before:transition-transform checked:bg-primary checked:before:translate-x-5 focus-visible:outline-2 focus-visible:outline-primary disabled:opacity-50"
+              checked={trustProxy}
+              disabled={busy}
+              onChange={(e) => setTrustProxy(e.target.checked)}
+            />
+          </div>
+          {error && (
+            <p role="alert" className="text-sm text-destructive">
+              {error}
+            </p>
+          )}
+          <div className="flex justify-end border-t border-border/70 pt-4">
+            <Button type="submit" disabled={busy || !dirty} className="w-full sm:w-auto">
+              {busy ? '正在保存…' : '保存设置'}
+            </Button>
+          </div>
+        </form>
+      </Card>
+      <Toast message={notice} onClose={() => setNotice('')} />
+    </>
   );
 }

@@ -13,8 +13,7 @@ describe('管理员概览与服务器文件', () => {
   async function setup() {
     s = await startTestServer();
     const admin = createApiClient(s.baseUrl);
-    const token = s.stdoutLines.find((l) => l.startsWith('Setup token: '))!.slice(13);
-    expect((await admin.request('POST', '/api/setup/admin', { token, ...ADMIN })).status).toBe(201);
+    expect((await admin.request('POST', '/api/setup/admin', ADMIN)).status).toBe(201);
     const invite = await admin.request('POST', '/api/invites', {});
     expect(invite.status).toBe(201);
     const bob = createApiClient(s.baseUrl);
@@ -185,5 +184,150 @@ describe('管理员概览与服务器文件', () => {
     );
     expect((await admin.request('GET', '/api/admin/files?limit=0')).status).toBe(400);
     expect((await admin.request('GET', '/api/admin/files?offset=-1')).status).toBe(400);
+  });
+
+  it('后台系统设置仅管理员可读写、参数校验严格、重启持久化并即时生效', async () => {
+    const { admin, bob } = await setup();
+    const guest = createApiClient(s.baseUrl);
+    expect((await guest.request('GET', '/api/admin/settings')).status).toBe(401);
+    expect((await bob.request('GET', '/api/admin/settings')).status).toBe(403);
+    expect(
+      (
+        await bob.request('PUT', '/api/admin/settings', {
+          title: 'Nope',
+          trustProxy: true,
+          maxUploadMb: 50,
+          maxGroupMembers: 20,
+          sessionDays: 7,
+        })
+      ).status,
+    ).toBe(403);
+
+    expect((await admin.request('GET', '/api/admin/settings')).data).toEqual({
+      title: 'Seplex',
+      trustProxy: false,
+      maxUploadMb: 100,
+      maxGroupMembers: 50,
+      sessionDays: 30,
+    });
+
+    // 非法范围拒绝
+    for (const invalid of [
+      { title: '   ', trustProxy: false, maxUploadMb: 100, maxGroupMembers: 50, sessionDays: 30 },
+      { title: 'Seplex', trustProxy: false, maxUploadMb: 0, maxGroupMembers: 50, sessionDays: 30 },
+      {
+        title: 'Seplex',
+        trustProxy: false,
+        maxUploadMb: 100,
+        maxGroupMembers: 0,
+        sessionDays: 30,
+      },
+      {
+        title: 'Seplex',
+        trustProxy: false,
+        maxUploadMb: 100,
+        maxGroupMembers: 50,
+        sessionDays: 366,
+      },
+    ]) {
+      expect((await admin.request('PUT', '/api/admin/settings', invalid)).status).toBe(400);
+    }
+
+    const updated = {
+      title: '私有聊天室',
+      trustProxy: true,
+      maxUploadMb: 256,
+      maxGroupMembers: 1,
+      sessionDays: 7,
+    };
+    const put = await admin.request('PUT', '/api/admin/settings', updated);
+    expect(put.status).toBe(200);
+    expect(put.data).toEqual(updated);
+    expect((await guest.request('GET', '/api/setup/status')).data).toMatchObject({
+      title: '私有聊天室',
+    });
+
+    // maxGroupMembers=1 即时生效：拉 bob 进群被拒绝
+    const bobUser = (
+      (await admin.request('GET', '/api/users')).data as {
+        users: Array<{ id: string; username: string }>;
+      }
+    ).users.find((u) => u.username === BOB.username)!;
+    const tooMany = await admin.request('POST', '/api/groups', {
+      name: '超限群',
+      memberIds: [bobUser.id],
+    });
+    expect(tooMany.status).toBe(400);
+    expect((tooMany.data as { error: { code: string } }).error.code).toBe('GROUP_LIMIT_EXCEEDED');
+
+    // sessionDays=7 对新登录立即生效
+    const freshLogin = await fetch(`${s.baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-seplex-client': 'web' },
+      body: JSON.stringify(ADMIN),
+    });
+    expect(freshLogin.status).toBe(200);
+    const cookie = freshLogin.headers.getSetCookie()[0] ?? '';
+    const expiresMatch = /Expires=([^;]+)/i.exec(cookie);
+    expect(expiresMatch).toBeTruthy();
+    const diffDays = (Date.parse(expiresMatch![1]!) - Date.now()) / (24 * 3600 * 1000);
+    expect(diffDays).toBeGreaterThan(6.5);
+    expect(diffDays).toBeLessThan(7.5);
+
+    // 重启后持久化保留
+    const dataDir = s.dataDir;
+    await s.app.close();
+    s = await startTestServer({ dataDir });
+    const adminAfter = createApiClient(s.baseUrl, admin.cookie);
+    expect((await adminAfter.request('GET', '/api/admin/settings')).data).toEqual(updated);
+  });
+
+  it('trustProxy 开关在后台切换后无需重启即可影响限流 IP 识别', async () => {
+    s = await startTestServer({ overrides: { rateLimitStrict: 1 } });
+    const admin = createApiClient(s.baseUrl);
+    expect((await admin.request('POST', '/api/setup/admin', ADMIN)).status).toBe(201);
+
+    // 默认 trustProxy=false：不同 X-Forwarded-For 仍共用本机回环 IP，第二次即触发 429
+    const r1 = await createApiClient(s.baseUrl).request(
+      'POST',
+      '/api/auth/login',
+      { ...ADMIN, password: 'WrongPassword99' },
+      { 'x-forwarded-for': '203.0.113.10' },
+    );
+    expect(r1.status).toBe(401);
+    const r2 = await createApiClient(s.baseUrl).request(
+      'POST',
+      '/api/auth/login',
+      { ...ADMIN, password: 'WrongPassword99' },
+      { 'x-forwarded-for': '203.0.113.11' },
+    );
+    expect(r2.status).toBe(429);
+
+    // 在后台开启 trustProxy 后，不同 X-Forwarded-For 按独立客户端 IP 计数
+    expect(
+      (
+        await admin.request('PUT', '/api/admin/settings', {
+          title: 'Seplex',
+          trustProxy: true,
+          maxUploadMb: 100,
+          maxGroupMembers: 50,
+          sessionDays: 30,
+        })
+      ).status,
+    ).toBe(200);
+    const r3 = await createApiClient(s.baseUrl).request(
+      'POST',
+      '/api/auth/login',
+      { ...ADMIN, password: 'WrongPassword99' },
+      { 'x-forwarded-for': '203.0.113.12' },
+    );
+    expect(r3.status).toBe(401);
+    const r4 = await createApiClient(s.baseUrl).request(
+      'POST',
+      '/api/auth/login',
+      { ...ADMIN, password: 'WrongPassword99' },
+      { 'x-forwarded-for': '203.0.113.13' },
+    );
+    expect(r4.status).toBe(401);
   });
 });

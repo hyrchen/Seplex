@@ -56,7 +56,6 @@ export const API_ERROR_CODES = {
   INVITE_INVALID: 'INVITE_INVALID',
   INTERNAL_ERROR: 'INTERNAL_ERROR',
   SETUP_COMPLETED: 'SETUP_COMPLETED',
-  SETUP_TOKEN_INVALID: 'SETUP_TOKEN_INVALID',
   CSRF_REJECTED: 'CSRF_REJECTED',
   INVALID_CREDENTIALS: 'INVALID_CREDENTIALS',
   USERNAME_TAKEN: 'USERNAME_TAKEN',
@@ -122,8 +121,23 @@ export const publicUserSchema = z.object({
 export type PublicUser = z.infer<typeof publicUserSchema>;
 
 // 请求 schema
+export const MAX_UPLOAD_MB_MIN = 1;
+export const MAX_UPLOAD_MB_MAX = 4096;
+export const MAX_GROUP_MEMBERS_MIN = 1;
+export const MAX_GROUP_MEMBERS_MAX = 1000;
+export const SESSION_DAYS_MIN = 1;
+export const SESSION_DAYS_MAX = 365;
+
 export const systemTitleSchema = z.string().trim().min(1).max(64);
 export const registrationSettingsSchema = z.object({ publicRegistration: z.boolean() });
+export const adminSettingsSchema = z.object({
+  title: systemTitleSchema,
+  trustProxy: z.boolean(),
+  maxUploadMb: z.number().int().min(MAX_UPLOAD_MB_MIN).max(MAX_UPLOAD_MB_MAX),
+  maxGroupMembers: z.number().int().min(MAX_GROUP_MEMBERS_MIN).max(MAX_GROUP_MEMBERS_MAX),
+  sessionDays: z.number().int().min(SESSION_DAYS_MIN).max(SESSION_DAYS_MAX),
+});
+export type AdminSettings = z.infer<typeof adminSettingsSchema>;
 export const setupStatusSchema = registrationSettingsSchema.extend({
   title: systemTitleSchema,
   needsSetup: z.boolean(),
@@ -131,7 +145,6 @@ export const setupStatusSchema = registrationSettingsSchema.extend({
 export type SetupStatus = z.infer<typeof setupStatusSchema>;
 export const setupAdminRequestSchema = usernamePasswordSchema.extend({
   title: systemTitleSchema.optional(),
-  token: z.string().min(1),
 });
 export type SetupAdminRequest = z.infer<typeof setupAdminRequestSchema>;
 

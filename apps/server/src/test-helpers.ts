@@ -11,7 +11,6 @@ export interface TestServer {
   baseUrl: string;
   wsUrl: string;
   logs: string[];
-  stdoutLines: string[];
   close: () => Promise<void>;
 }
 
@@ -19,7 +18,6 @@ export async function startTestServer(
   opts: {
     dataDir?: string;
     overrides?: BuildAppOptions['config'];
-    env?: NodeJS.ProcessEnv;
     clock?: () => number;
     enableSweep?: boolean;
   } = {},
@@ -27,18 +25,9 @@ export async function startTestServer(
   const ownDir = !opts.dataDir;
   const dataDir = opts.dataDir ?? fs.mkdtempSync(path.join(os.tmpdir(), 'seplex-test-'));
   const logs: string[] = [];
-  const stdoutLines: string[] = [];
   const app = await buildApp({
-    env: {
-      SEPLEX_HOST: '127.0.0.1',
-      SEPLEX_PORT: '0',
-      SEPLEX_DATA_DIR: dataDir,
-      SEPLEX_WEB_DIR: 'off',
-      ...opts.env,
-    },
-    config: { host: '127.0.0.1', port: 0, ...opts.overrides },
+    config: { host: '127.0.0.1', port: 0, dataDir, webDir: null, ...opts.overrides },
     logStream: { write: (c) => logs.push(String(c)) },
-    stdout: (line) => stdoutLines.push(line),
     clock: opts.clock,
     enableSweep: opts.enableSweep,
   });
@@ -52,7 +41,6 @@ export async function startTestServer(
     baseUrl,
     wsUrl,
     logs,
-    stdoutLines,
     close: async () => {
       await app.close();
       if (ownDir) fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 2 });

@@ -10,6 +10,7 @@ import {
 } from './index.js';
 
 import {
+  adminSettingsSchema,
   burnPolicySchema,
   retentionPolicySchema,
   historyQuerySchema,
@@ -18,6 +19,44 @@ import {
 } from './index.js';
 
 describe('协议校验', () => {
+  it('后台系统设置范围校验', () => {
+    expect(
+      adminSettingsSchema.safeParse({
+        title: 'Seplex',
+        trustProxy: true,
+        maxUploadMb: 100,
+        maxGroupMembers: 50,
+        sessionDays: 30,
+      }).success,
+    ).toBe(true);
+    expect(
+      adminSettingsSchema.safeParse({
+        title: 'Seplex',
+        trustProxy: false,
+        maxUploadMb: 0,
+        maxGroupMembers: 50,
+        sessionDays: 30,
+      }).success,
+    ).toBe(false);
+    expect(
+      adminSettingsSchema.safeParse({
+        title: 'Seplex',
+        trustProxy: false,
+        maxUploadMb: 100,
+        maxGroupMembers: 1001,
+        sessionDays: 30,
+      }).success,
+    ).toBe(false);
+    expect(
+      adminSettingsSchema.safeParse({
+        title: 'Seplex',
+        trustProxy: false,
+        maxUploadMb: 100,
+        maxGroupMembers: 50,
+        sessionDays: 0,
+      }).success,
+    ).toBe(false);
+  });
   it('策略与分页边界', () => {
     for (const seconds of [0, -1, 1.5, 86401])
       expect(burnPolicySchema.safeParse({ mode: 'seconds', seconds }).success).toBe(false);

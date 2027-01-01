@@ -210,6 +210,17 @@ export class ApiClient {
   adminFiles(limit = 50, offset = 0) {
     return this.json(adminFiles, `/api/admin/files?limit=${limit}&offset=${offset}`);
   }
+  adminSettings() {
+    return this.json(shared.adminSettingsSchema, '/api/admin/settings');
+  }
+  updateAdminSettings(body: shared.AdminSettings) {
+    return this.json(
+      shared.adminSettingsSchema,
+      '/api/admin/settings',
+      'PUT',
+      shared.adminSettingsSchema.parse(body),
+    );
+  }
   invites() {
     return this.json(
       z.object({
