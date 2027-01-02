@@ -21,6 +21,7 @@ import {
   Forward,
   Info,
   List,
+  Loader2,
   MessageSquare,
   PanelRight,
   Pin,
@@ -38,6 +39,7 @@ import { api } from '@/lib/device';
 import { explain, formatDateTime, userDisplayName } from '@/lib/account';
 import {
   addRoomMention,
+  clearRoomPreview,
   getRoomMentions,
   getUserTrustState,
   indexLocalMessage,
@@ -200,6 +202,7 @@ export function Conversation({
     [searchTerm, setSearchTerm] = useState(''),
     [searchSender, setSearchSender] = useState(''),
     [searchIdx, setSearchIdx] = useState(0),
+    [loadingOlderForSearch, setLoadingOlderForSearch] = useState(false),
     [dateJumpOpen, setDateJumpOpen] = useState(false),
     [dateJumpValue, setDateJumpValue] = useState(() => new Date().toISOString().slice(0, 10)),
     [stickyDate, setStickyDate] = useState(''),
@@ -210,6 +213,7 @@ export function Conversation({
   const unreadResolvedRef = useRef(false);
   const stickyTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const searchLoadAbortRef = useRef(false);
 
   // 回复 / 编辑 / 二级菜单 / 转发 / 多选 / 编辑历史 / 回复抽屉 / 撤回弹窗状态
   const [replyTo, setReplyTo] = useState<ReplyQuote>(),
@@ -222,6 +226,7 @@ export function Conversation({
     [selecting, setSelecting] = useState(false),
     [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set()),
     [highlightedId, setHighlightedId] = useState('');
+  const lastSelectedIdRef = useRef<string | null>(null);
 
   const removed = useRef(new Map<string, Terminal>()),
     local = useRef(new Map<string, Payload>()),
@@ -489,6 +494,14 @@ export function Conversation({
             setGroupEvents((prev) =>
               prev.some((x) => x.id === e.data.id) ? prev : [...prev, e.data],
             );
+          }
+          break;
+        case 'group.history.cleared':
+          if (room.group && e.data.groupId === room.id) {
+            clearRoomPreview(roomKey(room));
+            local.current.clear();
+            void load(undefined, true);
+            loadPins();
           }
           break;
         case 'group.message.edited':
@@ -892,11 +905,30 @@ export function Conversation({
     if (id) jumpToMessage(id);
   }
 
+  const loadMoreHistoryForSearch = useCallback(async () => {
+    if (loadingOlderForSearch || !cursorRef.current) return;
+    searchLoadAbortRef.current = false;
+    setLoadingOlderForSearch(true);
+    try {
+      // 每次最多连续拉取 10 页（最多 500 条历史），本地挂载后自动解密并刷新命中结果
+      for (let step = 0; step < 10; step++) {
+        const nextCursor = cursorRef.current;
+        if (!nextCursor || !active.current || searchLoadAbortRef.current) break;
+        await load(nextCursor);
+        if (!active.current || searchLoadAbortRef.current) break;
+        await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+      }
+    } finally {
+      if (active.current) setLoadingOlderForSearch(false);
+    }
+  }, [loadingOlderForSearch, load]);
+
   // Esc 退出会话内搜索或多选模式
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
       if (searchOpen) {
+        searchLoadAbortRef.current = true;
         setSearchOpen(false);
         setSearchTerm('');
         setSearchSender('');
@@ -967,17 +999,38 @@ export function Conversation({
     void copyText(url, '已拷贝消息链接');
   }
 
-  function toggleSelect(id: string) {
+  function toggleSelect(id: string, shiftKey = false) {
     setSelectedIds((prev) => {
       const next = new Set(prev);
+      if (shiftKey && lastSelectedIdRef.current && lastSelectedIdRef.current !== id) {
+        const selectable = messages.filter(
+          (m) => m.status !== 'recalled' && m.status !== 'destroyed',
+        );
+        const a = selectable.findIndex((m) => m.id === lastSelectedIdRef.current);
+        const b = selectable.findIndex((m) => m.id === id);
+        if (a >= 0 && b >= 0) {
+          const [start, end] = a < b ? [a, b] : [b, a];
+          for (let i = start; i <= end; i++) {
+            const item = selectable[i];
+            if (item) next.add(item.id);
+          }
+          lastSelectedIdRef.current = id;
+          return next;
+        }
+      }
       if (next.has(id)) next.delete(id);
       else next.add(id);
-      if (next.size === 0) setSelecting(false);
+      lastSelectedIdRef.current = id;
+      if (next.size === 0) {
+        lastSelectedIdRef.current = null;
+        setSelecting(false);
+      }
       return next;
     });
   }
 
   function exitSelectMode() {
+    lastSelectedIdRef.current = null;
     setSelecting(false);
     setSelectedIds(new Set());
   }
@@ -1094,12 +1147,17 @@ export function Conversation({
     };
   }, [messages, resolvedPayloads]);
 
-  // 计算当前私聊或群聊是否受权限开关或全员禁言限制
+  // 计算当前私聊或群聊是否受权限开关、全员禁言或个人禁言限制
   let disabledReason: string | undefined;
-  if (room.group && group?.muteAll && !isAdmin) {
-    const myGroupRole = groupMemberMap.get(self)?.role;
-    if (myGroupRole !== 'owner' && myGroupRole !== 'admin') {
+  if (room.group && group && !isAdmin) {
+    const myMember = groupMemberMap.get(self);
+    const myGroupRole = myMember?.role;
+    if (group.muteAll && myGroupRole !== 'owner' && myGroupRole !== 'admin') {
       disabledReason = '群主或管理员已开启全员禁言';
+    } else if (myMember?.mutedUntil && Date.parse(myMember.mutedUntil) > Date.now()) {
+      disabledReason = myMember.mutedUntil.startsWith('9999-')
+        ? '你已被群主或管理员永久禁言'
+        : `你已被禁言至 ${formatDateTime(myMember.mutedUntil)}`;
     }
   } else if (!room.group && !room.saved && !isAdmin) {
     const peerRole = room.peerRole ?? userDirectory.get(room.id)?.role;
@@ -1133,13 +1191,17 @@ export function Conversation({
     ? payloadPreview(resolvedPayloads.get(activePin.messageId))
     : '';
 
-  // 合并普通消息与群动态系统事件为统一时间线
+  // 合并普通消息与群动态系统事件为统一时间线，并将同日连续过期/清理墓碑自动折叠汇总（绝不静默消失、也不刷屏）
   type TimelineItem =
     | { kind: 'message'; createdAt: string; message: Message; msgIndex: number }
+    | { kind: 'tombstone_group'; createdAt: string; messages: Message[] }
     | { kind: 'event'; createdAt: string; event: GroupSystemEvent };
 
   const timeline = useMemo<TimelineItem[]>(() => {
-    const items: TimelineItem[] = messages.map((message, msgIndex) => ({
+    const raw: Array<
+      | { kind: 'message'; createdAt: string; message: Message; msgIndex: number }
+      | { kind: 'event'; createdAt: string; event: GroupSystemEvent }
+    > = messages.map((message, msgIndex) => ({
       kind: 'message',
       createdAt: message.createdAt,
       message,
@@ -1149,12 +1211,40 @@ export function Conversation({
       const minMsgTime = messages[0] ? Date.parse(messages[0].createdAt) - 60_000 : 0;
       for (const ev of groupEvents) {
         if (!cursor || Date.parse(ev.createdAt) >= minMsgTime) {
-          items.push({ kind: 'event', createdAt: ev.createdAt, event: ev });
+          raw.push({ kind: 'event', createdAt: ev.createdAt, event: ev });
         }
       }
-      items.sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
+      raw.sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
     }
-    return items;
+    const out: TimelineItem[] = [];
+    for (const entry of raw) {
+      if (entry.kind === 'message' && entry.message.status === 'destroyed') {
+        const last = out.at(-1);
+        if (
+          last &&
+          last.kind === 'tombstone_group' &&
+          dayKey(last.createdAt) === dayKey(entry.createdAt)
+        ) {
+          last.messages.push(entry.message);
+          continue;
+        }
+        if (
+          last &&
+          last.kind === 'message' &&
+          last.message.status === 'destroyed' &&
+          dayKey(last.createdAt) === dayKey(entry.createdAt)
+        ) {
+          out[out.length - 1] = {
+            kind: 'tombstone_group',
+            createdAt: last.createdAt,
+            messages: [last.message, entry.message],
+          };
+          continue;
+        }
+      }
+      out.push(entry);
+    }
+    return out;
   }, [messages, groupEvents, room.group, cursor]);
 
   function formatGroupEvent(ev: GroupSystemEvent): string {
@@ -1184,6 +1274,15 @@ export function Conversation({
           ? `${actor} 将 ${targetName} 设为群管理员`
           : `${actor} 取消了 ${targetName} 的群管理员身份`;
       }
+      case 'member_muted': {
+        const tid = String(ev.detail.targetUserId ?? '');
+        const targetName = tid === self ? '你' : nameOf(tid);
+        const until = typeof ev.detail.mutedUntil === 'string' ? ev.detail.mutedUntil : null;
+        if (!until) return `${actor} 解除了 ${targetName} 的禁言`;
+        return until.startsWith('9999-')
+          ? `${actor} 将 ${targetName} 永久禁言`
+          : `${actor} 将 ${targetName} 禁言至 ${formatDateTime(until)}`;
+      }
       case 'owner_transferred': {
         const tid = String(ev.detail.targetUserId ?? '');
         const targetName = tid === self ? '你' : nameOf(tid);
@@ -1191,6 +1290,18 @@ export function Conversation({
       }
       case 'group_mute_updated':
         return ev.detail.muteAll ? `${actor} 开启了全员禁言` : `${actor} 关闭了全员禁言`;
+      case 'group_history_cleared': {
+        const cnt = Number(ev.detail.clearedCount ?? 0);
+        const days = typeof ev.detail.beforeDays === 'number' ? ev.detail.beforeDays : null;
+        const beforeAt = typeof ev.detail.beforeAt === 'string' ? ev.detail.beforeAt : null;
+        const scopeText =
+          days && days > 0
+            ? `${days} 天前的`
+            : beforeAt
+              ? `${formatDateTime(beforeAt)} 之前的`
+              : '全部';
+        return `${actor} 留痕清理了${scopeText} ${cnt} 条历史消息`;
+      }
       case 'message_pinned':
         return `${actor} 置顶了一条消息`;
       case 'message_unpinned':
@@ -1348,6 +1459,7 @@ export function Conversation({
               onClick={() => {
                 setSearchOpen((v) => {
                   if (v) {
+                    searchLoadAbortRef.current = true;
                     setSearchTerm('');
                     setSearchSender('');
                   }
@@ -1513,6 +1625,7 @@ export function Conversation({
                   e.preventDefault();
                   navigateSearch(e.shiftKey ? -1 : 1);
                 } else if (e.key === 'Escape') {
+                  searchLoadAbortRef.current = true;
                   setSearchOpen(false);
                   setSearchTerm('');
                   setSearchSender('');
@@ -1552,6 +1665,34 @@ export function Conversation({
                   : '无匹配'}
               </span>
             )}
+            {cursor && (
+              <Button
+                type="button"
+                variant="outline"
+                title={
+                  loadingOlderForSearch
+                    ? '点击停止继续拉取更早历史'
+                    : '分段拉取更早加密历史并在本地解密检索'
+                }
+                className="h-7.5 min-h-0 shrink-0 rounded-lg px-2.5 text-xs"
+                onClick={() => {
+                  if (loadingOlderForSearch) {
+                    searchLoadAbortRef.current = true;
+                  } else {
+                    void loadMoreHistoryForSearch();
+                  }
+                }}
+              >
+                {loadingOlderForSearch ? (
+                  <>
+                    <Loader2 size={12.5} className="animate-spin" />
+                    加载中 · 停止
+                  </>
+                ) : (
+                  '加载更早历史继续搜'
+                )}
+              </Button>
+            )}
             <div className="flex shrink-0 items-center gap-0.5">
               <Button
                 type="button"
@@ -1579,6 +1720,7 @@ export function Conversation({
                 aria-label="关闭搜索"
                 className="size-7.5 min-h-0 min-w-0 rounded-full p-0"
                 onClick={() => {
+                  searchLoadAbortRef.current = true;
                   setSearchOpen(false);
                   setSearchTerm('');
                   setSearchSender('');
@@ -1727,6 +1869,34 @@ export function Conversation({
                     );
                   }
 
+                  if (item.kind === 'tombstone_group') {
+                    return (
+                      <div key={`tg-${item.messages[0]!.id}`}>
+                        {showDay && (
+                          <div
+                            data-day-marker={dayLabel(item.createdAt)}
+                            className="my-3.5 flex justify-center"
+                          >
+                            <button
+                              type="button"
+                              title="点击按日期跳转历史消息"
+                              onClick={() => {
+                                setDateJumpValue(
+                                  new Date(item.createdAt).toISOString().slice(0, 10),
+                                );
+                                setDateJumpOpen(true);
+                              }}
+                              className="rounded-full bg-[var(--bubble-system)] px-3 py-1 text-[11.5px] font-medium text-[var(--bubble-system-text)] shadow-xs backdrop-blur-md transition-opacity hover:opacity-85"
+                            >
+                              {dayLabel(item.createdAt)}
+                            </button>
+                          </div>
+                        )}
+                        <CollapsedTombstoneGroup items={item.messages} />
+                      </div>
+                    );
+                  }
+
                   const m = item.message;
                   const prev = messages[item.msgIndex - 1];
                   const next = messages[item.msgIndex + 1];
@@ -1812,7 +1982,7 @@ export function Conversation({
                           }
                           onViewDetails={() => setDetailsTarget(m)}
                           onOpenProfile={(uid) => setProfileUserId(uid)}
-                          onToggleSelect={() => toggleSelect(m.id)}
+                          onToggleSelect={(shiftKey) => toggleSelect(m.id, shiftKey)}
                         />
                       )}
                     </div>
@@ -2090,6 +2260,7 @@ export function Conversation({
             }
           }}
           onSelect={() => {
+            lastSelectedIdRef.current = menu.message.id;
             setSelecting(true);
             setSelectedIds(new Set([menu.message.id]));
           }}
@@ -2255,7 +2426,9 @@ function TombstoneBubble({ m, name, mine }: { m: Message; name: string; mine: bo
         : `${name} 撤回了一条消息`
       : expired
         ? '一条消息已到期自动删除'
-        : '一条阅后即焚消息已销毁';
+        : m.burn.mode !== 'off'
+          ? '一条阅后即焚消息已销毁'
+          : '一条历史消息已被留痕清理';
 
   return (
     <article data-status={m.status} className="my-2 flex justify-center">
@@ -2272,6 +2445,53 @@ function TombstoneBubble({ m, name, mine }: { m: Message; name: string; mine: bo
           {timeOnly(m.createdAt)}
         </time>
       </div>
+    </article>
+  );
+}
+
+/**
+ * 连续到期/清理墓碑自动折叠合并组件：既绝不悄无声息消失，又避免成百上千条墓碑刷屏。
+ */
+function CollapsedTombstoneGroup({ items }: { items: Message[] }) {
+  const [expanded, setExpanded] = useState(false);
+  const first = items[0]!;
+  const last = items[items.length - 1]!;
+  const range = `${timeOnly(first.createdAt)} – ${timeOnly(last.createdAt)}`;
+
+  return (
+    <article data-status="destroyed-group" className="my-2 flex flex-col items-center gap-1.5">
+      <button
+        type="button"
+        aria-expanded={expanded}
+        onClick={() => setExpanded((v) => !v)}
+        className="inline-flex items-center gap-2 rounded-full bg-[var(--bubble-system)] px-3.5 py-1 text-xs text-[var(--bubble-system-text)] backdrop-blur-md transition-opacity hover:opacity-90"
+      >
+        <span>
+          已有 {items.length} 条历史消息到期或被留痕清理（{range}）
+        </span>
+        <span className="font-medium underline underline-offset-2 opacity-90">
+          {expanded ? '收起' : '展开明细'}
+        </span>
+      </button>
+      {expanded && (
+        <div className="flex flex-wrap justify-center gap-1 px-4">
+          {items.map((m) => (
+            <span
+              key={m.id}
+              data-message-id={m.id}
+              title={formatDateTime(m.createdAt)}
+              className="rounded-full bg-[var(--bubble-system)] px-2.5 py-0.5 text-[11px] tabular-nums text-[var(--bubble-system-text)] opacity-85"
+            >
+              {m.burn.mode !== 'off'
+                ? '阅后即焚'
+                : m.expiresAt && Date.parse(m.expiresAt) <= Date.now()
+                  ? '到期清空'
+                  : '留痕清理'}{' '}
+              {timeOnly(m.createdAt)}
+            </span>
+          ))}
+        </div>
+      )}
     </article>
   );
 }

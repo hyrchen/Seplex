@@ -19,6 +19,7 @@ import {
   CircleAlert,
   Clock,
   Database,
+  Eraser,
   KeyRound,
   RefreshCw,
   Search,
@@ -29,7 +30,7 @@ import {
 import { api } from '@/lib/device';
 import { explain, formatDateTime } from '@/lib/account';
 import { cn } from '@/lib/utils';
-import { GroupAutoClearPanel, autoClearLabel } from '@/features/chat/People';
+import { ClearGroupHistoryPanel, GroupAutoClearPanel, autoClearLabel } from '@/features/chat/People';
 import { Button } from './ui/button';
 import { EntityAvatar } from './ui/entity-avatar';
 import { Input } from './ui/input';
@@ -1163,6 +1164,7 @@ export function AdminGroups() {
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [editing, setEditing] = useState<AdminGroupInfo>();
+  const [clearing, setClearing] = useState<AdminGroupInfo>();
   const [deleting, setDeleting] = useState<AdminGroupInfo>();
   const [busyDelete, setBusyDelete] = useState(false);
 
@@ -1339,14 +1341,22 @@ export function AdminGroups() {
                     </span>
                   </div>
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <Button
                     variant="outline"
                     className="h-10 flex-1 rounded-xl text-xs"
                     onClick={() => setEditing(g)}
                   >
                     <Clock size={14} />
-                    定时清空设置
+                    定时清空
+                  </Button>
+                  <Button
+                    variant="outline"
+                    className="h-10 flex-1 rounded-xl text-xs"
+                    onClick={() => setClearing(g)}
+                  >
+                    <Eraser size={14} />
+                    留痕清理
                   </Button>
                   <Button
                     variant="outline"
@@ -1432,6 +1442,14 @@ export function AdminGroups() {
                         定时清空
                       </Button>
                       <Button
+                        variant="outline"
+                        className="h-8 min-h-0 rounded-lg px-2.5 text-xs whitespace-nowrap"
+                        onClick={() => setClearing(g)}
+                      >
+                        <Eraser size={13} />
+                        留痕清理
+                      </Button>
+                      <Button
                         variant="ghost"
                         aria-label={`解散群聊 ${g.name}`}
                         title={`解散群聊 ${g.name}`}
@@ -1463,6 +1481,18 @@ export function AdminGroups() {
             setNotice(
               `已更新「${editing.name}」的清空策略：${autoClearLabel(autoClearDays)}${applyToExisting ? '（已同步清理超期历史）' : ''}`,
             );
+            setReload((n) => n + 1);
+          }}
+        />
+      )}
+
+      {clearing && (
+        <ClearGroupHistoryPanel
+          groupName={clearing.name}
+          close={() => setClearing(undefined)}
+          onClear={async (req) => {
+            const res = await api.clearAdminGroupHistory(clearing.id, req);
+            setNotice(`已留痕清理「${clearing.name}」的 ${res.clearedCount} 条历史消息`);
             setReload((n) => n + 1);
           }}
         />

@@ -3,7 +3,9 @@ import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { z } from 'zod';
 import {
   addGroupMembersRequestSchema,
+  clearGroupHistoryRequestSchema,
   createGroupRequestSchema,
+  muteGroupMemberRequestSchema,
   updateGroupRequestSchema,
   updateGroupMemberRoleRequestSchema,
   transferGroupOwnerRequestSchema,
@@ -31,6 +33,7 @@ import {
 } from '@seplex/shared';
 import type { Db, GroupMessageRow } from './db.js';
 import type { ServerConfig } from './config.js';
+import type { PushDispatcher } from './push.js';
 import type { WsHub } from './ws.js';
 import { AppError } from './errors.js';
 import { messageIdForSend } from './message-id.js';
@@ -41,6 +44,7 @@ type ExpiryRow = Pick<GroupMessageRow, 'expires_at' | 'revealed_at' | 'burn_mode
 interface Context<User> {
   db: Db;
   hub: WsHub;
+  push: PushDispatcher;
   config: ServerConfig;
   nowMs(): number;
   requireUser(req: FastifyRequest): User;
@@ -72,7 +76,7 @@ export function registerGroups<User extends { id: string; role: 'admin' | 'user'
   app: FastifyInstance,
   ctx: Context<User>,
 ) {
-  const { db, hub, config, nowMs, requireUser, requireDevice, parseBody, sweepExpired } = ctx;
+  const { db, hub, push, config, nowMs, requireUser, requireDevice, parseBody, sweepExpired } = ctx;
   const root = '/api/groups';
   const groupPath = root + '/:id';
   const keys = groupPath + '/session-keys';
@@ -128,7 +132,7 @@ export function registerGroups<User extends { id: string; role: 'admin' | 'user'
     };
     const rows = db
       .prepare(
-        `SELECT gm.user_id AS userId,u.username,u.display_name AS displayName,u.bio,u.avatar_id AS avatarId,gm.role,gm.joined_at AS joinedAt
+        `SELECT gm.user_id AS userId,u.username,u.display_name AS displayName,u.bio,u.avatar_id AS avatarId,gm.role,gm.muted_until AS mutedUntil,gm.joined_at AS joinedAt
       FROM group_members gm JOIN users u ON u.id=gm.user_id WHERE gm.group_id=? ORDER BY gm.joined_at,gm.rowid`,
       )
       .all(id) as Omit<GroupMemberInfo, 'devices'>[];
@@ -444,6 +448,122 @@ export function registerGroups<User extends { id: string; role: 'admin' | 'user'
       return updated(id);
     },
   );
+  app.patch<{ Params: { id: string; userId: string } }>(
+    groupPath + '/members/:userId/mute',
+    async (req) => {
+      const actor = member(req, 'manager');
+      const { id, userId } = req.params;
+      if (userId === actor.id) throw invalid('不能禁言自己');
+      const actorRole = memberRole(id, actor.id);
+      const targetRole = memberRole(id, userId);
+      if (!targetRole) throw missing();
+      if (targetRole === 'owner') throw new AppError(403, 'FORBIDDEN', '不能禁言群主');
+      if (actorRole !== 'owner' && targetRole === 'admin') {
+        throw new AppError(403, 'FORBIDDEN', '群管理员无权禁言其他群管理员');
+      }
+      const body = parseBody(muteGroupMemberRequestSchema, req.body);
+      const now = nowMs();
+      const time = iso(now);
+      const mutedUntil =
+        body.mode === 'off'
+          ? null
+          : body.mode === 'permanent'
+            ? '9999-12-31T23:59:59.999Z'
+            : iso(now + (body.seconds ?? 600) * 1000);
+      db.prepare('UPDATE group_members SET muted_until=? WHERE group_id=? AND user_id=?').run(
+        mutedUntil,
+        id,
+        userId,
+      );
+      db.prepare('UPDATE groups SET updated_at=? WHERE id=?').run(time, id);
+      recordEvent(
+        id,
+        actor.id,
+        'member_muted',
+        { targetUserId: userId, mutedUntil, mode: body.mode },
+        time,
+      );
+      return updated(id);
+    },
+  );
+  /**
+   * 留痕清理指定时间点之前的群聊历史（原文与附件彻底销毁，状态记为 destroyed 并在群时间线留下不可删除的系统清理记录）
+   */
+  function clearGroupHistory(
+    groupId: string,
+    actorId: string,
+    params: { beforeDays?: number | null; beforeAt?: string | null },
+  ) {
+    const now = nowMs();
+    const time = iso(now);
+    let cutoffIso: string | null = null;
+    if (params.beforeAt) {
+      const parsed = Date.parse(params.beforeAt);
+      if (!Number.isFinite(parsed)) throw invalid('清理截止时间格式无效');
+      cutoffIso = iso(parsed);
+    } else if (params.beforeDays !== undefined && params.beforeDays !== null && params.beforeDays > 0) {
+      cutoffIso = iso(now - params.beforeDays * 86_400_000);
+    }
+
+    const targets = (
+      cutoffIso
+        ? db
+            .prepare(
+              `SELECT id FROM group_messages WHERE group_id=? AND status IN ('active','viewed') AND created_at <= ?`,
+            )
+            .all(groupId, cutoffIso)
+        : db
+            .prepare(
+              `SELECT id FROM group_messages WHERE group_id=? AND status IN ('active','viewed')`,
+            )
+            .all(groupId)
+    ) as Array<{ id: string }>;
+
+    const blobIds: string[] = [];
+    db.transaction(() => {
+      for (const { id: msgId } of targets) {
+        const files = removeFiles.all(msgId) as string[];
+        blobIds.push(...files);
+        db.prepare(
+          "UPDATE group_messages SET status='destroyed', destroyed_at=?, ciphertext=NULL WHERE id=?",
+        ).run(time, msgId);
+        db.prepare('DELETE FROM pinned_messages WHERE message_id=?').run(msgId);
+        db.prepare('DELETE FROM group_message_edits WHERE message_id=?').run(msgId);
+        db.prepare('DELETE FROM group_message_reactions WHERE message_id=?').run(msgId);
+      }
+      db.prepare('UPDATE groups SET updated_at=? WHERE id=?').run(time, groupId);
+    })();
+    for (const f of blobIds) ctx.unlinkBlob(f);
+
+    recordEvent(
+      groupId,
+      actorId,
+      'group_history_cleared',
+      {
+        clearedCount: targets.length,
+        beforeDays: params.beforeDays ?? null,
+        beforeAt: cutoffIso,
+      },
+      time,
+    );
+    notify(members(groupId), 'group.history.cleared', {
+      groupId,
+      clearedCount: targets.length,
+      beforeAt: cutoffIso,
+      actorId,
+    });
+    return { clearedCount: targets.length, beforeAt: cutoffIso };
+  }
+
+  app.post<GroupRoute>(groupPath + '/clear-history', async (req) => {
+    const actor = member(req);
+    const role = memberRole(req.params.id, actor.id);
+    if (role !== 'owner' && actor.role !== 'admin') {
+      throw new AppError(403, 'FORBIDDEN', '仅群主或系统管理员可按时间清理群聊历史');
+    }
+    const body = parseBody(clearGroupHistoryRequestSchema, req.body);
+    return clearGroupHistory(req.params.id, actor.id, body);
+  });
   app.post<GroupRoute>(groupPath + '/transfer-owner', async (req) => {
     const owner = member(req, 'owner');
     const { id } = req.params;
@@ -706,6 +826,15 @@ export function registerGroups<User extends { id: string; role: 'admin' | 'user'
         throw new AppError(403, 'FORBIDDEN', '群聊已开启全员禁言，仅群主和管理员可发言');
       }
     }
+    if (user.role !== 'admin') {
+      const mutedUntil = db
+        .prepare('SELECT muted_until FROM group_members WHERE group_id=? AND user_id=?')
+        .pluck()
+        .get(groupId, user.id) as string | null | undefined;
+      if (mutedUntil && Date.parse(mutedUntil) > nowMs()) {
+        throw new AppError(403, 'FORBIDDEN', '你已被禁言，暂无法在此群发言');
+      }
+    }
     const body = parseBody(createGroupMessageRequestSchema, req.body);
     checkSender(deviceId, body.senderDeviceId);
     const id = messageIdForSend('group', user.id, deviceId, groupId, body.clientMessageId);
@@ -778,7 +907,20 @@ export function registerGroups<User extends { id: string; role: 'admin' | 'user'
       }
     })();
     const message = metadata(read.get(groupId, id) as GroupMessageRow, user.id);
-    notify(members(groupId), 'group.message.new', { ...message, silent: !!body.silent });
+    const allMembers = members(groupId);
+    notify(allMembers, 'group.message.new', { ...message, silent: !!body.silent });
+    if (!body.silent) {
+      push.notifyUsers(
+        allMembers.filter((uid) => uid !== user.id),
+        'group:' + groupId,
+        {
+          title: 'Seplex',
+          body: '群聊收到一条新的加密消息',
+          url: `/#/chat?room=${encodeURIComponent('group:' + groupId)}`,
+          tag: 'group:' + groupId,
+        },
+      );
+    }
     reply.code(201);
     return { message };
   });
@@ -1166,7 +1308,7 @@ export function registerGroups<User extends { id: string; role: 'admin' | 'user'
     .pluck()
     .all() as string[];
   for (const id of inaccessible) db.transaction(() => purge(id, 'destroyed', iso(nowMs())))();
-  return function sweepGroups(now: number): number {
+  function sweepGroups(now: number): number {
     const time = iso(now);
     const expired = retention.all(time) as { id: string; group_id: string }[];
     for (const row of expired) {
@@ -1184,5 +1326,6 @@ export function registerGroups<User extends { id: string; role: 'admin' | 'user'
       count++;
     }
     return count;
-  };
+  }
+  return { sweep: sweepGroups, clearGroupHistory };
 }

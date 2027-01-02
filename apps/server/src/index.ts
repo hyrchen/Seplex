@@ -32,6 +32,7 @@ import {
   burnPolicySchema,
   changePasswordRequestSchema,
   claimKeysRequestSchema,
+  clearGroupHistoryRequestSchema,
   createDeviceRequestSchema,
   createInviteRequestSchema,
   createMessageRequestSchema,
@@ -39,9 +40,11 @@ import {
   historyQuerySchema,
   loginRequestSchema,
   markReadRequestSchema,
+  pushSubscriptionRequestSchema,
   registerRequestSchema,
   registrationSettingsSchema,
   renameDeviceRequestSchema,
+  reorderFoldersRequestSchema,
   replenishOneTimeKeysRequestSchema,
   retentionPolicySchema,
   saveChatFolderRequestSchema,
@@ -69,6 +72,7 @@ import {
 } from '@seplex/shared';
 import { defaultConfig, type ServerConfig } from './config.js';
 import { registerGroups } from './groups.js';
+import { createPushDispatcher } from './push.js';
 import { messageIdForSend } from './message-id.js';
 import { openDatabase, type Db, type MessageRow } from './db.js';
 import { AppError, errorPayload } from './errors.js';
@@ -687,10 +691,12 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     }
   };
 
-  const sweepGroups = registerGroups(app, {
+  const push = createPushDispatcher(db);
+  const { sweep: sweepGroups, clearGroupHistory } = registerGroups(app, {
     bindAttachment,
     db,
     hub,
+    push,
     config,
     nowMs,
     parseBody,
@@ -1405,6 +1411,17 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     return { group: readAdminGroup(existing.id)! };
   });
 
+  app.post<{ Params: { id: string } }>('/api/admin/groups/:id/clear-history', async (req) => {
+    const admin = requireAdmin(req);
+    const existing = db.prepare('SELECT id FROM groups WHERE id = ?').get(req.params.id) as
+      | { id: string }
+      | undefined;
+    if (!existing) throw new AppError(404, API_ERROR_CODES.NOT_FOUND, '群聊不存在');
+    const body = parseBody(clearGroupHistoryRequestSchema, req.body);
+    const result = clearGroupHistory(existing.id, admin.id, body);
+    return { ...result, group: readAdminGroup(existing.id)! };
+  });
+
   app.delete<{ Params: { id: string } }>('/api/admin/groups/:id', async (req, reply) => {
     requireAdmin(req);
     const existing = db
@@ -1688,6 +1705,93 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       .prepare('DELETE FROM chat_folders WHERE id = ? AND user_id = ?')
       .run(req.params.id, user.id);
     if (!res.changes) throw new AppError(404, API_ERROR_CODES.NOT_FOUND, '文件夹不存在');
+    return reply.code(204).send();
+  });
+
+  app.put('/api/folders/order', async (req) => {
+    const user = requireUser(req);
+    const { folderIds } = parseBody(reorderFoldersRequestSchema, req.body);
+    const ownedRows = db
+      .prepare('SELECT id FROM chat_folders WHERE user_id = ?')
+      .pluck()
+      .all(user.id) as string[];
+    const ownedSet = new Set(ownedRows);
+    const ordered = folderIds.filter((fid) => ownedSet.has(fid));
+    for (const fid of ownedRows) {
+      if (!ordered.includes(fid)) ordered.push(fid);
+    }
+    const upd = db.prepare('UPDATE chat_folders SET sort_order = ? WHERE id = ? AND user_id = ?');
+    db.transaction(() => {
+      ordered.forEach((fid, idx) => upd.run(idx, fid, user.id));
+    })();
+    const rows = db
+      .prepare(
+        'SELECT id, name, room_keys, sort_order, created_at FROM chat_folders WHERE user_id = ? ORDER BY sort_order ASC, created_at ASC',
+      )
+      .all(user.id) as Array<{
+      id: string;
+      name: string;
+      room_keys: string;
+      sort_order: number;
+      created_at: string;
+    }>;
+    return { folders: rows.map(mapFolder) };
+  });
+
+  // ---------- Web Push 离线推送订阅 ----------
+  app.get('/api/push/public-key', async (req) => {
+    requireUser(req);
+    return { publicKey: push.publicKey };
+  });
+
+  app.post('/api/push/subscribe', async (req) => {
+    const user = requireUser(req);
+    const body = parseBody(pushSubscriptionRequestSchema, req.body);
+    const rawDev = req.headers[DEVICE_HEADER];
+    let deviceId: string | null = null;
+    if (typeof rawDev === 'string' && rawDev) {
+      const ownDev = db
+        .prepare('SELECT id FROM devices WHERE id = ? AND user_id = ?')
+        .get(rawDev, user.id) as { id: string } | undefined;
+      if (ownDev) deviceId = ownDev.id;
+    }
+    const id = crypto.randomUUID();
+    const createdAt = toIso(nowMs());
+    db.prepare(
+      `INSERT INTO push_subscriptions(id, user_id, device_id, endpoint, p256dh, auth, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(endpoint) DO UPDATE SET
+         user_id = excluded.user_id,
+         device_id = excluded.device_id,
+         p256dh = excluded.p256dh,
+         auth = excluded.auth,
+         created_at = excluded.created_at`,
+    ).run(id, user.id, deviceId, body.endpoint, body.keys.p256dh, body.keys.auth, createdAt);
+    return { ok: true as const };
+  });
+
+  app.delete('/api/push/subscribe', async (req, reply) => {
+    const user = requireUser(req);
+    const endpoint =
+      req.body && typeof req.body === 'object' && 'endpoint' in req.body
+        ? String((req.body as { endpoint?: unknown }).endpoint ?? '')
+        : '';
+    if (endpoint) {
+      db.prepare('DELETE FROM push_subscriptions WHERE user_id = ? AND endpoint = ?').run(
+        user.id,
+        endpoint,
+      );
+    } else {
+      const rawDev = req.headers[DEVICE_HEADER];
+      if (typeof rawDev === 'string' && rawDev) {
+        db.prepare('DELETE FROM push_subscriptions WHERE user_id = ? AND device_id = ?').run(
+          user.id,
+          rawDev,
+        );
+      } else {
+        db.prepare('DELETE FROM push_subscriptions WHERE user_id = ?').run(user.id);
+      }
+    }
     return reply.code(204).send();
   });
 
@@ -2177,6 +2281,14 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       hub.sendToUser(body.toUserId, WS_EVENTS.MESSAGE_NEW, notifyData);
       if (!isSelf) {
         hub.sendToUser(user.id, WS_EVENTS.MESSAGE_NEW, notifyData);
+        if (!body.silent) {
+          push.notifyUsers([body.toUserId], user.id, {
+            title: 'Seplex',
+            body: '收到一条新的加密消息',
+            url: `/#/chat?room=${encodeURIComponent(user.id)}`,
+            tag: `dm:${user.id}`,
+          });
+        }
       }
 
       reply.code(201);

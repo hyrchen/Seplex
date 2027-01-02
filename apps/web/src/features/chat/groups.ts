@@ -4,6 +4,8 @@ import {
   CLIENT_HEADER_VALUE,
   DEVICE_HEADER,
   groupAutoClearDaysSchema,
+  type ClearGroupHistoryRequest,
+  type MuteGroupMemberRequest,
   type UpdateGroupRequest,
 } from '@seplex/shared';
 import { ApiError } from '@/core/api';
@@ -79,6 +81,16 @@ export const remove = (id: string, user: string) =>
   request(`/${segment(id)}/members/${segment(user)}`, 'DELETE');
 export const setMemberRole = (id: string, user: string, role: 'admin' | 'member') =>
   request(`/${segment(id)}/members/${segment(user)}/role`, 'PATCH', { role });
+export const muteMember = (id: string, user: string, body: MuteGroupMemberRequest) =>
+  request(`/${segment(id)}/members/${segment(user)}/mute`, 'PATCH', body);
+export async function clearGroupHistory(id: string, body: ClearGroupHistoryRequest) {
+  return z
+    .object({
+      clearedCount: z.number().int().nonnegative(),
+      beforeAt: z.string().datetime({ offset: true }).nullable(),
+    })
+    .parse(await request(`/${segment(id)}/clear-history`, 'POST', body));
+}
 export const transferOwner = (id: string, targetUserId: string) =>
   request(`/${segment(id)}/transfer-owner`, 'POST', { targetUserId });
 export async function rotateInviteLink(id: string): Promise<string> {

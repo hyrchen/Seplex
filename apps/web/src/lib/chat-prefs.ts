@@ -58,6 +58,15 @@ export function setRoomPreview(roomKey: string, preview: RoomPreview) {
   }
 }
 
+export function clearRoomPreview(roomKey: string) {
+  try {
+    localStorage.removeItem(PREVIEW_PREFIX + roomKey);
+    notifyLocalChange();
+  } catch {
+    // ignore
+  }
+}
+
 export function useLocalRoomMeta(): number {
   const [tick, setTick] = useState(0);
   useEffect(() => {

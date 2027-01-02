@@ -46,6 +46,7 @@ export const WS_EVENTS = {
   GROUP_UPDATED: 'group.updated',
   GROUP_DELETED: 'group.deleted',
   GROUP_EVENT: 'group.event',
+  GROUP_HISTORY_CLEARED: 'group.history.cleared',
   GROUP_MESSAGE_NEW: 'group.message.new',
   GROUP_MESSAGE_READ: 'group.message.read',
   GROUP_MESSAGE_EDITED: 'group.message.edited',
@@ -375,6 +376,36 @@ export const joinGroupByInviteRequestSchema = z.object({
 });
 export type JoinGroupByInviteRequest = z.infer<typeof joinGroupByInviteRequestSchema>;
 
+export const muteGroupMemberRequestSchema = z
+  .object({
+    mode: z.enum(['off', 'duration', 'permanent']),
+    seconds: z.number().int().min(60).max(31_536_000).optional(),
+  })
+  .refine((v) => v.mode !== 'duration' || typeof v.seconds === 'number', {
+    message: '定时禁言须提供有效时长',
+  });
+export type MuteGroupMemberRequest = z.infer<typeof muteGroupMemberRequestSchema>;
+
+export const clearGroupHistoryRequestSchema = z.object({
+  beforeDays: z.number().int().min(0).max(3650).nullable().optional(),
+  beforeAt: z.string().datetime({ offset: true }).nullable().optional(),
+});
+export type ClearGroupHistoryRequest = z.infer<typeof clearGroupHistoryRequestSchema>;
+
+export const reorderFoldersRequestSchema = z.object({
+  folderIds: z.array(z.string().min(1)).min(1).max(100),
+});
+export type ReorderFoldersRequest = z.infer<typeof reorderFoldersRequestSchema>;
+
+export const pushSubscriptionRequestSchema = z.object({
+  endpoint: z.string().url().max(2048),
+  keys: z.object({
+    p256dh: z.string().min(16).max(256),
+    auth: z.string().min(8).max(128),
+  }),
+});
+export type PushSubscriptionRequest = z.infer<typeof pushSubscriptionRequestSchema>;
+
 export const updateAdminUserRoleRequestSchema = z.object({
   role: userRoleSchema,
 });
@@ -417,10 +448,12 @@ export type GroupSystemEventType =
   | 'member_removed'
   | 'member_left'
   | 'member_role_updated'
+  | 'member_muted'
   | 'owner_transferred'
   | 'group_renamed'
   | 'group_avatar_updated'
   | 'group_mute_updated'
+  | 'group_history_cleared'
   | 'message_pinned'
   | 'message_unpinned';
 
@@ -730,6 +763,7 @@ export interface GroupMemberInfo {
   bio: string | null;
   avatarId: string | null;
   role: 'owner' | 'admin' | 'member';
+  mutedUntil: string | null;
   joinedAt: string;
   devices: Array<Omit<DeviceInfo, 'lastSeenAt'>>;
 }
@@ -860,6 +894,12 @@ export interface WsEventData {
   };
   'group.deleted': { groupId: string; id: string };
   'group.event': GroupSystemEvent;
+  'group.history.cleared': {
+    groupId: string;
+    clearedCount: number;
+    beforeAt: string | null;
+    actorId: string;
+  };
   'group.message.new': GroupMessageMeta & { silent?: boolean };
   'group.message.read': {
     groupId: string;

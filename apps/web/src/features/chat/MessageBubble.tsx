@@ -60,7 +60,7 @@ type Props = {
   onViewReplies: (payload?: Payload) => void;
   onViewDetails?: () => void;
   onOpenProfile?: (userId: string) => void;
-  onToggleSelect: () => void;
+  onToggleSelect: (shiftKey: boolean) => void;
 };
 
 type Phase = 'closed' | 'preparing' | 'media' | 'confirming' | 'visible' | 'failed';
@@ -364,7 +364,7 @@ export const MessageBubble = memo(function MessageBubble({
   return (
     <article
       data-message-id={m.id}
-      onClick={selecting ? onToggleSelect : undefined}
+      onClick={selecting ? (e) => onToggleSelect(e.shiftKey) : undefined}
       className={cn(
         'group relative flex min-w-0 flex-col rounded-2xl px-1 py-0.5 transition-colors',
         groupedTop ? 'mt-[3px]' : 'mt-3',

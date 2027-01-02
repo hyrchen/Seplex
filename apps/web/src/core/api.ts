@@ -155,6 +155,7 @@ const groupDetail = z.object({
       bio: z.string().nullable(),
       avatarId: id.nullable(),
       role: z.enum(['owner', 'admin', 'member']),
+      mutedUntil: nullable.default(null),
       joinedAt: date,
       devices: device.array(),
     })
@@ -208,8 +209,10 @@ const groupSystemEvent = z.object({
     'group_renamed',
     'group_avatar_updated',
     'member_role_updated',
+    'member_muted',
     'owner_transferred',
     'group_mute_updated',
+    'group_history_cleared',
     'message_pinned',
     'message_unpinned',
   ]),
@@ -365,6 +368,33 @@ export class ApiClient {
   deleteFolder(folderId: string) {
     return this.empty(`/api/folders/${segment(folderId)}`, 'DELETE');
   }
+  reorderFolders(folderIds: string[]) {
+    return this.json(
+      z.object({ folders: chatFolder.array() }),
+      '/api/folders/order',
+      'PUT',
+      shared.reorderFoldersRequestSchema.parse({ folderIds }),
+    );
+  }
+  pushPublicKey() {
+    return this.json(z.object({ publicKey: id }), '/api/push/public-key');
+  }
+  subscribePush(body: shared.PushSubscriptionRequest) {
+    return this.json(
+      z.object({ ok: z.literal(true) }),
+      '/api/push/subscribe',
+      'POST',
+      shared.pushSubscriptionRequestSchema.parse(body),
+    );
+  }
+  async unsubscribePush(endpoint?: string) {
+    const r = await this.raw(
+      '/api/push/subscribe',
+      'DELETE',
+      endpoint ? { endpoint } : undefined,
+    );
+    if (r.status !== 204) throw new ApiError('INVALID_RESPONSE', '预期空响应', r.status);
+  }
   adminOverview() {
     return this.json(adminOverview, '/api/admin/overview');
   }
@@ -409,6 +439,18 @@ export class ApiClient {
   }
   deleteAdminGroup(groupId: string) {
     return this.empty(`/api/admin/groups/${segment(groupId)}`, 'DELETE');
+  }
+  clearAdminGroupHistory(groupId: string, body: shared.ClearGroupHistoryRequest) {
+    return this.json(
+      z.object({
+        clearedCount: z.number().int().nonnegative(),
+        beforeAt: nullable,
+        group: adminGroup,
+      }),
+      `/api/admin/groups/${segment(groupId)}/clear-history`,
+      'POST',
+      shared.clearGroupHistoryRequestSchema.parse(body),
+    );
   }
   invites() {
     return this.json(
@@ -870,6 +912,15 @@ const events = z.discriminatedUnion('type', [
   ),
   frame('group.deleted', z.object({ groupId: id, id })),
   frame('group.event', groupSystemEvent),
+  frame(
+    'group.history.cleared',
+    z.object({
+      groupId: id,
+      clearedCount: z.number().int().nonnegative(),
+      beforeAt: nullable,
+      actorId: id,
+    }),
+  ),
   frame('group.session_key', z.object({ groupId: id, sessionId: id, senderDeviceId: id })),
   frame('group.message.new', groupMeta.extend({ silent: z.boolean().optional() })),
   frame(

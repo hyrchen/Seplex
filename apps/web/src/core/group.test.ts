@@ -26,6 +26,7 @@ function member(id: string, identityKey: string): GroupDetail['members'][number]
     bio: null,
     avatarId: null,
     role: id === 'a' ? 'owner' : 'member',
+    mutedUntil: null,
     joinedAt: now,
     devices: [{ id, name: id, identityKey, createdAt: now }],
   };

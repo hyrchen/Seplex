@@ -17,6 +17,7 @@ import {
   CornerUpRight,
   Crown,
   Ellipsis,
+  Eraser,
   ExternalLink,
   FileText,
   Flame,
@@ -37,6 +38,8 @@ import {
   UserPlus,
   Users,
   Video,
+  Volume2,
+  VolumeX,
   X,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
@@ -55,7 +58,9 @@ import type { Payload } from '@/core/messaging';
 import { cn } from '@/lib/utils';
 import {
   add,
+  clearGroupHistory,
   createGroup,
+  muteMember,
   remove,
   rename,
   revokeInviteLink,
@@ -424,6 +429,100 @@ export function GroupAutoClearPanel({
   );
 }
 
+const CLEAR_HISTORY_SCOPES = [
+  { value: 'all', label: '全部历史消息' },
+  { value: '1', label: '1 天前的历史消息' },
+  { value: '7', label: '7 天前的历史消息' },
+  { value: '30', label: '30 天前的历史消息' },
+  { value: '90', label: '90 天前的历史消息' },
+  { value: 'date', label: '指定日期之前…' },
+] as const;
+
+const MUTE_DURATION_PRESETS = [
+  { value: '10', label: '禁言 10 分钟', minutes: 10 },
+  { value: '60', label: '禁言 1 小时', minutes: 60 },
+  { value: '1440', label: '禁言 24 小时', minutes: 24 * 60 },
+  { value: 'forever', label: '永久禁言（直至手动解除）', minutes: null },
+] as const;
+
+/**
+ * 群聊按时间留痕清理弹窗（群主与系统管理员共用；严禁静默消失，必然留下系统审计事件与折叠墓碑）
+ */
+export function ClearGroupHistoryPanel({
+  groupName,
+  onClear,
+  close,
+}: {
+  groupName: string;
+  onClear: (req: { beforeDays?: number; beforeAt?: string }) => Promise<void>;
+  close: () => void;
+}) {
+  const [scope, setScope] = useState<string>('7');
+  const [beforeDate, setBeforeDate] = useState<string>(() => {
+    const d = new Date(Date.now() - 7 * 86_400_000);
+    return d.toISOString().slice(0, 10);
+  });
+
+  function resolveRequest(): { beforeDays?: number; beforeAt?: string } {
+    if (scope === 'all') return {};
+    if (scope === 'date') {
+      if (!beforeDate) throw new Error('请选择截止日期');
+      const parsed = new Date(`${beforeDate}T23:59:59.999Z`);
+      if (Number.isNaN(parsed.getTime())) throw new Error('日期格式无效');
+      return { beforeAt: parsed.toISOString() };
+    }
+    return { beforeDays: Number(scope) };
+  }
+
+  return (
+    <Panel
+      title={`留痕清理历史消息 · ${groupName}`}
+      hint="仅群主或系统管理员可执行。销毁正文与附件的同时保留完整审计记录。"
+      label="确认留痕清理"
+      danger
+      close={close}
+      submit={async () => {
+        await onClear(resolveRequest());
+      }}
+    >
+      <div className="grid gap-3">
+        <label className="grid gap-1.5 text-sm font-medium">
+          清理范围
+          <select
+            aria-label="清理范围"
+            value={scope}
+            onChange={(e) => setScope(e.target.value)}
+            className="h-11 w-full rounded-xl border border-input bg-card px-3.5 text-sm focus-visible:border-primary focus-visible:ring-2 focus-visible:ring-primary/15 focus-visible:outline-none"
+          >
+            {CLEAR_HISTORY_SCOPES.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
+        </label>
+
+        {scope === 'date' && (
+          <label className="grid gap-1.5 text-sm font-medium">
+            清理此日期及之前的消息
+            <Input
+              aria-label="截止日期"
+              type="date"
+              required
+              value={beforeDate}
+              onChange={(e) => setBeforeDate(e.target.value)}
+            />
+          </label>
+        )}
+
+        <p className="rounded-2xl border border-amber-500/30 bg-amber-500/10 p-3 text-xs leading-5 text-amber-900 dark:text-amber-200">
+          清理后将永久销毁范围内的消息密文与服务器附件，并在群内写入不可删除的留痕系统提示；连续的已清理消息将自动合并折叠展示，点击可查看明细。
+        </p>
+      </div>
+    </Panel>
+  );
+}
+
 type SharedCategory = 'images' | 'videos' | 'files' | 'audios' | 'links' | 'voices' | 'burns';
 
 /**
@@ -461,11 +560,22 @@ export function RoomInfoPanel({
   close: () => void;
 }) {
   const [panel, show] = useState<
-      'rename' | 'desc' | 'add' | 'remove' | 'transfer' | 'leave' | 'verify' | 'clear'
+      | 'rename'
+      | 'desc'
+      | 'add'
+      | 'remove'
+      | 'transfer'
+      | 'leave'
+      | 'verify'
+      | 'clear'
+      | 'clearHistory'
+      | 'muteMember'
     >(),
     [name, change] = useState(''),
     [descDraft, setDescDraft] = useState(''),
     [target, choose] = useState(''),
+    [memberFilter, setMemberFilter] = useState(''),
+    [mutePreset, setMutePreset] = useState<string>('60'),
     [activeCategory, setActiveCategory] = useState<SharedCategory | null>(null),
     [copiedUrl, setCopiedUrl] = useState(''),
     [avatarBusy, setAvatarBusy] = useState(false),
@@ -508,6 +618,20 @@ export function RoomInfoPanel({
     try {
       await setMemberRole(group.id, userId, nextRole);
       hub.notify(nextRole === 'admin' ? `已将 ${display} 设为群管理员` : `已取消 ${display} 的群管理员`);
+      updated();
+    } catch (e) {
+      hub.notify(explain(e));
+    } finally {
+      setRoleBusyId('');
+    }
+  }
+
+  async function unmuteSingleMember(userId: string, display: string) {
+    if (!group || roleBusyId) return;
+    setRoleBusyId(userId);
+    try {
+      await muteMember(group.id, userId, { mode: 'off' });
+      hub.notify(`已解除 ${display} 的禁言`);
       updated();
     } catch (e) {
       hub.notify(explain(e));
@@ -1198,6 +1322,23 @@ export function RoomInfoPanel({
                 {owner && <ChevronRight size={16} className="shrink-0 text-muted-foreground" />}
               </button>
 
+              {(owner || selfRole === 'admin') && (
+                <button
+                  type="button"
+                  onClick={() => show('clearHistory')}
+                  className="flex w-full items-center gap-3 rounded-xl px-2.5 py-2.5 text-left text-sm transition-colors hover:bg-muted/80"
+                >
+                  <Eraser size={18} className="shrink-0 text-muted-foreground" />
+                  <span className="min-w-0 flex-1">
+                    <span className="block font-medium text-foreground">按时间清理历史消息</span>
+                    <span className="block text-xs text-muted-foreground">
+                      留痕清理旧消息与附件（不可静默消失）
+                    </span>
+                  </span>
+                  <ChevronRight size={16} className="shrink-0 text-muted-foreground" />
+                </button>
+              )}
+
               <div className="flex items-center gap-3 rounded-xl px-2.5 py-2.5 text-sm">
                 <MicOff size={18} className="shrink-0 text-muted-foreground" />
                 <span className="min-w-0 flex-1">
@@ -1326,9 +1467,46 @@ export function RoomInfoPanel({
                 </span>
                 <span className="font-normal">点击可核验设备</span>
               </div>
+              {group.members.length > 1 && (
+                <div className="mb-2 flex items-center gap-1.5 rounded-xl bg-muted/75 px-2.5 text-muted-foreground focus-within:bg-background focus-within:ring-2 focus-within:ring-primary/18">
+                  <Search size={13.5} className="shrink-0" />
+                  <input
+                    type="text"
+                    aria-label="搜索群成员"
+                    placeholder="搜索群成员…"
+                    value={memberFilter}
+                    onChange={(e) => setMemberFilter(e.target.value)}
+                    className="h-8 min-w-0 flex-1 bg-transparent text-xs text-foreground outline-none placeholder:text-muted-foreground/75"
+                  />
+                  {memberFilter && (
+                    <button
+                      type="button"
+                      aria-label="清除成员搜索"
+                      onClick={() => setMemberFilter('')}
+                      className="grid size-5 place-items-center rounded-full hover:bg-muted"
+                    >
+                      <X size={12} />
+                    </button>
+                  )}
+                </div>
+              )}
               <ul className="space-y-0.5">
-                {group.members.map((m) => {
+                {group.members
+                  .filter((m) => {
+                    const q = memberFilter.trim().toLowerCase();
+                    if (!q) return true;
+                    return (
+                      m.username.toLowerCase().includes(q) ||
+                      (m.displayName ?? '').toLowerCase().includes(q) ||
+                      (m.bio ?? '').toLowerCase().includes(q)
+                    );
+                  })
+                  .map((m) => {
                   const display = userDisplayName(m);
+                  const isMuted = !!m.mutedUntil && Date.parse(m.mutedUntil) > Date.now();
+                  const canManageTarget =
+                    (owner && m.userId !== self) ||
+                    (!owner && isManager && m.role === 'member');
                   return (
                     <li key={m.userId} className="flex items-center gap-1">
                       <button
@@ -1361,6 +1539,11 @@ export function RoomInfoPanel({
                                 群管
                               </span>
                             )}
+                            {isMuted && (
+                              <span className="shrink-0 rounded-md bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-700 dark:text-amber-300">
+                                已禁言
+                              </span>
+                            )}
                           </span>
                           <span className="block truncate text-xs text-muted-foreground">
                             {m.bio ? m.bio : `${m.devices.length} 台设备`}
@@ -1373,52 +1556,79 @@ export function RoomInfoPanel({
                         />
                         <span className="sr-only">核验设备</span>
                       </button>
-                      {owner && m.userId !== self && (
-                        <>
-                          <Button
-                            variant="ghost"
-                            disabled={roleBusyId === m.userId}
-                            aria-label={m.role === 'admin' ? `取消 ${display} 的群管` : `设 ${display} 为群管`}
-                            title={m.role === 'admin' ? '取消群管理员' : '设为群管理员'}
-                            className="size-8 min-h-0 min-w-0 shrink-0 rounded-full p-0 text-muted-foreground hover:bg-primary/10 hover:text-primary"
-                            onClick={() =>
-                              void toggleMemberAdmin(
-                                m.userId,
-                                m.role === 'admin' ? 'member' : 'admin',
-                                display,
-                              )
-                            }
-                          >
-                            {m.role === 'admin' ? <ShieldOff size={14.5} /> : <Shield size={14.5} />}
-                          </Button>
-                          <Button
-                            variant="ghost"
-                            aria-label={`转让群主给 ${display}`}
-                            title={`转让群主给 ${display}`}
-                            className="size-8 min-h-0 min-w-0 shrink-0 rounded-full p-0 text-muted-foreground hover:bg-amber-500/15 hover:text-amber-600 dark:hover:text-amber-300"
-                            onClick={() => {
-                              choose(m.userId);
-                              show('transfer');
-                            }}
-                          >
-                            <Crown size={14.5} />
-                          </Button>
-                        </>
-                      )}
-                      {((owner && m.userId !== self) ||
-                        (!owner && isManager && m.role === 'member')) && (
-                        <Button
-                          variant="ghost"
-                          aria-label={`移除 ${display}`}
-                          title={`移除 ${display}`}
-                          className="size-8 min-h-0 min-w-0 shrink-0 rounded-full p-0 text-destructive hover:bg-destructive/10"
-                          onClick={() => {
-                            choose(m.userId);
-                            show('remove');
-                          }}
-                        >
-                          <UserMinus size={15} />
-                        </Button>
+                      {(canManageTarget || (owner && m.userId !== self)) && (
+                        <DropdownMenu>
+                          <DropdownMenuTrigger asChild>
+                            <Button
+                              variant="ghost"
+                              disabled={roleBusyId === m.userId}
+                              aria-label={`管理 ${display}`}
+                              title={`管理 ${display}`}
+                              className="size-8 min-h-0 min-w-0 shrink-0 rounded-full p-0 text-muted-foreground hover:bg-muted hover:text-foreground"
+                            >
+                              <Ellipsis size={16} />
+                            </Button>
+                          </DropdownMenuTrigger>
+                          <DropdownMenuContent align="end" className="w-44">
+                            {canManageTarget && (
+                              <DropdownMenuItem
+                                onSelect={() => {
+                                  if (isMuted) {
+                                    void unmuteSingleMember(m.userId, display);
+                                  } else {
+                                    choose(m.userId);
+                                    setMutePreset('60');
+                                    show('muteMember');
+                                  }
+                                }}
+                              >
+                                {isMuted ? <Volume2 size={15} /> : <VolumeX size={15} />}
+                                {isMuted ? '解除禁言' : '禁言成员'}
+                              </DropdownMenuItem>
+                            )}
+                            {owner && m.userId !== self && (
+                              <>
+                                <DropdownMenuItem
+                                  onSelect={() =>
+                                    void toggleMemberAdmin(
+                                      m.userId,
+                                      m.role === 'admin' ? 'member' : 'admin',
+                                      display,
+                                    )
+                                  }
+                                >
+                                  {m.role === 'admin' ? (
+                                    <ShieldOff size={15} />
+                                  ) : (
+                                    <Shield size={15} />
+                                  )}
+                                  {m.role === 'admin' ? '取消群管理员' : '设为群管理员'}
+                                </DropdownMenuItem>
+                                <DropdownMenuItem
+                                  onSelect={() => {
+                                    choose(m.userId);
+                                    show('transfer');
+                                  }}
+                                >
+                                  <Crown size={15} />
+                                  转让群主
+                                </DropdownMenuItem>
+                              </>
+                            )}
+                            {canManageTarget && (
+                              <DropdownMenuItem
+                                className="text-destructive focus:bg-destructive/10 focus:text-destructive"
+                                onSelect={() => {
+                                  choose(m.userId);
+                                  show('remove');
+                                }}
+                              >
+                                <UserMinus size={15} />
+                                移出群聊
+                              </DropdownMenuItem>
+                            )}
+                          </DropdownMenuContent>
+                        </DropdownMenu>
                       )}
                     </li>
                   );
@@ -1500,6 +1710,60 @@ export function RoomInfoPanel({
             updated();
           }}
         />
+      )}
+      {(owner || selfRole === 'admin') && group && panel === 'clearHistory' && (
+        <ClearGroupHistoryPanel
+          groupName={group.name}
+          close={closeModal}
+          onClear={async (req) => {
+            const res = await clearGroupHistory(group.id, req);
+            hub.notify(`已留痕清理 ${res.clearedCount} 条历史消息`);
+            updated();
+          }}
+        />
+      )}
+      {isManager && group && panel === 'muteMember' && member && (
+        <Panel
+          title={`禁言 ${userDisplayName(member)}`}
+          hint="禁言期间该成员仍可查看群消息，但无法发送新消息；可随时解除。"
+          label="确认禁言"
+          danger
+          close={closeModal}
+          submit={async () => {
+            const preset = MUTE_DURATION_PRESETS.find((p) => p.value === mutePreset);
+            const body =
+              preset && preset.minutes !== null
+                ? ({ mode: 'duration', seconds: preset.minutes * 60 } as const)
+                : ({ mode: 'permanent' } as const);
+            await muteMember(group.id, target, body);
+            hub.notify(`已禁言 ${userDisplayName(member)}（${preset?.label ?? '已生效'}）`);
+            updated();
+          }}
+        >
+          <div className="grid gap-2">
+            {MUTE_DURATION_PRESETS.map((opt) => (
+              <label
+                key={opt.value}
+                className={cn(
+                  'flex cursor-pointer items-center gap-2.5 rounded-xl border px-3 py-2.5 text-sm transition-colors',
+                  mutePreset === opt.value
+                    ? 'border-primary bg-primary/8 font-medium text-foreground'
+                    : 'border-border/75 hover:bg-muted/60',
+                )}
+              >
+                <input
+                  type="radio"
+                  name="mute-duration"
+                  value={opt.value}
+                  checked={mutePreset === opt.value}
+                  onChange={() => setMutePreset(opt.value)}
+                  className="accent-primary"
+                />
+                <span>{opt.label}</span>
+              </label>
+            ))}
+          </div>
+        </Panel>
       )}
       {isManager && group && panel === 'add' && (
         <People mode="add" group={group} self={self} updated={updated} close={closeModal} />

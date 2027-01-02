@@ -15,6 +15,7 @@ import {
   Pause,
   Play,
   RotateCcw,
+  RotateCw,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
@@ -324,7 +325,8 @@ function Asset({
   expand,
   onReady,
   concealed = false,
-  zoomed = false,
+  transformStyle,
+  interactive = false,
   onToggleZoom,
 }: {
   media: VisualMedia;
@@ -333,7 +335,8 @@ function Asset({
   expand?: () => void;
   onReady?: () => void;
   concealed?: boolean;
-  zoomed?: boolean;
+  transformStyle?: React.CSSProperties;
+  interactive?: boolean;
   onToggleZoom?: () => void;
 }) {
   const file =
@@ -400,8 +403,8 @@ function Asset({
       ? 'max-h-72 max-w-full rounded-[12px] object-contain'
       : concealed
         ? 'invisible absolute size-px'
-        : zoomed
-          ? 'max-h-none max-w-none scale-150 cursor-zoom-out rounded-xl object-contain transition-transform duration-200'
+        : interactive
+          ? 'max-h-[78dvh] max-w-[90vw] select-none rounded-xl object-contain'
           : 'max-h-[78dvh] max-w-full cursor-zoom-in rounded-xl object-contain transition-transform duration-200';
 
   return (
@@ -461,8 +464,10 @@ function Asset({
           <img
             src={url}
             alt="图片消息"
+            draggable={false}
+            style={transformStyle}
             className={style}
-            onClick={onToggleZoom}
+            onDoubleClick={onToggleZoom}
             onLoad={loaded}
             onError={() => fail(true)}
           />
@@ -483,7 +488,7 @@ function Asset({
 }
 
 /**
- * 增强 Lightbox：支持多图左右切换、缩放（1x/1.5x）与原文件解密下载。
+ * 增强 Lightbox：支持全会话多图左右切换、滚轮无级缩放（0.5x–4x）、放大拖拽平移、90° 旋转与原文件解密下载。
  */
 function LightboxModal({
   items,
@@ -495,19 +500,43 @@ function LightboxModal({
   onClose: () => void;
 }) {
   const [index, setIndex] = useState(initialIndex);
-  const [zoomed, setZoomed] = useState(false);
+  const [scale, setScale] = useState(1);
+  const [rotation, setRotation] = useState(0);
+  const [pan, setPan] = useState({ x: 0, y: 0 });
+  const [dragging, setDragging] = useState(false);
+  const dragOrigin = useRef<{ x: number; y: number; px: number; py: number } | null>(null);
   const [downloading, setDownloading] = useState(false);
   const current = items[index] ?? items[0];
 
+  function resetTransform() {
+    setScale(1);
+    setRotation(0);
+    setPan({ x: 0, y: 0 });
+  }
+
   useEffect(() => {
-    setZoomed(false);
+    resetTransform();
   }, [index]);
 
   useEffect(() => {
-    if (items.length <= 1) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'ArrowLeft') setIndex((i) => (i - 1 + items.length) % items.length);
-      else if (e.key === 'ArrowRight') setIndex((i) => (i + 1) % items.length);
+      if (items.length > 1) {
+        if (e.key === 'ArrowLeft') setIndex((i) => (i - 1 + items.length) % items.length);
+        else if (e.key === 'ArrowRight') setIndex((i) => (i + 1) % items.length);
+      }
+      if (e.key === '+' || e.key === '=') {
+        setScale((s) => Math.min(4, Number((s + 0.25).toFixed(2))));
+      } else if (e.key === '-') {
+        setScale((s) => {
+          const next = Math.max(0.5, Number((s - 0.25).toFixed(2)));
+          if (next <= 1) setPan({ x: 0, y: 0 });
+          return next;
+        });
+      } else if (e.key === '0') {
+        resetTransform();
+      } else if (e.key.toLowerCase() === 'r') {
+        setRotation((r) => (r + 90) % 360);
+      }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
@@ -532,6 +561,8 @@ function LightboxModal({
     }
   }
 
+  const transformed = scale !== 1 || rotation !== 0 || pan.x !== 0 || pan.y !== 0;
+
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
       <DialogContent
@@ -548,19 +579,65 @@ function LightboxModal({
                 {index + 1} / {items.length}
               </span>
             )}
+            {current.type === 'image' && (
+              <span className="ml-2 text-xs text-white/55 tabular-nums">
+                {Math.round(scale * 100)}%
+                {rotation !== 0 ? ` · ${rotation}°` : ''}
+              </span>
+            )}
           </DialogTitle>
           <div className="flex items-center gap-1">
             {current.type === 'image' && (
-              <Button
-                type="button"
-                variant="ghost"
-                aria-label={zoomed ? '还原缩放' : '放大查看'}
-                title={zoomed ? '还原缩放' : '放大查看'}
-                className="size-8.5 min-h-0 min-w-0 rounded-full p-0"
-                onClick={() => setZoomed((z) => !z)}
-              >
-                {zoomed ? <ZoomOut size={17} /> : <ZoomIn size={17} />}
-              </Button>
+              <>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  aria-label="缩小"
+                  title="缩小 (-)"
+                  className="size-8.5 min-h-0 min-w-0 rounded-full p-0"
+                  onClick={() =>
+                    setScale((s) => {
+                      const next = Math.max(0.5, Number((s - 0.25).toFixed(2)));
+                      if (next <= 1) setPan({ x: 0, y: 0 });
+                      return next;
+                    })
+                  }
+                >
+                  <ZoomOut size={17} />
+                </Button>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  aria-label="放大"
+                  title="放大 (+)"
+                  className="size-8.5 min-h-0 min-w-0 rounded-full p-0"
+                  onClick={() => setScale((s) => Math.min(4, Number((s + 0.25).toFixed(2))))}
+                >
+                  <ZoomIn size={17} />
+                </Button>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  aria-label="顺时针旋转 90°"
+                  title="顺时针旋转 90° (R)"
+                  className="size-8.5 min-h-0 min-w-0 rounded-full p-0"
+                  onClick={() => setRotation((r) => (r + 90) % 360)}
+                >
+                  <RotateCw size={16.5} />
+                </Button>
+                {transformed && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    aria-label="重置视图"
+                    title="重置缩放与旋转 (0)"
+                    className="size-8.5 min-h-0 min-w-0 rounded-full p-0"
+                    onClick={resetTransform}
+                  >
+                    <RotateCcw size={16} />
+                  </Button>
+                )}
+              </>
             )}
             <Button
               type="button"
@@ -579,9 +656,48 @@ function LightboxModal({
             </Button>
           </div>
         </div>
-        <DialogDescription className="sr-only">按 Esc 或点击空白处关闭</DialogDescription>
+        <DialogDescription className="sr-only">
+          滚轮缩放、放大后拖拽移动、按 R 旋转、按 Esc 或点击空白处关闭
+        </DialogDescription>
 
-        <div className="relative flex min-h-0 min-w-0 items-center justify-center overflow-auto">
+        <div
+          className={cn(
+            'relative flex min-h-0 min-w-0 items-center justify-center overflow-hidden',
+            current.type === 'image' && (scale > 1 ? (dragging ? 'cursor-grabbing' : 'cursor-grab') : 'cursor-zoom-in'),
+          )}
+          onWheel={(e) => {
+            if (current.type !== 'image') return;
+            e.preventDefault();
+            const delta = e.deltaY < 0 ? 0.2 : -0.2;
+            setScale((s) => {
+              const next = Math.max(0.5, Math.min(4, Number((s + delta).toFixed(2))));
+              if (next <= 1) setPan({ x: 0, y: 0 });
+              return next;
+            });
+          }}
+          onPointerDown={(e) => {
+            if (current.type !== 'image' || scale <= 1 || e.button !== 0) return;
+            if ((e.target as HTMLElement | null)?.closest('button')) return;
+            e.currentTarget.setPointerCapture(e.pointerId);
+            setDragging(true);
+            dragOrigin.current = { x: e.clientX, y: e.clientY, px: pan.x, py: pan.y };
+          }}
+          onPointerMove={(e) => {
+            if (!dragOrigin.current) return;
+            setPan({
+              x: dragOrigin.current.px + (e.clientX - dragOrigin.current.x),
+              y: dragOrigin.current.py + (e.clientY - dragOrigin.current.y),
+            });
+          }}
+          onPointerUp={() => {
+            dragOrigin.current = null;
+            setDragging(false);
+          }}
+          onPointerCancel={() => {
+            dragOrigin.current = null;
+            setDragging(false);
+          }}
+        >
           {items.length > 1 && (
             <button
               type="button"
@@ -600,8 +716,27 @@ function LightboxModal({
             <Asset
               key={current.attachment.attachmentId}
               media={current}
-              zoomed={zoomed}
-              onToggleZoom={current.type === 'image' ? () => setZoomed((z) => !z) : undefined}
+              interactive={current.type === 'image'}
+              transformStyle={
+                current.type === 'image'
+                  ? {
+                      transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${scale}) rotate(${rotation}deg)`,
+                      transition: dragging ? 'none' : 'transform 160ms ease-out',
+                    }
+                  : undefined
+              }
+              onToggleZoom={
+                current.type === 'image'
+                  ? () => {
+                      if (scale > 1) {
+                        setScale(1);
+                        setPan({ x: 0, y: 0 });
+                      } else {
+                        setScale(2);
+                      }
+                    }
+                  : undefined
+              }
             />
           </div>
 

@@ -569,4 +569,85 @@ describe('群聊服务端', () => {
     const eventTypes = (timelineRes.events as Array<{ eventType: string }>).map((e) => e.eventType);
     expect(eventTypes).toContain('owner_transferred');
   });
+
+  it('单人禁言生效与解除、群主留痕清理历史消息并广播事件', async () => {
+    // 1. 群主禁言普通成员 b 10 分钟 -> b 发言被 403 拦截 -> 解除禁言后恢复发言
+    const muted = await call(a, 'PATCH', `${url}/members/${b.id}/mute`, 200, {
+      mode: 'duration',
+      seconds: 600,
+    });
+    expect(muted).toMatchObject({
+      group: {
+        members: expect.arrayContaining([
+          expect.objectContaining({ userId: b.id, mutedUntil: expect.any(String) }),
+        ]),
+      },
+    });
+    // 普通成员无法禁言他人
+    expect(
+      (await b.request('PATCH', `${url}/members/${a.id}/mute`, { mode: 'permanent' })).status,
+    ).toBe(403);
+
+    const blocked = await b.request('POST', url + '/messages', {
+      senderDeviceId: b.deviceId,
+      sessionId: 's',
+      ciphertext: randomKeyB64(64),
+      burn: { mode: 'off' },
+      retention: { mode: 'forever' },
+    });
+    expect(blocked.status).toBe(403);
+
+    // 解除禁言后恢复 201
+    const unmuted = await call(a, 'PATCH', `${url}/members/${b.id}/mute`, 200, { mode: 'off' });
+    expect(unmuted).toMatchObject({
+      group: {
+        members: expect.arrayContaining([expect.objectContaining({ userId: b.id, mutedUntil: null })]),
+      },
+    });
+    const m1 = await call(b, 'POST', url + '/messages', 201, {
+      senderDeviceId: b.deviceId,
+      sessionId: 's',
+      ciphertext: randomKeyB64(64),
+      burn: { mode: 'off' },
+      retention: { mode: 'forever' },
+    });
+    const m2 = await call(a, 'POST', url + '/messages', 201, {
+      senderDeviceId: a.deviceId,
+      sessionId: 's',
+      ciphertext: randomKeyB64(64),
+      burn: { mode: 'off' },
+      retention: { mode: 'forever' },
+    });
+    expect((m1 as { message: { id: string } }).message.id).toBeTruthy();
+    expect((m2 as { message: { id: string } }).message.id).toBeTruthy();
+
+    // 2. 普通成员调用留痕清理历史消息返回 403
+    expect((await b.request('POST', url + '/clear-history', {})).status).toBe(403);
+
+    // 3. 群主留痕清理全部历史消息 -> 保留墓碑、广播 group.history.cleared、写入系统留痕事件
+    const wsB = new WebSocket(s.wsUrl + '/ws', { headers: { cookie: b.cookie! } });
+    const eventsB: Array<{ type: string; data: Record<string, unknown> }> = [];
+    wsB.on('message', (raw) => eventsB.push(JSON.parse(String(raw))));
+    await once(wsB, 'open');
+
+    const cleared = await call(a, 'POST', url + '/clear-history', 200, {});
+    expect(cleared).toMatchObject({ clearedCount: 2, beforeAt: null });
+
+    await vi.waitFor(() => {
+      expect(
+        eventsB.some((e) => e.type === 'group.history.cleared' && e.data.clearedCount === 2),
+      ).toBe(true);
+    });
+    wsB.close();
+
+    const list = (await call(a, 'GET', url + '/messages', 200)) as {
+      messages: Array<{ status: string; ciphertext: string | null }>;
+    };
+    expect(list.messages).toHaveLength(2);
+    expect(list.messages.every((m) => m.status === 'destroyed' && m.ciphertext === null)).toBe(true);
+
+    const timelineRes = await call(a, 'GET', url + '/events', 200);
+    const eventTypes = (timelineRes.events as Array<{ eventType: string }>).map((e) => e.eventType);
+    expect(eventTypes).toEqual(expect.arrayContaining(['member_muted', 'group_history_cleared']));
+  });
 });

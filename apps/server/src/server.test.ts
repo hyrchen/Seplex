@@ -1218,4 +1218,76 @@ describe('WebSocket、权限、日志脱敏与持久化', () => {
     expect((await aliceOtherSession.request('GET', '/api/auth/me')).status).toBe(401);
     expect(devA2).toBeTruthy();
   });
+
+  it('自定义分组排序、Web Push 公钥与订阅接口及后台管理员留痕清理群历史', async () => {
+    const s = await tracked();
+    const { client: admin } = await setupAdmin(s);
+    const { client: alice, userId: aliceId } = await makeUser(s, admin, ALICE);
+    const devA = await addDevice(alice, 'Alice Desk', 51);
+    const devAdmin = await addDevice(admin, 'Admin Desk', 52);
+
+    // 1. 自定义分组排序持久化
+    const f1 = (await alice.request('POST', '/api/folders', { name: '分组A', roomKeys: [] })).data as {
+      folder: { id: string };
+    };
+    const f2 = (await alice.request('POST', '/api/folders', { name: '分组B', roomKeys: [] })).data as {
+      folder: { id: string };
+    };
+    const reordered = await alice.request('PUT', '/api/folders/order', {
+      folderIds: [f2.folder.id, f1.folder.id],
+    });
+    expect(reordered.status).toBe(200);
+    expect(
+      (reordered.data as { folders: Array<{ id: string }> }).folders.map((f) => f.id),
+    ).toEqual([f2.folder.id, f1.folder.id]);
+
+    // 2. Web Push 公钥 + 订阅/退订
+    const pub = await alice.request('GET', '/api/push/public-key');
+    expect(pub.status).toBe(200);
+    expect(typeof (pub.data as { publicKey: string }).publicKey).toBe('string');
+
+    const subEndpoint = 'https://push.example/device-1';
+    const subRes = await alice.request('POST', '/api/push/subscribe', {
+      endpoint: subEndpoint,
+      keys: {
+        p256dh: Buffer.concat([Buffer.from([0x04]), Buffer.alloc(64, 7)]).toString('base64url'),
+        auth: Buffer.alloc(16, 9).toString('base64url'),
+      },
+    });
+    expect(subRes.status).toBe(200);
+    expect(
+      (await alice.request('DELETE', '/api/push/subscribe', { endpoint: subEndpoint })).status,
+    ).toBe(204);
+
+    // 3. 后台管理员对任意群执行留痕清理历史消息
+    const grp = (
+      await alice.request('POST', '/api/groups', { name: '合规审计群', memberIds: [] })
+    ).data as { group: { id: string } };
+    expect(
+      (
+        await alice.request('POST', `/api/groups/${grp.group.id}/messages`, {
+          senderDeviceId: devA,
+          sessionId: 's',
+          ciphertext: randomKeyB64(32),
+          burn: { mode: 'off' },
+          retention: { mode: 'forever' },
+        })
+      ).status,
+    ).toBe(201);
+
+    const adminClear = await admin.request('POST', `/api/admin/groups/${grp.group.id}/clear-history`, {});
+    expect(adminClear.status).toBe(200);
+    expect(adminClear.data).toMatchObject({ clearedCount: 1, beforeAt: null });
+
+    const msgs = (await alice.request('GET', `/api/groups/${grp.group.id}/messages`)).data as {
+      messages: Array<{ status: string; ciphertext: string | null }>;
+    };
+    expect(msgs.messages).toMatchObject([{ status: 'destroyed', ciphertext: null }]);
+    const evs = (await alice.request('GET', `/api/groups/${grp.group.id}/events`)).data as {
+      events: Array<{ eventType: string }>;
+    };
+    expect(evs.events.map((e) => e.eventType)).toContain('group_history_cleared');
+    expect(aliceId).toBeTruthy();
+    expect(devAdmin).toBeTruthy();
+  });
 });

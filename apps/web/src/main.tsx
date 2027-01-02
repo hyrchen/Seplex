@@ -7,6 +7,7 @@ import { api, prepare, type Session, signOut } from '@/lib/device';
 import { route, explain, userDisplayName } from '@/lib/account';
 import { initTheme, useTheme } from '@/lib/theme';
 import { applyAppearance, readAppearance } from '@/lib/chat-prefs';
+import { registerServiceWorker } from '@/lib/push';
 import { cn } from '@/lib/utils';
 import { Auth } from '@/components/auth';
 import { AdminConsolePage, UserProfilePage } from '@/components/settings';
@@ -20,6 +21,7 @@ import './index.css';
 
 initTheme();
 applyAppearance(readAppearance());
+void registerServiceWorker();
 
 type ActiveView = 'chat' | 'profile' | 'admin';
 

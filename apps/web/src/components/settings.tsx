@@ -45,6 +45,12 @@ import {
   type AccentId,
   type FontSizeId,
 } from '@/lib/chat-prefs';
+import {
+  disableWebPush,
+  enableWebPush,
+  getWebPushSubscribed,
+  isWebPushSupported,
+} from '@/lib/push';
 import { cn } from '@/lib/utils';
 import { Input } from './ui/input';
 import {
@@ -131,7 +137,20 @@ export function UserProfilePage({
   ];
 
   const [devices, setDevices] = useState<Device[]>(),
-    [preference, setPreference] = useState(0);
+    [preference, setPreference] = useState(0),
+    [pushEnabled, setPushEnabled] = useState(false),
+    [pushBusy, setPushBusy] = useState(false);
+  const pushSupported = isWebPushSupported();
+
+  useEffect(() => {
+    let live = true;
+    void getWebPushSubscribed().then((ok) => {
+      if (live) setPushEnabled(ok);
+    });
+    return () => {
+      live = false;
+    };
+  }, []);
   const [error, setError] = useState(''),
     [notice, setNotice] = useState(''),
     [busy, setBusy] = useState(false),
@@ -259,6 +278,27 @@ export function UserProfilePage({
     }
     updateAppearance({ desktopNotify: enabled });
     setNotice(enabled ? '已开启桌面通知' : '已关闭桌面通知');
+  }
+
+  async function toggleWebPush(enabled: boolean) {
+    if (pushBusy) return;
+    setPushBusy(true);
+    setError('');
+    try {
+      if (enabled) {
+        await enableWebPush();
+        setPushEnabled(true);
+        setNotice('已开启后台离线推送（关闭页面后仍可收到提醒）');
+      } else {
+        await disableWebPush();
+        setPushEnabled(false);
+        setNotice('已关闭后台离线推送');
+      }
+    } catch (e) {
+      setError(explain(e));
+    } finally {
+      setPushBusy(false);
+    }
   }
 
   async function change(value: string) {
@@ -523,6 +563,30 @@ export function UserProfilePage({
                     checked={prefs.desktopNotify}
                     onChange={(e) => void toggleDesktopNotify(e.target.checked)}
                     className="h-6 w-11 shrink-0 cursor-pointer appearance-none rounded-full bg-input p-0.5 transition-colors before:block before:size-5 before:rounded-full before:bg-white before:shadow-sm before:transition-transform checked:bg-primary checked:before:translate-x-5"
+                  />
+                </div>
+                <div className="flex items-center justify-between gap-4">
+                  <div className="flex items-start gap-2.5">
+                    <MonitorSmartphone size={16} className="mt-0.5 shrink-0 text-muted-foreground" />
+                    <div>
+                      <Label htmlFor="pref-webpush" className="text-sm font-medium">
+                        后台离线推送（PWA / Web Push）
+                      </Label>
+                      <p className="mt-0.5 text-xs text-muted-foreground">
+                        {pushSupported
+                          ? '关闭网页标签后仍可接收加密消息提醒（推送内容不含任何消息明文）。'
+                          : '需要 HTTPS（或 localhost）且浏览器支持 Service Worker Push。'}
+                      </p>
+                    </div>
+                  </div>
+                  <input
+                    id="pref-webpush"
+                    type="checkbox"
+                    role="switch"
+                    disabled={!pushSupported || pushBusy}
+                    checked={pushEnabled}
+                    onChange={(e) => void toggleWebPush(e.target.checked)}
+                    className="h-6 w-11 shrink-0 cursor-pointer appearance-none rounded-full bg-input p-0.5 transition-colors before:block before:size-5 before:rounded-full before:bg-white before:shadow-sm before:transition-transform checked:bg-primary checked:before:translate-x-5 disabled:cursor-not-allowed disabled:opacity-50"
                   />
                 </div>
                 <div className="flex items-center justify-between gap-4">

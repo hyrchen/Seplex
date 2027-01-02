@@ -4,6 +4,7 @@ import {
   Archive,
   ArchiveRestore,
   ArrowLeft,
+  ArrowRight,
   Bell,
   BellOff,
   Bookmark,
@@ -389,6 +390,10 @@ function Directory({
   const [viewingArchive, setViewingArchive] = useState(false);
   const [folders, setFolders] = useState<ChatFolder[]>([]);
   const [editingFolder, setEditingFolder] = useState<ChatFolder | 'new' | null>(null);
+  const [folderMenu, setFolderMenu] = useState<{ folder: ChatFolder; x: number; y: number } | null>(
+    null,
+  );
+  const [draggingFolderId, setDraggingFolderId] = useState<string | null>(null);
   const [roomMenu, setRoomMenu] = useState<{ room: Entry; x: number; y: number } | null>(null);
 
   function search(value: string) {
@@ -733,8 +738,11 @@ function Directory({
 
   // 关闭右键菜单
   useEffect(() => {
-    if (!roomMenu) return;
-    const close = () => setRoomMenu(null);
+    if (!roomMenu && !folderMenu) return;
+    const close = () => {
+      setRoomMenu(null);
+      setFolderMenu(null);
+    };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') close();
     };
@@ -744,7 +752,7 @@ function Directory({
       window.removeEventListener('click', close);
       window.removeEventListener('keydown', onKey);
     };
-  }, [roomMenu]);
+  }, [roomMenu, folderMenu]);
 
   const nonArchivedItems = items?.filter((i) => !i.archived);
   const directCount = nonArchivedItems?.filter((i) => !i.group).length ?? 0;
@@ -799,6 +807,41 @@ function Directory({
       await api.updateRoomPreference(roomKey(r), { archived: !r.archived });
       hub.notify(r.archived ? '已从归档移回会话列表' : '已归档该会话');
       hub.refresh();
+    } catch (err) {
+      hub.notify(explain(err));
+    }
+  }
+
+  async function persistFolderOrder(nextFolders: ChatFolder[]) {
+    const prev = folders;
+    setFolders(nextFolders);
+    try {
+      const res = await api.reorderFolders(nextFolders.map((f) => f.id));
+      setFolders(res.folders);
+    } catch (err) {
+      setFolders(prev);
+      hub.notify(explain(err));
+    }
+  }
+
+  async function moveFolder(folderId: string, delta: -1 | 1) {
+    setFolderMenu(null);
+    const idx = folders.findIndex((f) => f.id === folderId);
+    const targetIdx = idx + delta;
+    if (idx < 0 || targetIdx < 0 || targetIdx >= folders.length) return;
+    const next = [...folders];
+    const [moved] = next.splice(idx, 1);
+    next.splice(targetIdx, 0, moved!);
+    await persistFolderOrder(next);
+  }
+
+  async function deleteFolderDirect(folder: ChatFolder) {
+    setFolderMenu(null);
+    try {
+      await api.deleteFolder(folder.id);
+      setFolders((prev) => prev.filter((f) => f.id !== folder.id));
+      if (tab === folder.id) setTab('all');
+      hub.notify(`已删除分组「${folder.name}」`);
     } catch (err) {
       hub.notify(explain(err));
     }
@@ -993,7 +1036,38 @@ function Directory({
           {folders.map((folder) => {
             const active = !viewingArchive && tab === folder.id;
             return (
-              <div key={folder.id} className="relative flex shrink-0 items-center">
+              <div
+                key={folder.id}
+                draggable
+                onDragStart={(e) => {
+                  setDraggingFolderId(folder.id);
+                  e.dataTransfer.effectAllowed = 'move';
+                  e.dataTransfer.setData('text/plain', folder.id);
+                }}
+                onDragOver={(e) => {
+                  if (!draggingFolderId || draggingFolderId === folder.id) return;
+                  e.preventDefault();
+                  e.dataTransfer.dropEffect = 'move';
+                }}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  const sourceId = draggingFolderId ?? e.dataTransfer.getData('text/plain');
+                  setDraggingFolderId(null);
+                  if (!sourceId || sourceId === folder.id) return;
+                  const fromIdx = folders.findIndex((f) => f.id === sourceId);
+                  const toIdx = folders.findIndex((f) => f.id === folder.id);
+                  if (fromIdx < 0 || toIdx < 0) return;
+                  const next = [...folders];
+                  const [moved] = next.splice(fromIdx, 1);
+                  next.splice(toIdx, 0, moved!);
+                  void persistFolderOrder(next);
+                }}
+                onDragEnd={() => setDraggingFolderId(null)}
+                className={cn(
+                  'relative flex shrink-0 items-center',
+                  draggingFolderId === folder.id && 'opacity-50',
+                )}
+              >
                 <button
                   role="tab"
                   type="button"
@@ -1003,7 +1077,14 @@ function Directory({
                     setTab(folder.id);
                   }}
                   onDoubleClick={() => setEditingFolder(folder)}
-                  title={`${folder.name}（双击编辑分组）`}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    setRoomMenu(null);
+                    const x = Math.min(e.clientX, window.innerWidth - 180);
+                    const y = Math.min(e.clientY, window.innerHeight - 176);
+                    setFolderMenu({ folder, x: Math.max(8, x), y: Math.max(8, y) });
+                  }}
+                  title={`${folder.name}（右键管理 · 拖拽排序 · 双击编辑）`}
                   className={cn(
                     'relative flex shrink-0 items-center gap-1.5 px-2.5 py-2.5 text-[13px] font-medium transition-colors',
                     active ? 'text-primary' : 'text-muted-foreground hover:text-foreground',
@@ -1511,6 +1592,63 @@ function Directory({
           </button>
         </div>
       )}
+
+      {/* 自定义分组右键菜单 */}
+      {folderMenu && (() => {
+        const idx = folders.findIndex((f) => f.id === folderMenu.folder.id);
+        return (
+          <div
+            role="menu"
+            aria-label="分组操作菜单"
+            style={{ left: folderMenu.x, top: folderMenu.y }}
+            className="tg-animate-menu tg-menu-shadow fixed z-50 w-44 rounded-2xl border border-border/75 bg-popover/96 p-1.5 backdrop-blur-xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <button
+              type="button"
+              role="menuitem"
+              className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-[13.5px] transition-colors hover:bg-muted"
+              onClick={() => {
+                const target = folderMenu.folder;
+                setFolderMenu(null);
+                setEditingFolder(target);
+              }}
+            >
+              <Pencil size={15} />
+              <span>编辑分组</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              disabled={idx <= 0}
+              className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-[13.5px] transition-colors hover:bg-muted disabled:opacity-40"
+              onClick={() => void moveFolder(folderMenu.folder.id, -1)}
+            >
+              <ArrowLeft size={15} />
+              <span>向左移动</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              disabled={idx < 0 || idx >= folders.length - 1}
+              className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-[13.5px] transition-colors hover:bg-muted disabled:opacity-40"
+              onClick={() => void moveFolder(folderMenu.folder.id, 1)}
+            >
+              <ArrowRight size={15} />
+              <span>向右移动</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-[13.5px] text-destructive transition-colors hover:bg-destructive/10"
+              onClick={() => void deleteFolderDirect(folderMenu.folder)}
+            >
+              <Trash2 size={15} />
+              <span>删除分组</span>
+            </button>
+          </div>
+        );
+      })()}
 
       {/* 自定义分组弹窗 */}
       {editingFolder && (
