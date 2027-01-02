@@ -32,12 +32,14 @@ import {
   burnPolicySchema,
   changePasswordRequestSchema,
   claimKeysRequestSchema,
+  cleanupInvitesRequestSchema,
   clearGroupHistoryRequestSchema,
   createDeviceRequestSchema,
   createInviteRequestSchema,
   createMessageRequestSchema,
   editMessageRequestSchema,
   historyQuerySchema,
+  inviteUsagesQuerySchema,
   loginRequestSchema,
   markReadRequestSchema,
   pushSubscriptionRequestSchema,
@@ -62,6 +64,8 @@ import {
   type AdminUserInfo,
   type BurnPolicy,
   type ChatFolder,
+  type InviteInfo,
+  type InviteUsageItem,
   type MemberPermissions,
   type MessageMeta,
   type MessageReactionSummary,
@@ -118,6 +122,21 @@ function sha256Hex(input: string): string {
 
 function randomToken(bytes = 32): string {
   return crypto.randomBytes(bytes).toString('base64url');
+}
+
+// 32 字符无易混字母表（去掉 0/O/1/I），取 byte & 31 无取模偏差，每张卡密 80 bit 熵。
+const INVITE_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+function generateInviteCode(): string {
+  const bytes = crypto.randomBytes(16);
+  const groups: string[] = [];
+  for (let g = 0; g < 4; g += 1) {
+    let part = '';
+    for (let i = 0; i < 4; i += 1) {
+      part += INVITE_CODE_ALPHABET[bytes[g * 4 + i]! & 31];
+    }
+    groups.push(part);
+  }
+  return `SPX-${groups.join('-')}`;
 }
 
 async function hashPassword(password: string): Promise<string> {
@@ -853,25 +872,34 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       const id = crypto.randomUUID();
       const tx = db.transaction(() => {
         const createdAt = toIso(nowMs());
-        // 持有写锁后再检查开关和有效期；重名等插入失败时一并回滚额度。
-        if (body.inviteCode) {
+        const inviteCode = body.inviteCode?.trim();
+        let claimedInviteId: string | null = null;
+        // 持有写锁后再检查开关和有效期；重名等插入失败时一并回滚额度与核销流水。
+        if (inviteCode) {
           const claimed = db
             .prepare(
               `
             UPDATE invites SET used_count = used_count + 1, used_at = ?, used_by = ?
             WHERE code = ? AND revoked_at IS NULL AND expires_at > ? AND used_count < max_uses
+            RETURNING id
           `,
             )
-            .run(createdAt, id, body.inviteCode, createdAt);
-          if (claimed.changes !== 1) {
+            .get(createdAt, id, inviteCode, createdAt) as { id: string } | undefined;
+          if (!claimed) {
             throw new AppError(400, API_ERROR_CODES.INVITE_INVALID, '邀请码无效、已用完或已过期');
           }
+          claimedInviteId = claimed.id;
         } else if (!registrationOpen()) {
           throw new AppError(400, API_ERROR_CODES.INVITE_INVALID, '公开注册已关闭，请填写邀请码');
         }
         db.prepare(
           "INSERT INTO users(id, username, password_hash, role, created_at) VALUES (?, ?, ?, 'user', ?)",
         ).run(id, body.username, passwordHash, createdAt);
+        if (claimedInviteId) {
+          db.prepare(
+            'INSERT INTO invite_usages(id, invite_id, user_id, used_at) VALUES (?, ?, ?, ?)',
+          ).run(crypto.randomUUID(), claimedInviteId, id, createdAt);
+        }
       });
       try {
         tx.immediate();
@@ -897,6 +925,54 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     },
   );
 
+  interface InviteSelectRow {
+    id: string;
+    code: string;
+    note: string | null;
+    expires_at: string;
+    used_at: string | null;
+    used_by: string | null;
+    used_by_username: string | null;
+    max_uses: number;
+    used_count: number;
+    created_at: string;
+    revoked_at: string | null;
+  }
+
+  function mapInviteRow(r: InviteSelectRow): InviteInfo {
+    return {
+      id: r.id,
+      code: r.code,
+      note: r.note,
+      expiresAt: r.expires_at,
+      usedAt: r.used_at,
+      usedBy: r.used_by,
+      usedByUsername: r.used_by_username,
+      maxUses: r.max_uses,
+      usedCount: r.used_count,
+      remainingUses: r.max_uses - r.used_count,
+      createdAt: r.created_at,
+      revokedAt: r.revoked_at,
+    };
+  }
+
+  function getInviteInfo(inviteId: string): InviteInfo | undefined {
+    const row = db
+      .prepare(
+        `
+        SELECT
+          i.id, i.code, i.note, i.expires_at, i.used_at, i.used_by,
+          u.username AS used_by_username,
+          i.created_at, i.revoked_at, i.max_uses, i.used_count
+        FROM invites i
+        LEFT JOIN users u ON u.id = i.used_by
+        WHERE i.id = ?
+      `,
+      )
+      .get(inviteId) as InviteSelectRow | undefined;
+    return row ? mapInviteRow(row) : undefined;
+  }
+
   app.post(
     '/api/invites',
     {
@@ -909,17 +985,45 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       if (!Number.isInteger(expiresIn) || expiresIn <= 0 || expiresIn > INVITE_MAX) {
         throw new AppError(400, API_ERROR_CODES.VALIDATION_ERROR, '邀请有效期超出允许范围');
       }
-      const id = crypto.randomUUID();
-      const code = randomToken(24);
       const createdAt = toIso(nowMs());
       const expiresAt = toIso(nowMs() + expiresIn * 1000);
-      const { maxUses } = body;
-      db.prepare(
-        'INSERT INTO invites(id, code, created_by, expires_at, created_at, max_uses) VALUES (?, ?, ?, ?, ?, ?)',
-      ).run(id, code, admin.id, expiresAt, createdAt, maxUses);
+      const { maxUses, count } = body;
+      const note = body.note ?? null;
+      const insert = db.prepare(
+        'INSERT INTO invites(id, code, note, created_by, expires_at, created_at, max_uses) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      );
+      const created = db.transaction(() => {
+        const list: Array<{
+          id: string;
+          code: string;
+          note: string | null;
+          expiresAt: string;
+          createdAt: string;
+          maxUses: number;
+          usedCount: number;
+          remainingUses: number;
+        }> = [];
+        for (let i = 0; i < count; i += 1) {
+          const id = crypto.randomUUID();
+          const code = generateInviteCode();
+          insert.run(id, code, note, admin.id, expiresAt, createdAt, maxUses);
+          list.push({
+            id,
+            code,
+            note,
+            expiresAt,
+            createdAt,
+            maxUses,
+            usedCount: 0,
+            remainingUses: maxUses,
+          });
+        }
+        return list;
+      }).immediate();
       reply.code(201);
       return {
-        invite: { id, code, expiresAt, createdAt, maxUses, usedCount: 0, remainingUses: maxUses },
+        invite: created[0]!,
+        invites: created,
       };
     },
   );
@@ -928,42 +1032,164 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     requireAdmin(req);
     const rows = db
       .prepare(
-        'SELECT id, code, expires_at, used_at, used_by, created_at, revoked_at, max_uses, used_count FROM invites ORDER BY created_at DESC',
+        `
+        SELECT
+          i.id, i.code, i.note, i.expires_at, i.used_at, i.used_by,
+          u.username AS used_by_username,
+          i.created_at, i.revoked_at, i.max_uses, i.used_count
+        FROM invites i
+        LEFT JOIN users u ON u.id = i.used_by
+        ORDER BY i.created_at DESC, i.rowid DESC
+      `,
       )
-      .all() as Array<{
-      id: string;
-      code: string;
-      expires_at: string;
-      used_at: string | null;
-      used_by: string | null;
-      max_uses: number;
-      used_count: number;
-      created_at: string;
-      revoked_at: string | null;
-    }>;
+      .all() as InviteSelectRow[];
     return {
-      invites: rows.map((r) => ({
-        id: r.id,
-        code: r.code,
-        expiresAt: r.expires_at,
-        usedAt: r.used_at,
-        usedBy: r.used_by,
-        maxUses: r.max_uses,
-        usedCount: r.used_count,
-        remainingUses: r.max_uses - r.used_count,
-        createdAt: r.created_at,
-        revokedAt: r.revoked_at,
-      })),
+      invites: rows.map(mapInviteRow),
     };
   });
 
-  app.delete<{ Params: { id: string } }>('/api/invites/:id', async (req, reply) => {
+  app.post<{ Params: { id: string } }>('/api/invites/:id/revoke', async (req) => {
     requireAdmin(req);
     const inv = db.prepare('SELECT 1 FROM invites WHERE id = ?').get(req.params.id);
     if (!inv) throw new AppError(404, API_ERROR_CODES.NOT_FOUND, '邀请码不存在');
     db.prepare(
       'UPDATE invites SET revoked_at = ? WHERE id = ? AND used_count < max_uses AND revoked_at IS NULL',
     ).run(toIso(nowMs()), req.params.id);
+    const updated = getInviteInfo(req.params.id);
+    if (!updated) throw new AppError(404, API_ERROR_CODES.NOT_FOUND, '邀请码不存在');
+    return { invite: updated };
+  });
+
+  app.post('/api/invites/cleanup', async (req) => {
+    requireAdmin(req);
+    const body = parseBody(cleanupInvitesRequestSchema, req.body ?? {});
+    const result =
+      body.scope === 'revoked'
+        ? db.prepare('DELETE FROM invites WHERE revoked_at IS NOT NULL').run()
+        : db
+            .prepare(
+              'DELETE FROM invites WHERE revoked_at IS NOT NULL OR used_count >= max_uses OR expires_at <= ?',
+            )
+            .run(toIso(nowMs()));
+    return { deletedCount: result.changes };
+  });
+
+  app.get<{ Params: { id: string } }>('/api/invites/:id/usages', async (req) => {
+    requireAdmin(req);
+    const exists = db.prepare('SELECT 1 FROM invites WHERE id = ?').get(req.params.id);
+    if (!exists) throw new AppError(404, API_ERROR_CODES.NOT_FOUND, '邀请码不存在');
+    const query = parseBody(inviteUsagesQuerySchema, req.query ?? {});
+    const search = query.q ? query.q.toLowerCase().replace(/[\\%_]/g, '\\$&') : '';
+    const likePattern = search ? `%${search}%` : '';
+
+    const summary = db
+      .prepare(
+        'SELECT MIN(used_at) AS first_used_at, MAX(used_at) AS last_used_at FROM invite_usages WHERE invite_id = ?',
+      )
+      .get(req.params.id) as { first_used_at: string | null; last_used_at: string | null };
+
+    const whereClause = search
+      ? "WHERE LOWER(COALESCE(username, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(display_name, '')) LIKE ? ESCAPE '\\'"
+      : '';
+    const filterArgs = search ? [likePattern, likePattern] : [];
+
+    const total = db
+      .prepare(
+        `
+        WITH ranked AS (
+          SELECT
+            iu.id,
+            iu.user_id,
+            u.username,
+            u.display_name,
+            iu.used_at,
+            ROW_NUMBER() OVER (ORDER BY iu.used_at ASC, iu.rowid ASC) AS seq
+          FROM invite_usages iu
+          LEFT JOIN users u ON u.id = iu.user_id
+          WHERE iu.invite_id = ?
+        )
+        SELECT COUNT(*) FROM ranked ${whereClause}
+      `,
+      )
+      .pluck()
+      .get(req.params.id, ...filterArgs) as number;
+
+    const rows = db
+      .prepare(
+        `
+        WITH ranked AS (
+          SELECT
+            iu.id,
+            iu.user_id,
+            u.username,
+            u.display_name,
+            iu.used_at,
+            iu.rowid AS sort_rowid,
+            ROW_NUMBER() OVER (ORDER BY iu.used_at ASC, iu.rowid ASC) AS seq
+          FROM invite_usages iu
+          LEFT JOIN users u ON u.id = iu.user_id
+          WHERE iu.invite_id = ?
+        )
+        SELECT id, seq, user_id, username, display_name, used_at
+        FROM ranked
+        ${whereClause}
+        ORDER BY used_at DESC, sort_rowid DESC
+        LIMIT ? OFFSET ?
+      `,
+      )
+      .all(req.params.id, ...filterArgs, query.limit, query.offset) as Array<{
+      id: string;
+      seq: number;
+      user_id: string | null;
+      username: string | null;
+      display_name: string | null;
+      used_at: string;
+    }>;
+
+    const usages: InviteUsageItem[] = rows.map((r) => ({
+      id: r.id,
+      seq: r.seq,
+      userId: r.user_id,
+      username: r.username,
+      displayName: r.display_name,
+      usedAt: r.used_at,
+    }));
+
+    return {
+      inviteId: req.params.id,
+      total,
+      limit: query.limit,
+      offset: query.offset,
+      firstUsedAt: summary.first_used_at,
+      lastUsedAt: summary.last_used_at,
+      usages,
+    };
+  });
+
+  app.delete<{ Params: { id: string } }>('/api/invites/:id', async (req, reply) => {
+    requireAdmin(req);
+    const inv = db
+      .prepare(
+        'SELECT id, expires_at, revoked_at, used_count, max_uses FROM invites WHERE id = ?',
+      )
+      .get(req.params.id) as
+      | {
+          id: string;
+          expires_at: string;
+          revoked_at: string | null;
+          used_count: number;
+          max_uses: number;
+        }
+      | undefined;
+    if (!inv) throw new AppError(404, API_ERROR_CODES.NOT_FOUND, '邀请码不存在');
+    const isInactive =
+      Boolean(inv.revoked_at) ||
+      inv.used_count >= inv.max_uses ||
+      inv.expires_at <= toIso(nowMs());
+    if (!isInactive) {
+      throw new AppError(409, API_ERROR_CODES.INVITE_ACTIVE, '有效中的卡密需先吊销后再删除');
+    }
+    db.prepare('DELETE FROM invites WHERE id = ?').run(req.params.id);
     reply.code(204).send();
   });
 

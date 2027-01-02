@@ -163,7 +163,7 @@ describe('Bootstrap、认证、邀请与安全基线', () => {
         expect.objectContaining({ id: second.id, remainingUses: 1, usedCount: 1 }),
       ]),
     });
-    expect((await client.request('DELETE', `/api/invites/${second.id}`)).status).toBe(204);
+    expect((await client.request('POST', `/api/invites/${second.id}/revoke`)).status).toBe(200);
     expect(await register(second.code, 'five')).toBe(400);
   });
 
@@ -230,8 +230,9 @@ describe('Bootstrap、认证、邀请与安全基线', () => {
     expect((nameTaken.data as { error: { code: string } }).error.code).toBe('USERNAME_TAKEN');
 
     // 吊销
-    const del = await admin.request('DELETE', `/api/invites/${inv3.invite.id}`);
-    expect(del.status).toBe(204);
+    const revoke = await admin.request('POST', `/api/invites/${inv3.invite.id}/revoke`);
+    expect(revoke.status).toBe(200);
+    expect((revoke.data as { invite: { revokedAt: string | null } }).invite.revokedAt).toBeTruthy();
     const list = (await admin.request('GET', '/api/invites')).data as {
       invites: Array<{ id: string; revokedAt: string | null }>;
     };
@@ -242,6 +243,13 @@ describe('Bootstrap、认证、邀请与安全基线', () => {
       inviteCode: inv3.invite.code,
     });
     expect(afterRevoke.status).toBe(400);
+
+    // 吊销后可物理删除
+    expect((await admin.request('DELETE', `/api/invites/${inv3.invite.id}`)).status).toBe(204);
+    const listAfterDel = (await admin.request('GET', '/api/invites')).data as {
+      invites: Array<{ id: string }>;
+    };
+    expect(listAfterDel.invites.find((i) => i.id === inv3.invite.id)).toBeUndefined();
 
     // 过期（注入时钟向后推进）
     let now = Date.now();
@@ -258,6 +266,135 @@ describe('Bootstrap、认证、邀请与安全基线', () => {
       inviteCode: shortInv.invite.code,
     });
     expect(expired.status).toBe(400);
+  });
+
+  it('发卡卡密格式、批量生成、吊销后删除、批量清理与高频核销分页查询', async () => {
+    let now = Date.parse('2027-01-03T00:00:00.000Z');
+    const s = await tracked({ clock: () => now });
+    const { client: admin } = await setupAdmin(s);
+
+    // 1. 批量生成卡密 + 备注 + 参数边界校验
+    expect((await admin.request('POST', '/api/invites', { count: 0 })).status).toBe(400);
+    expect((await admin.request('POST', '/api/invites', { count: 51 })).status).toBe(400);
+    const batchRes = await admin.request('POST', '/api/invites', {
+      count: 3,
+      maxUses: 1,
+      expiresInSeconds: 60,
+      note: '测试发卡批次',
+    });
+    expect(batchRes.status).toBe(201);
+    const batchData = batchRes.data as {
+      invite: { id: string; code: string; note: string | null };
+      invites: Array<{ id: string; code: string; note: string | null }>;
+    };
+    expect(batchData.invites).toHaveLength(3);
+    expect(batchData.invite.id).toBe(batchData.invites[0]!.id);
+    for (const card of batchData.invites) {
+      expect(card.code).toMatch(/^SPX-[A-HJ-NP-Z2-9]{4}(-[A-HJ-NP-Z2-9]{4}){3}$/);
+      expect(card.note).toBe('测试发卡批次');
+    }
+
+    // 2. 有效卡密不能直接删除，必须先吊销再删除
+    const activeCard = batchData.invites[0]!;
+    const delActive = await admin.request('DELETE', `/api/invites/${activeCard.id}`);
+    expect(delActive.status).toBe(409);
+    expect((delActive.data as { error: { code: string } }).error.code).toBe('INVITE_ACTIVE');
+    expect((await admin.request('POST', `/api/invites/${activeCard.id}/revoke`)).status).toBe(200);
+    expect((await admin.request('DELETE', `/api/invites/${activeCard.id}`)).status).toBe(204);
+
+    // 3. 多人核销流水：按时间倒序分页 + 用户名检索 + 删除账号保留审计行
+    const multiRes = await admin.request('POST', '/api/invites', {
+      maxUses: 100,
+      expiresInSeconds: 3600,
+      note: '高频渠道码',
+    });
+    const multi = (multiRes.data as { invite: { id: string; code: string } }).invite;
+    const usernames = ['member_a', 'member_b', 'member_c', 'member_d', 'special_e'];
+    const registeredIds: string[] = [];
+    for (const username of usernames) {
+      now += 60_000;
+      const reg = await createApiClient(s.baseUrl).request('POST', '/api/auth/register', {
+        username,
+        password: BOB.password,
+        inviteCode: multi.code,
+      });
+      expect(reg.status).toBe(201);
+      registeredIds.push((reg.data as { user: { id: string } }).user.id);
+    }
+
+    // 列表返回最新使用者用户名与备注
+    const invList = (await admin.request('GET', '/api/invites')).data as {
+      invites: Array<{ id: string; note: string | null; usedByUsername: string | null; usedCount: number }>;
+    };
+    expect(invList.invites.find((i) => i.id === multi.id)).toMatchObject({
+      note: '高频渠道码',
+      usedCount: 5,
+      usedByUsername: 'special_e',
+    });
+
+    // 分页读取核销明细（倒序 + 原始序号）
+    const page1 = (
+      await admin.request('GET', `/api/invites/${multi.id}/usages?limit=2&offset=0`)
+    ).data as {
+      total: number;
+      firstUsedAt: string;
+      lastUsedAt: string;
+      usages: Array<{ seq: number; username: string | null; usedAt: string }>;
+    };
+    expect(page1.total).toBe(5);
+    expect(page1.firstUsedAt).toBe('2027-01-03T00:01:00.000Z');
+    expect(page1.lastUsedAt).toBe('2027-01-03T00:05:00.000Z');
+    expect(page1.usages.map((u) => [u.seq, u.username])).toEqual([
+      [5, 'special_e'],
+      [4, 'member_d'],
+    ]);
+
+    const page2 = (
+      await admin.request('GET', `/api/invites/${multi.id}/usages?limit=2&offset=2`)
+    ).data as typeof page1;
+    expect(page2.usages.map((u) => [u.seq, u.username])).toEqual([
+      [3, 'member_c'],
+      [2, 'member_b'],
+    ]);
+
+    // 按关键字筛选核销记录仍保留真实序号
+    const filtered = (
+      await admin.request('GET', `/api/invites/${multi.id}/usages?q=special`)
+    ).data as typeof page1;
+    expect(filtered.total).toBe(1);
+    expect(filtered.usages[0]).toMatchObject({ seq: 5, username: 'special_e' });
+
+    // 删除已注册成员后，核销流水仍保留且 user_id/username 置空
+    expect((await admin.request('DELETE', `/api/admin/users/${registeredIds[0]}`)).status).toBe(204);
+    const lastPage = (
+      await admin.request('GET', `/api/invites/${multi.id}/usages?limit=2&offset=4`)
+    ).data as typeof page1;
+    expect(lastPage.usages[0]).toMatchObject({ seq: 1, username: null });
+
+    // 4. 批量清理：仅清理已吊销 vs 清理全部已失效（含过期、已用完、已吊销），不影响有效卡密
+    const card3 = batchData.invites[2]!;
+    // batchData.invites[1] 已自然过期（now 已前进 5 分钟 > 60s），card3 手动吊销
+    expect((await admin.request('POST', `/api/invites/${card3.id}/revoke`)).status).toBe(200);
+    const cleanRevoked = await admin.request('POST', '/api/invites/cleanup', { scope: 'revoked' });
+    expect(cleanRevoked.status).toBe(200);
+    expect(cleanRevoked.data).toEqual({ deletedCount: 1 });
+
+    const cleanInactive = await admin.request('POST', '/api/invites/cleanup', {
+      scope: 'inactive',
+    });
+    expect(cleanInactive.status).toBe(200);
+    expect(cleanInactive.data).toEqual({ deletedCount: 1 });
+
+    // 有效中的 multi 卡密依然保留，已注册用户不受任何卡密删除影响
+    const remaining = (await admin.request('GET', '/api/invites')).data as {
+      invites: Array<{ id: string }>;
+    };
+    expect(remaining.invites.map((i) => i.id)).toEqual([multi.id]);
+    const loginCheck = await createApiClient(s.baseUrl).request('POST', '/api/auth/login', {
+      username: 'special_e',
+      password: BOB.password,
+    });
+    expect(loginCheck.status).toBe(200);
   });
 
   it('登录/me/logout、错误密码 401、缺少 x-seplex-client 403、限流 429、未登录 401', async () => {

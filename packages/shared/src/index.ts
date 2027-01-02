@@ -67,6 +67,7 @@ export const API_ERROR_CODES = {
   VALIDATION_ERROR: 'VALIDATION_ERROR',
   RATE_LIMITED: 'RATE_LIMITED',
   INVITE_INVALID: 'INVITE_INVALID',
+  INVITE_ACTIVE: 'INVITE_ACTIVE',
   INTERNAL_ERROR: 'INTERNAL_ERROR',
   SETUP_COMPLETED: 'SETUP_COMPLETED',
   CSRF_REJECTED: 'CSRF_REJECTED',
@@ -235,6 +236,8 @@ export const registerRequestSchema = usernamePasswordSchema.extend({
 export type RegisterRequest = z.infer<typeof registerRequestSchema>;
 
 export const INVITE_MAX_USES = 1000;
+export const INVITE_MAX_BATCH_COUNT = 50;
+export const INVITE_NOTE_MAX_LENGTH = 80;
 export const createInviteRequestSchema = z.object({
   maxUses: z.number().int().positive().max(INVITE_MAX_USES).default(1),
   expiresInSeconds: z
@@ -243,8 +246,30 @@ export const createInviteRequestSchema = z.object({
     .positive()
     .max(INVITE_MAX_EXPIRES_SECONDS)
     .default(INVITE_DEFAULT_EXPIRES_SECONDS),
+  count: z.number().int().min(1).max(INVITE_MAX_BATCH_COUNT).default(1),
+  note: z
+    .string()
+    .trim()
+    .max(INVITE_NOTE_MAX_LENGTH)
+    .transform((v) => v || null)
+    .nullable()
+    .optional(),
 });
 export type CreateInviteRequest = z.input<typeof createInviteRequestSchema>;
+
+export const inviteUsagesQuerySchema = z.object({
+  limit: z.coerce.number().int().min(1).max(100).default(20),
+  offset: z.coerce.number().int().min(0).max(1_000_000).default(0),
+  q: z.string().trim().max(64).optional(),
+});
+export type InviteUsagesQuery = z.input<typeof inviteUsagesQuerySchema>;
+
+export const CLEANUP_INVITE_SCOPES = ['revoked', 'inactive'] as const;
+export type CleanupInviteScope = (typeof CLEANUP_INVITE_SCOPES)[number];
+export const cleanupInvitesRequestSchema = z.object({
+  scope: z.enum(CLEANUP_INVITE_SCOPES).default('inactive'),
+});
+export type CleanupInvitesRequest = z.input<typeof cleanupInvitesRequestSchema>;
 
 export const oneTimeKeySchema = z.object({
   keyId: z.string().min(1).max(128),
@@ -561,11 +586,32 @@ export interface InviteInfo {
   remainingUses: number;
   id: string;
   code: string;
+  note: string | null;
   expiresAt: string;
   usedAt: string | null;
   usedBy: string | null;
+  usedByUsername: string | null;
   revokedAt: string | null;
   createdAt: string;
+}
+
+export interface InviteUsageItem {
+  id: string;
+  seq: number;
+  userId: string | null;
+  username: string | null;
+  displayName: string | null;
+  usedAt: string;
+}
+
+export interface InviteUsagesResponse {
+  inviteId: string;
+  total: number;
+  limit: number;
+  offset: number;
+  firstUsedAt: string | null;
+  lastUsedAt: string | null;
+  usages: InviteUsageItem[];
 }
 
 export type MessageStatus = 'active' | 'viewed' | 'destroyed' | 'recalled';
@@ -733,9 +779,16 @@ export interface AdminGroupsResponse {
 export type AuthResponse = { user: PublicUser };
 export type UsersResponse = { users: UserWithDevices[] };
 export type InvitesResponse = { invites: InviteInfo[] };
+export type CreatedInviteInfo = Omit<
+  InviteInfo,
+  'usedAt' | 'usedBy' | 'usedByUsername' | 'revokedAt'
+>;
 export type CreateInviteResponse = {
-  invite: Omit<InviteInfo, 'usedAt' | 'usedBy' | 'revokedAt'>;
+  invite: CreatedInviteInfo;
+  invites: CreatedInviteInfo[];
 };
+export type RevokeInviteResponse = { invite: InviteInfo };
+export type CleanupInvitesResponse = { deletedCount: number };
 export type DevicesResponse = { devices: DeviceInfo[] };
 export type CreateDeviceResponse = { device: Omit<DeviceInfo, 'lastSeenAt'> & { userId: string } };
 export type ClaimKeysResponse = {
@@ -985,3 +1038,4 @@ export interface WsEventData {
   'group.session_key': { groupId: string; sessionId: string; senderDeviceId: string };
 }
 export type WsServerFrame = { [K in WsEventName]: { type: K; data: WsEventData[K] } }[WsEventName];
+

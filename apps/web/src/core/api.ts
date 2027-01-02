@@ -7,11 +7,35 @@ const auth = z.object({ user: shared.publicUserSchema });
 const invite = z.object({
   id,
   code: id,
+  note: z.string().nullable(),
   expiresAt: date,
   createdAt: date,
   maxUses: z.number().int().positive(),
   usedCount: z.number().int().nonnegative(),
   remainingUses: z.number().int().nonnegative(),
+});
+const inviteInfo = invite.extend({
+  usedAt: nullable,
+  usedBy: id.nullable(),
+  usedByUsername: z.string().nullable(),
+  revokedAt: nullable,
+});
+const inviteUsageItem = z.object({
+  id,
+  seq: z.number().int().positive(),
+  userId: id.nullable(),
+  username: z.string().nullable(),
+  displayName: z.string().nullable(),
+  usedAt: date,
+});
+const inviteUsages = z.object({
+  inviteId: id,
+  total: z.number().int().nonnegative(),
+  limit: z.number().int().positive(),
+  offset: z.number().int().nonnegative(),
+  firstUsedAt: nullable,
+  lastUsedAt: nullable,
+  usages: inviteUsageItem.array(),
 });
 const adminStorageFile = z.object({
   key: z.enum(['database', 'wal', 'shm']),
@@ -472,18 +496,47 @@ export class ApiClient {
   invites() {
     return this.json(
       z.object({
-        invites: invite
-          .extend({ usedAt: nullable, usedBy: id.nullable(), revokedAt: nullable })
-          .array(),
+        invites: inviteInfo.array(),
       }),
       '/api/invites',
     );
   }
-  createInvite(expiresInSeconds?: number, maxUses?: number) {
-    return this.json(z.object({ invite }), '/api/invites', 'POST', { expiresInSeconds, maxUses });
+  createInvite(body: shared.CreateInviteRequest) {
+    return this.json(
+      z.object({ invite, invites: invite.array() }),
+      '/api/invites',
+      'POST',
+      shared.createInviteRequestSchema.parse(body),
+    );
   }
   revokeInvite(key: string) {
+    return this.json(
+      z.object({ invite: inviteInfo }),
+      '/api/invites/' + segment(key) + '/revoke',
+      'POST',
+    );
+  }
+  deleteInvite(key: string) {
     return this.empty('/api/invites/' + segment(key), 'DELETE');
+  }
+  cleanupInvites(scope: shared.CleanupInviteScope) {
+    return this.json(
+      z.object({ deletedCount: z.number().int().nonnegative() }),
+      '/api/invites/cleanup',
+      'POST',
+      shared.cleanupInvitesRequestSchema.parse({ scope }),
+    );
+  }
+  inviteUsages(key: string, query?: shared.InviteUsagesQuery) {
+    const params = new URLSearchParams();
+    if (query?.limit !== undefined) params.set('limit', String(query.limit));
+    if (query?.offset !== undefined) params.set('offset', String(query.offset));
+    if (query?.q?.trim()) params.set('q', query.q.trim());
+    const qs = params.toString();
+    return this.json(
+      inviteUsages,
+      `/api/invites/${segment(key)}/usages${qs ? `?${qs}` : ''}`,
+    );
   }
   users() {
     return this.json(

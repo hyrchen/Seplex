@@ -30,6 +30,7 @@ const SCHEMA_SQL = `
   CREATE TABLE invites (
     id TEXT PRIMARY KEY,
     code TEXT NOT NULL UNIQUE,
+    note TEXT NULL,
     created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
     expires_at TEXT NOT NULL,
     used_at TEXT,
@@ -39,6 +40,13 @@ const SCHEMA_SQL = `
     max_uses INTEGER NOT NULL DEFAULT 1 CHECK(max_uses > 0),
     used_count INTEGER NOT NULL DEFAULT 0 CHECK(used_count BETWEEN 0 AND max_uses)
   );
+  CREATE TABLE invite_usages (
+    id TEXT PRIMARY KEY,
+    invite_id TEXT NOT NULL REFERENCES invites(id) ON DELETE CASCADE,
+    user_id TEXT NULL REFERENCES users(id) ON DELETE SET NULL,
+    used_at TEXT NOT NULL
+  );
+  CREATE INDEX idx_invite_usages_invite ON invite_usages(invite_id, used_at DESC);
   CREATE TABLE devices (
     id TEXT PRIMARY KEY,
     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -290,10 +298,10 @@ export function openDatabase(dataDir: string): Db {
   fs.mkdirSync(path.join(dataDir, 'avatars'), { recursive: true, mode: 0o700 });
   const db = new Database(path.join(dataDir, 'seplex.db'));
   try {
-    // 空库原子建表；已有 v1 库按版本顺序平滑补齐新列，未标记的旧库一律拒绝。
+    // 空库原子建表；已有旧版库按版本顺序平滑升级，未标记的旧库一律拒绝。
     db.transaction(() => {
-      const version = db.pragma('user_version', { simple: true });
-      if (version === 2) return;
+      let version = Number(db.pragma('user_version', { simple: true }));
+      if (version === 3) return;
       if (version === 1) {
         const cols = new Set(
           (db.prepare('PRAGMA table_info(groups)').all() as Array<{ name: string }>).map(
@@ -310,13 +318,55 @@ export function openDatabase(dataDir: string): Db {
         addColumn('allow_member_edit_name', 'INTEGER NOT NULL DEFAULT 0');
         addColumn('allow_member_edit_description', 'INTEGER NOT NULL DEFAULT 0');
         db.pragma('user_version = 2');
+        version = 2;
+      }
+      if (version === 2) {
+        const hasInvites = Boolean(
+          db
+            .prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'invites'")
+            .get(),
+        );
+        if (hasInvites) {
+          const inviteCols = new Set(
+            (db.prepare('PRAGMA table_info(invites)').all() as Array<{ name: string }>).map(
+              (c) => c.name,
+            ),
+          );
+          if (!inviteCols.has('note')) {
+            db.exec('ALTER TABLE invites ADD COLUMN note TEXT NULL');
+          }
+          db.exec(`
+            CREATE TABLE IF NOT EXISTS invite_usages (
+              id TEXT PRIMARY KEY,
+              invite_id TEXT NOT NULL REFERENCES invites(id) ON DELETE CASCADE,
+              user_id TEXT NULL REFERENCES users(id) ON DELETE SET NULL,
+              used_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_invite_usages_invite
+              ON invite_usages(invite_id, used_at DESC);
+          `);
+          // 将历史库中 invites.used_at 回填至核销流水表，避免升级后已有单次核销记录丢失。
+          db.exec(`
+            INSERT INTO invite_usages(id, invite_id, user_id, used_at)
+            SELECT
+              lower(hex(randomblob(16))),
+              i.id,
+              CASE WHEN u.id IS NOT NULL THEN i.used_by ELSE NULL END,
+              i.used_at
+            FROM invites i
+            LEFT JOIN users u ON u.id = i.used_by
+            WHERE i.used_at IS NOT NULL
+              AND NOT EXISTS (SELECT 1 FROM invite_usages iu WHERE iu.invite_id = i.id);
+          `);
+        }
+        db.pragma('user_version = 3');
         return;
       }
       if (version !== 0 || db.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get()) {
         throw new Error('不支持此数据库格式，请备份后使用空数据目录部署');
       }
       db.exec(SCHEMA_SQL);
-      db.pragma('user_version = 2');
+      db.pragma('user_version = 3');
     }).immediate();
     db.pragma('journal_mode = WAL');
     db.pragma('foreign_keys = ON');
