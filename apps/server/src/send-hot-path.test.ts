@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { openDatabase, type Db } from './db.js';
-import { createApiClient, startTestServer, type TestServer } from './test-helpers.js';
+import { directMessage, envelope, groupMessage, setupAdmin, startTestServer, type TestServer } from './test-helpers.js';
 
 let server: TestServer;
 let db: Db;
@@ -13,11 +13,8 @@ const iso = (ms: number) => new Date(ms).toISOString();
 beforeEach(async () => {
   server = await startTestServer({ enableSweep: false, clock: () => now });
   db = openDatabase(server.dataDir);
-  const client = createApiClient(server.baseUrl);
-  const setup = await client.request('POST', '/api/setup/admin', {
-    username: 'alice', password: 'password1234',
-  });
-  userId = (setup.data as { user: { id: string } }).user.id;
+  const { client, adminId } = await setupAdmin(server);
+  userId = adminId;
   const group = await client.request('POST', '/api/groups', { name: '测试' });
   groupId = (group.data as { group: { id: string } }).group.id;
   headers = { cookie: client.cookie!, 'x-seplex-client': 'web', 'x-seplex-device-id': 'phone' };
@@ -55,8 +52,7 @@ function send(group: boolean, extra = {}) {
     method: 'POST', headers,
     url: group ? `/api/groups/${groupId}/messages` : '/api/messages',
     payload: {
-      senderDeviceId: 'phone', burn: { mode: 'off' }, retention: { mode: 'forever' },
-      ...(group ? { sessionId: 'session', ciphertext: 'c2VjcmV0' } : { toUserId: userId, envelopes: [] }),
+      ...(group ? groupMessage('phone') : directMessage('phone', userId, [envelope('pc')])),
       ...extra,
     },
   });

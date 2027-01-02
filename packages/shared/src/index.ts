@@ -284,8 +284,7 @@ export const messageEnvelopeInputSchema = z.object({
 export type MessageEnvelopeInput = z.infer<typeof messageEnvelopeInputSchema>;
 
 export const createMessageRequestSchema = z.object({
-  clientMessageId: z.uuid().optional(),
-  validateDevices: z.boolean().optional(),
+  clientMessageId: z.uuid(),
   toUserId: z.string().min(1),
   senderDeviceId: z.string().min(1),
   burn: burnPolicySchema,
@@ -487,7 +486,7 @@ export const postGroupSessionKeysRequestSchema = z.object({
 export type PostGroupSessionKeysRequest = z.infer<typeof postGroupSessionKeysRequestSchema>;
 
 export const createGroupMessageRequestSchema = z.object({
-  clientMessageId: z.uuid().optional(),
+  clientMessageId: z.uuid(),
   senderDeviceId: z.string().min(1),
   sessionId: z.string().min(1).max(512),
   ciphertext: base64CiphertextSchema,

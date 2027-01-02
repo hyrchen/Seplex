@@ -1,14 +1,13 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 
-// 以现有消息主键持久去重。UUIDv8 与旧客户端随机生成的 v4 分隔，作用域来自服务端认证信息。
+// 使用服务端认证信息限定幂等键的作用域，以 UUIDv8 消息主键持久去重。
 export function messageIdForSend(
   kind: 'direct' | 'group',
   userId: string,
   deviceId: string,
   targetId: string,
-  clientMessageId?: string,
+  clientMessageId: string,
 ): string {
-  if (!clientMessageId) return randomUUID();
   const scope = [kind, userId, deviceId, targetId, clientMessageId.toLowerCase()];
   const bytes = createHash('sha256').update(JSON.stringify(scope)).digest();
   bytes[6] = (bytes.readUInt8(6) & 0x0f) | 0x80;

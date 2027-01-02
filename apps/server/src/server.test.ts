@@ -4,11 +4,12 @@ import path from 'node:path';
 import Database from 'better-sqlite3';
 import WebSocket from 'ws';
 import { afterAll, describe, expect, it } from 'vitest';
-import { randomKeyB64, createApiClient, startTestServer, type TestServer } from './test-helpers.js';
+import {
+  ADMIN, BOB, addDevice, createApiClient, directMessage, envelope, groupMessage,
+  makeUser, randomKeyB64, setupAdmin, startTestServer, type TestServer,
+} from './test-helpers.js';
 
-const ADMIN = { username: 'admin_user', password: 'AdminPass1234!' };
 const ALICE = { username: 'alice_01', password: 'AlicePass1234!' };
-const BOB = { username: 'bob_0001', password: 'BobPass12345!' };
 
 const openServers: TestServer[] = [];
 async function tracked(opts: Parameters<typeof startTestServer>[0] = {}) {
@@ -20,42 +21,6 @@ async function tracked(opts: Parameters<typeof startTestServer>[0] = {}) {
 afterAll(async () => {
   for (const s of openServers.splice(0).reverse()) await s.close();
 });
-
-async function setupAdmin(s: TestServer) {
-  const client = createApiClient(s.baseUrl);
-  const res = await client.request('POST', '/api/setup/admin', ADMIN);
-  expect(res.status).toBe(201);
-  return { client, adminId: (res.data as { user: { id: string } }).user.id };
-}
-
-async function makeUser(
-  s: TestServer,
-  adminClient: ReturnType<typeof createApiClient>,
-  creds: typeof ALICE,
-) {
-  const inv = await adminClient.request('POST', '/api/invites', {});
-  expect(inv.status).toBe(201);
-  const inviteCode = (inv.data as { invite: { code: string } }).invite.code;
-  const client = createApiClient(s.baseUrl);
-  const reg = await client.request('POST', '/api/auth/register', { ...creds, inviteCode });
-  expect(reg.status).toBe(201);
-  return { client, userId: (reg.data as { user: { id: string } }).user.id, inviteCode };
-}
-
-async function addDevice(client: ReturnType<typeof createApiClient>, name: string, offset = 1) {
-  const res = await client.request('POST', '/api/devices', {
-    name,
-    identityKey: randomKeyB64(offset),
-    oneTimeKeys: [
-      { keyId: 'k1', key: randomKeyB64(offset + 1) },
-      { keyId: 'k2', key: randomKeyB64(offset + 2) },
-    ],
-  });
-  expect(res.status).toBe(201);
-  const id = (res.data as { device: { id: string } }).device.id;
-  client.deviceId = id;
-  return id;
-}
 
 function connectWs(wsUrl: string, cookie?: string, extraPath = ''): Promise<WebSocket> {
   return new Promise((resolve, reject) => {
@@ -424,7 +389,6 @@ describe('消息、阅后即焚、过期清扫与附件', () => {
     const { client: bob, userId: bobId } = await makeUser(s, admin, BOB);
     const devA = await addDevice(alice, 'alice-dev', 10);
     const devB = await addDevice(bob, 'bob-dev', 20);
-    const devB2 = await addDevice(bob, 'bob-dev2', 40);
 
     // 第三方 Carol 不可读消息与附件
     const { client: carol } = await makeUser(s, admin, {
@@ -434,26 +398,12 @@ describe('消息、阅后即焚、过期清扫与附件', () => {
     const devC = await addDevice(carol, 'carol-dev', 60);
 
     const cipherText = Buffer.from('super-secret-ciphertext-001').toString('base64');
-    const invalidHeader = await alice.request(
-      'POST',
-      '/api/messages',
-      {
-        toUserId: bobId,
-        senderDeviceId: devA,
-        burn: { mode: 'off' },
-        retention: { mode: 'forever' },
-        envelopes: [{ recipientDeviceId: devB, olmType: 0, ciphertext: cipherText }],
-      },
-      { 'x-seplex-device-id': '' },
-    );
-    expect(invalidHeader.status).toBe(403);
-    const msgRes = await alice.request('POST', '/api/messages', {
-      toUserId: bobId,
-      senderDeviceId: devA,
-      burn: { mode: 'off' },
-      retention: { mode: 'forever' },
-      envelopes: [{ recipientDeviceId: devB, olmType: 0, ciphertext: cipherText }],
+    const body = directMessage(devA, bobId, [envelope(devB, cipherText)]);
+    const invalidHeader = await alice.request('POST', '/api/messages', body, {
+      'x-seplex-device-id': '',
     });
+    expect(invalidHeader.status).toBe(403);
+    const msgRes = await alice.request('POST', '/api/messages', body);
     expect(msgRes.status).toBe(201);
     const msgId = (msgRes.data as { message: { id: string } }).message.id;
 
@@ -472,24 +422,10 @@ describe('消息、阅后即焚、过期清扫与附件', () => {
     expect(bItem?.recipientId).toBe(bobId);
     expect(bItem?.envelope).toBeTruthy();
 
-    bob.deviceId = devB2;
-    const bobHist2 = await bob.request('GET', `/api/conversations/${aliceId}/messages`);
-    expect(
-      (bobHist2.data as { messages: Array<{ id: string; envelope: unknown }> }).messages.find(
-        (m) => m.id === msgId,
-      )?.envelope,
-    ).toBeNull();
-    bob.deviceId = devB;
-
     const aliceHist = await alice.request('GET', `/api/conversations/${bobId}/messages`);
-    expect(
-      (
-        aliceHist.data as { messages: Array<{ envelope: unknown; direction: string }> }
-      ).messages.find((m) => m.id === msgId)?.envelope,
-    ).toBeNull();
-    expect(
-      (aliceHist.data as { messages: Array<{ direction: string }> }).messages[0]?.direction,
-    ).toBe('out');
+    expect(aliceHist.data).toMatchObject({
+      messages: [{ id: msgId, direction: 'out', envelope: null }],
+    });
 
     // Carol 无法看到 alice/bob 会话内容
     const carolHist = await carol.request('GET', `/api/conversations/${aliceId}/messages`);
@@ -524,11 +460,8 @@ describe('消息、阅后即焚、过期清扫与附件', () => {
 
     const burnCipher = Buffer.from('burn-cipher-secret-xyz').toString('base64');
     const burnRes = await alice.request('POST', '/api/messages', {
-      toUserId: bobId,
-      senderDeviceId: devA,
+      ...directMessage(devA, bobId, [envelope(devB, burnCipher, 1)]),
       burn: { mode: 'view_once' },
-      retention: { mode: 'forever' },
-      envelopes: [{ recipientDeviceId: devB, olmType: 1, ciphertext: burnCipher }],
       attachmentIds: [attId],
     });
     expect(burnRes.status).toBe(201);
@@ -543,6 +476,16 @@ describe('消息、阅后即焚、过期清扫与附件', () => {
     // 参与者现在可读附件；第三方仍 404
     expect((await bob.request('GET', `/api/attachments/${attId}`)).status).toBe(200);
     expect((await carol.request('GET', `/api/attachments/${attId}`)).status).toBe(404);
+
+    // 两次发送后才加入的新设备没有历史信封，也不能操作旧的阅后即焚消息。
+    const devB2 = await addDevice(bob, 'bob-dev2', 40);
+    const bobHist2 = await bob.request('GET', `/api/conversations/${aliceId}/messages`);
+    expect(
+      (bobHist2.data as { messages: Array<{ id: string; envelope: unknown }> }).messages.find(
+        (m) => m.id === msgId,
+      )?.envelope,
+    ).toBeNull();
+    bob.deviceId = devB;
 
     // reveal：首次写入 revealedAt，重取保持首次值；非收件设备 403/404
     expect(
@@ -595,11 +538,7 @@ describe('消息、阅后即焚、过期清扫与附件', () => {
     ).data as { id: string };
     const m2 = (
       await alice.request('POST', '/api/messages', {
-        toUserId: bobId,
-        senderDeviceId: devA,
-        burn: { mode: 'off' },
-        retention: { mode: 'forever' },
-        envelopes: [{ recipientDeviceId: devB, olmType: 0, ciphertext: cipherText }],
+        ...directMessage(devA, bobId, [envelope(devB, cipherText), envelope(devB2)]),
         attachmentIds: [up2.id],
       })
     ).data as { message: { id: string } };
@@ -638,12 +577,9 @@ describe('消息、阅后即焚、过期清扫与附件', () => {
       orphan = await upload();
     const socket = await connectWs(s.wsUrl, alice.cookie);
     const sent = await admin.request('POST', '/api/messages', {
-      senderDeviceId,
-      toUserId: userId,
-      burn: { mode: 'off' },
+      ...directMessage(senderDeviceId, userId, [envelope(recipientDeviceId)]),
       retention: { mode: 'duration', seconds: 1 },
       attachmentIds: [bound.id],
-      envelopes: [{ recipientDeviceId, olmType: 0, ciphertext: randomKeyB64() }],
     });
     expect(sent.status).toBe(201);
     const expired = waitForEvent(socket, 'message.expired');
@@ -688,11 +624,9 @@ describe('消息、阅后即焚、过期清扫与附件', () => {
 
     const r1 = (
       await alice.request('POST', '/api/messages', {
-        toUserId: bobId,
-        senderDeviceId: devA,
+        ...directMessage(devA, bobId, [envelope(devB)]),
         burn: { mode: 'seconds', seconds: 10 },
         retention: { mode: 'duration', seconds: 3600 },
-        envelopes: [{ recipientDeviceId: devB, olmType: 0, ciphertext: randomKeyB64(5) }],
       })
     ).data as { message: { id: string } };
 
@@ -705,11 +639,8 @@ describe('消息、阅后即焚、过期清扫与附件', () => {
     const r2 = (
       await alice.request('POST', '/api/messages', {
         attachmentIds: [blob.id],
-        toUserId: bobId,
-        senderDeviceId: devA,
+        ...directMessage(devA, bobId, [envelope(devB)]),
         burn: { mode: 'view_once' },
-        retention: { mode: 'forever' },
-        envelopes: [{ recipientDeviceId: devB, olmType: 0, ciphertext: randomKeyB64(6) }],
       })
     ).data as { message: { id: string } };
     expect((await bob.request('POST', `/api/messages/${r2.message.id}/reveal`)).status).toBe(200);
@@ -748,23 +679,14 @@ describe('消息、阅后即焚、过期清扫与附件', () => {
 
     const wsAlice = await connectWs(s.wsUrl, alice.cookie, `?deviceId=${devA}`);
     const sent = (
-      await alice.request('POST', '/api/messages', {
-        toUserId: bobId,
-        senderDeviceId: devA,
-        burn: { mode: 'off' },
-        retention: { mode: 'forever' },
-        envelopes: [{ recipientDeviceId: devB, olmType: 0, ciphertext: randomKeyB64(7) }],
-      })
+      await alice.request('POST', '/api/messages', directMessage(devA, bobId, [envelope(devB)]))
     ).data as { message: { id: string; readCount: number } };
     expect(sent.message.readCount).toBe(1);
 
     const burnSent = (
       await alice.request('POST', '/api/messages', {
-        toUserId: bobId,
-        senderDeviceId: devA,
+        ...directMessage(devA, bobId, [envelope(devB)]),
         burn: { mode: 'view_once' },
-        retention: { mode: 'forever' },
-        envelopes: [{ recipientDeviceId: devB, olmType: 0, ciphertext: randomKeyB64(8) }],
       })
     ).data as { message: { id: string; readCount: number } };
 
@@ -818,19 +740,8 @@ describe('WebSocket、权限、日志脱敏与持久化', () => {
     const keyChanged = waitForEvent(wsAdmin, 'device.key_changed');
 
     // 发送消息触发 message.new（不含密文）
-    await alice.request('POST', '/api/messages', {
-      toUserId: adminId,
-      senderDeviceId: devA,
-      burn: { mode: 'off' },
-      retention: { mode: 'forever' },
-      envelopes: [
-        {
-          recipientDeviceId: devB,
-          olmType: 0,
-          ciphertext: Buffer.from('ws-cipher-payload').toString('base64'),
-        },
-      ],
-    });
+    const cipher = Buffer.from('ws-cipher-payload').toString('base64');
+    await alice.request('POST', '/api/messages', directMessage(devA, adminId, [envelope(devB, cipher)]));
     const nData = await newMsg;
     expect(nData.recipientId).toBe(adminId);
     expect(JSON.stringify(nData)).not.toContain('ws-cipher-payload');
@@ -885,19 +796,8 @@ describe('WebSocket、权限、日志脱敏与持久化', () => {
     const { client: bob, userId: bobId } = await makeUser(s1, admin, BOB);
     const devA = await addDevice(alice, 'dev-a', 12);
     const devB = await addDevice(bob, 'dev-b', 24);
-    const sent = await alice.request('POST', '/api/messages', {
-      toUserId: bobId,
-      senderDeviceId: devA,
-      burn: { mode: 'off' },
-      retention: { mode: 'forever' },
-      envelopes: [
-        {
-          recipientDeviceId: devB,
-          olmType: 0,
-          ciphertext: Buffer.from('persist-cipher').toString('base64'),
-        },
-      ],
-    });
+    const cipher = Buffer.from('persist-cipher').toString('base64');
+    const sent = await alice.request('POST', '/api/messages', directMessage(devA, bobId, [envelope(devB, cipher)]));
     expect(sent.status).toBe(201);
     await s1.app.close();
 
@@ -933,13 +833,7 @@ describe('WebSocket、权限、日志脱敏与持久化', () => {
     });
 
     // 2. 收藏夹（单设备给自己发消息，允许 envelopes 为空）
-    const savedMsg = await alice.request('POST', '/api/messages', {
-      toUserId: aliceId,
-      senderDeviceId: devA,
-      burn: { mode: 'off' },
-      retention: { mode: 'forever' },
-      envelopes: [],
-    });
+    const savedMsg = await alice.request('POST', '/api/messages', directMessage(devA, aliceId, []));
     expect(savedMsg.status).toBe(201);
 
     // 3. 在线状态列表
@@ -950,13 +844,7 @@ describe('WebSocket、权限、日志脱敏与持久化', () => {
 
     // 4. 发送私聊 -> 对方会话列表显示 unreadCount=1 -> 置顶/免打扰/手动未读 -> 置顶消息
     const dm = (
-      await alice.request('POST', '/api/messages', {
-        toUserId: bobId,
-        senderDeviceId: devA,
-        burn: { mode: 'off' },
-        retention: { mode: 'forever' },
-        envelopes: [{ recipientDeviceId: devB, olmType: 0, ciphertext: randomKeyB64(15) }],
-      })
+      await alice.request('POST', '/api/messages', directMessage(devA, bobId, [envelope(devB)]))
     ).data as { message: { id: string } };
 
     const convBefore = (await bob.request('GET', '/api/conversations')).data as {
@@ -1048,16 +936,9 @@ describe('WebSocket、权限、日志脱敏与持久化', () => {
     const cipherB = randomKeyB64(31);
     const cipherA2 = randomKeyB64(32);
     const aliceDev1Client = createApiClient(s.baseUrl, alice.cookie, devA1);
-    const sent = await aliceDev1Client.request('POST', '/api/messages', {
-      toUserId: bobId,
-      senderDeviceId: devA1,
-      burn: { mode: 'off' },
-      retention: { mode: 'forever' },
-      envelopes: [
-        { recipientDeviceId: devB, olmType: 0, ciphertext: cipherB },
-        { recipientDeviceId: devA2, olmType: 0, ciphertext: cipherA2 },
-      ],
-    });
+    const sent = await aliceDev1Client.request('POST', '/api/messages',
+      directMessage(devA1, bobId, [envelope(devB, cipherB), envelope(devA2, cipherA2)]),
+    );
     expect(sent.status).toBe(201);
     const msgId = (sent.data as { message: { id: string } }).message.id;
 
@@ -1177,12 +1058,8 @@ describe('WebSocket、权限、日志脱敏与持久化', () => {
     expect(
       (
         await aliceDev1.request('POST', '/api/messages', {
-          toUserId: bobId,
-          senderDeviceId: devA1,
-          burn: { mode: 'off' },
-          retention: { mode: 'forever' },
+          ...directMessage(devA1, bobId, [envelope(devB), envelope(devA2)]),
           silent: true,
-          envelopes: [{ recipientDeviceId: devB, olmType: 0, ciphertext: randomKeyB64(24) }],
         })
       ).status,
     ).toBe(201);
@@ -1265,13 +1142,7 @@ describe('WebSocket、权限、日志脱敏与持久化', () => {
     ).data as { group: { id: string } };
     expect(
       (
-        await alice.request('POST', `/api/groups/${grp.group.id}/messages`, {
-          senderDeviceId: devA,
-          sessionId: 's',
-          ciphertext: randomKeyB64(32),
-          burn: { mode: 'off' },
-          retention: { mode: 'forever' },
-        })
+        await alice.request('POST', `/api/groups/${grp.group.id}/messages`, groupMessage(devA))
       ).status,
     ).toBe(201);
 

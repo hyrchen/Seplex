@@ -1,12 +1,10 @@
 import { expect, it, vi } from 'vitest';
-import type { CreateDeviceRequest, GroupDetail, GroupMessageListItem } from '@seplex/shared';
+import type { GroupDetail, GroupMessageListItem } from '@seplex/shared';
 import { ApiClient, parseWsEvent } from './api.js';
-import { openMessaging } from './messaging.js';
-import type { LocalDevice, Storage } from './storage.js';
-import { Megolm, type Inbound, type Outbound } from './megolm.js';
+import { deviceNetwork, messageMeta, now, uuid } from './messaging.fixture.js';
+import { Megolm } from './megolm.js';
 import { needsRotation } from './group.js';
 
-const now = new Date().toISOString();
 const group: GroupDetail = {
   id: 'g',
   name: '群',
@@ -73,27 +71,15 @@ it('成员变更、百条、七天轮换', () => {
     expect(needsRotation({ ...state, ...change })).toBe(true);
 });
 
-async function room() {
-  const devices = new Map<string, CreateDeviceRequest>();
+function room() {
+  const { connect, devices } = deviceNetwork();
   const keys = new Map<string, Awaited<ReturnType<ApiClient['groupSessionKeys']>>['sessionKeys']>();
   const messages: GroupMessageListItem[] = [];
   const detail = { ...group, members: [...group.members] };
   async function join(id: string) {
-    const api = new ApiClient();
-    vi.spyOn(api, 'createDevice').mockImplementation(async (d) => {
-      devices.set(id, d);
-      detail.members.push(member(id, d.identityKey));
-      return { device: { id, userId: id, name: id, identityKey: d.identityKey, createdAt: now } };
-    });
-    vi.spyOn(api, 'claim').mockImplementation(async (q) => ({
-      devices: q.deviceIds.map((k) => ({
-        id: k,
-        userId: q.userId,
-        identityKey: devices.get(k)!.identityKey,
-        oneTimeKey: devices.get(k)!.oneTimeKeys.shift()!,
-      })),
-    }));
-    vi.spyOn(api, 'replenish').mockResolvedValue({ count: 1 });
+    const client = await connect(id);
+    const { api, chat } = client;
+    detail.members.push(member(id, devices.get(id)!.identityKey));
     vi.spyOn(api, 'group').mockImplementation(async () => ({ group: structuredClone(detail) }));
     vi.spyOn(api, 'postGroupSessionKeys').mockImplementation(async (_, body) => {
       for (const { recipientDeviceId, ...env } of body.envelopes) {
@@ -115,105 +101,44 @@ async function room() {
       sessionKeys: keys.get(id) ?? [],
     }));
     vi.spyOn(api, 'sendGroupMessage').mockImplementation(async (groupId, body) => {
-      const message: GroupMessageListItem = {
-        ...body,
-        id: crypto.randomUUID(),
-        groupId,
-        senderId: id,
-        replyToId: body.replyToId ?? null,
-        replyCount: 0,
-        status: 'active',
-        createdAt: now,
-        editedAt: null,
-        editCount: 0,
-        expiresAt: null,
-        revealedAt: null,
-        recalledAt: null,
-        destroyedAt: null,
-        hasAttachments: !!body.attachmentIds?.length,
-        readCount: 1,
-        reactions: [],
-      };
+      const message = { ...body, ...messageMeta(id, body), groupId };
       messages.push(message);
       return { message };
     });
-    vi.spyOn(api, 'prepareGroupMessage').mockImplementation(async (_, mid) => {
+    const view = (mid: string) => {
       const m = messages.find((m) => m.id === mid)!;
       return {
-        ciphertext: m.ciphertext!,
-        sessionId: m.sessionId,
-        burn: m.burn,
-        revealedAt: m.revealedAt,
-        destroyAt: null,
+        ciphertext: m.ciphertext!, sessionId: m.sessionId, burn: m.burn,
+        revealedAt: m.revealedAt, destroyAt: null,
       };
-    });
-    vi.spyOn(api, 'revealGroupMessage').mockImplementation(async (_, mid) => {
-      const m = messages.find((m) => m.id === mid)!;
-      return {
-        ciphertext: m.ciphertext!,
-        sessionId: m.sessionId,
-        burn: m.burn,
-        revealedAt: new Date().toISOString(),
-        destroyAt: null,
-      };
-    });
-    const incoming = new Map<string, Inbound>();
-    let outbound: Outbound | undefined;
-    const db = {
-      cleanup: vi.fn(),
-      load: vi.fn(),
-      close: vi.fn(),
-      preference: vi.fn(),
-      save: vi.fn(
-        async (
-          _: LocalDevice,
-          _cache: unknown,
-          update?: { inbound?: Inbound; outbound?: Outbound },
-        ) => {
-          if (update?.inbound)
-            incoming.set(update.inbound.sessionId, structuredClone(update.inbound));
-          if (update?.outbound) outbound = structuredClone(update.outbound);
-        },
-      ),
-      getInbound: async (_: string, _sender: string, sid: string) =>
-        structuredClone(incoming.get(sid)),
-      getOutbound: async () => structuredClone(outbound),
     };
-    const error = vi.fn(),
-      remove = vi.fn();
-    const chat = await openMessaging(
-      api,
-      { id, username: id, displayName: null, bio: null, role: 'user', avatarId: null },
-      id,
-      remove,
-      error,
-      db as unknown as Storage,
-    );
-    const send = async (text: string) => {
+    vi.spyOn(api, 'prepareGroupMessage').mockImplementation(async (_, mid) => view(mid));
+    vi.spyOn(api, 'revealGroupMessage').mockImplementation(async (_, mid) => ({ ...view(mid), revealedAt: now }));
+    const send = async (text: string, clientMessageId?: string) => {
       await chat.groups.sendGroupMessage({
         groupId: 'g',
         senderDeviceId: id,
-        payload: { type: 'text', text },
+        payload: { type: 'text', text }, clientMessageId,
       });
       return messages.at(-1)!;
     };
-    return { chat, send, api, db, error, remove, ...chat.groups };
+    return { ...client, send, ...chat.groups };
   }
   return { join, detail, keys, messages };
 }
-it('群聊转发客户端消息 ID', async () => {
-  const { join } = await room();
-  const a = await join('a');
-  const clientMessageId = crypto.randomUUID();
-  await a.sendGroupMessage({
-    groupId: 'g', senderDeviceId: 'a', payload: { type: 'text', text: '消息' }, clientMessageId,
-  });
-  expect(a.api.sendGroupMessage).toHaveBeenCalledWith('g', expect.objectContaining({ clientMessageId }));
-  await a.chat.dispose();
+it('群聊透传指定 ID，未指定时逐条生成 UUID', async () => {
+  const a = await room().join('a');
+  const id = crypto.randomUUID();
+  await a.send('指定', id);
+  await a.send('自动');
+  await a.send('自动');
+  const ids = vi.mocked(a.api.sendGroupMessage).mock.calls.map(([, body]) => body.clientMessageId);
+  expect(ids).toEqual([id, expect.stringMatching(uuid), expect.stringMatching(uuid)]);
+  expect(new Set(ids).size).toBe(3);
 });
 
 it('三端真实 Olm 分发、多发送方、加入与移除后拒绝跨会话解密', async () => {
-  const { join, detail, keys } = await room();
+  const { join, detail, keys } = room();
   const a = await join('a'),
     b = await join('b'),
     c = await join('c');
@@ -254,10 +179,9 @@ it('三端真实 Olm 分发、多发送方、加入与移除后拒绝跨会话�
     expect(await d.decryptGroupMessage(next)).toMatchObject({ text: '移除后' });
   }
   expect(keys.get('b')).toHaveLength(count);
-  for (const client of [a, b, c, d]) await client.chat.dispose();
 });
 it('视频与缩略图只暴露绑定 ID，改写策略不可解密，历史可重读', async () => {
-  const { join, messages } = await room();
+  const { join, messages } = room();
   const a = await join('a'),
     b = await join('b');
   const ref = {
@@ -287,8 +211,6 @@ it('视频与缩略图只暴露绑定 ID，改写策略不可解密，历史可�
   ).rejects.toMatchObject({ code: 'INVALID_PAYLOAD' });
   expect(await b.decryptGroupMessage(item)).toEqual(payload);
   expect(await b.decryptGroupMessage(item)).toEqual(payload);
-  await a.chat.dispose();
-  await b.chat.dispose();
 });
 it('群密钥 REST 路径、请求头和请求体', async () => {
   const request = vi
@@ -313,7 +235,7 @@ it('群密钥 REST 路径、请求头和请求体', async () => {
   expect(request.mock.calls[1]![1]?.method).toBe('GET');
 });
 it('群策略、阅后即焚显式查看、事件清理且不持久化明文', async () => {
-  const { join, messages } = await room();
+  const { join, messages } = room();
   const a = await join('a'),
     b = await join('b');
   const body = {
@@ -352,6 +274,4 @@ it('群策略、阅后即焚显式查看、事件清理且不持久化明文', a
   await b.chat.handleEvent(event!);
   expect(b.remove).toHaveBeenCalledWith(item.id);
   await expect(b.decryptGroupMessage(item)).rejects.toMatchObject({ code: 'MESSAGE_GONE' });
-  await a.chat.dispose();
-  await b.chat.dispose();
 });

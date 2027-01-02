@@ -216,8 +216,6 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
           : null,
   };
 
-  // 清理旧版本可能遗留的初始化凭证文件。
-  fs.rmSync(path.join(config.dataDir, 'setup-token.txt'), { force: true });
   const hasAdmin = () =>
     Boolean(db.prepare("SELECT 1 FROM users WHERE role = 'admin' LIMIT 1").get());
 
@@ -1456,9 +1454,9 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   app.get<{ Params: { id: string } }>('/api/avatars/:id', async (req, reply) => {
     requireUser(req);
     const id = req.params.id;
-    const match = /^[a-f0-9-]{36}\.(png|jpg|webp)$/.exec(id);
+    const match = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}\.(png|jpg|webp)$/.exec(id);
     if (!match) throw new AppError(404, API_ERROR_CODES.NOT_FOUND, '头像不存在');
-    const file = path.join(avatarsDir, id);
+    const file = path.join(avatarsDir, path.basename(id));
     if (!fs.existsSync(file)) throw new AppError(404, API_ERROR_CODES.NOT_FOUND, '头像不存在');
     const mime =
       match[1] === 'png' ? 'image/png' : match[1] === 'webp' ? 'image/webp' : 'image/jpeg';
@@ -2146,41 +2144,40 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         body.clientMessageId,
       );
       // 确认权限后先查已落库消息：重试时设备、附件绑定和到期时间都可能已经变化。
-      if (body.clientMessageId) {
-        const existing = db
-          .prepare(
-            `SELECT * FROM messages WHERE id = ? AND sender_id = ?
-             AND sender_device_id = ? AND recipient_id = ?`,
-          )
-          .get(id, user.id, senderDeviceId, body.toUserId) as MessageRow | undefined;
-        if (existing) {
-          if (existing.status === 'destroyed' || existing.status === 'recalled' || isMessageExpired(existing, nowMs())) {
-            throw new AppError(409, API_ERROR_CODES.MESSAGE_GONE, '消息已过期、销毁或撤回');
-          }
-          reply.code(201);
-          return { message: messageMeta(existing, user.id) };
+      const existing = db
+        .prepare(
+          `SELECT * FROM messages WHERE id = ? AND sender_id = ?
+           AND sender_device_id = ? AND recipient_id = ?`,
+        )
+        .get(id, user.id, senderDeviceId, body.toUserId) as MessageRow | undefined;
+      if (existing) {
+        if (existing.status === 'destroyed' || existing.status === 'recalled' || isMessageExpired(existing, nowMs())) {
+          throw new AppError(409, API_ERROR_CODES.MESSAGE_GONE, '消息已过期、销毁或撤回');
         }
+        reply.code(201);
+        return { message: messageMeta(existing, user.id) };
       }
       const deviceIds = body.envelopes.map((e) => e.recipientDeviceId);
-      if (body.validateDevices) {
-        // 收件设备必须齐全；阅后即焚不自同步，普通自同步允许跳过密钥耗尽的己方设备。
-        const expected = db
-          .prepare('SELECT id, user_id FROM devices WHERE user_id IN (?, ?) AND id <> ?')
-          .all(user.id, body.toUserId, senderDeviceId) as { id: string; user_id: string }[];
-        const supplied = new Set(deviceIds);
-        const hasKey = db.prepare('SELECT 1 FROM one_time_keys WHERE device_id=? AND claimed_at IS NULL LIMIT 1');
-        const mismatch = expected.some((device) => {
-          const included = supplied.delete(device.id);
-          if (device.user_id === body.toUserId) return !included;
-          if (body.burn.mode !== 'off') return included;
-          return !included && !!hasKey.get(device.id);
-        });
-        if (mismatch || supplied.size > 0) {
-          throw new AppError(409, API_ERROR_CODES.VALIDATION_ERROR, '设备列表已变化，请刷新后重试');
-        }
+      // 收件设备必须齐全；阅后即焚不自同步，普通自同步允许跳过密钥耗尽的己方设备。
+      const expected = db
+        .prepare('SELECT id, user_id FROM devices WHERE user_id IN (?, ?) AND id <> ?')
+        .all(user.id, body.toUserId, senderDeviceId) as { id: string; user_id: string }[];
+      const supplied = new Set(deviceIds);
+      if (supplied.size !== deviceIds.length) {
+        throw new AppError(400, API_ERROR_CODES.VALIDATION_ERROR, '收件设备不能重复');
       }
-      if (!isSelf && body.envelopes.length === 0) {
-        throw new AppError(400, API_ERROR_CODES.VALIDATION_ERROR, '至少需要一个收件设备信封');
+      const hasKey = db.prepare('SELECT 1 FROM one_time_keys WHERE device_id=? AND claimed_at IS NULL LIMIT 1');
+      const mismatch = expected.some((device) => {
+        const included = supplied.delete(device.id);
+        if (device.user_id === body.toUserId) return !included;
+        if (body.burn.mode !== 'off') return included;
+        return !included && !!hasKey.get(device.id);
+      });
+      if (mismatch || supplied.size > 0) {
+        throw new AppError(409, API_ERROR_CODES.VALIDATION_ERROR, '设备列表已变化，请刷新后重试');
+      }
+      if (!isSelf && !expected.some((device) => device.user_id === body.toUserId)) {
+        throw new AppError(400, API_ERROR_CODES.VALIDATION_ERROR, '至少需要一个收件人设备信封');
       }
       const replyToId = body.replyToId ?? null;
       if (replyToId) {
@@ -2195,27 +2192,6 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
 
       const burn = parseBody(burnPolicySchema, body.burn);
       const retention = parseBody(retentionPolicySchema, body.retention);
-
-      if (new Set(deviceIds).size !== deviceIds.length) {
-        throw new AppError(400, API_ERROR_CODES.VALIDATION_ERROR, '收件设备不能重复');
-      }
-      let peerEnvelopeCount = 0;
-      for (const did of deviceIds) {
-        if (did === senderDeviceId) {
-          throw new AppError(400, API_ERROR_CODES.VALIDATION_ERROR, '不能为当前发送设备重复封装信封');
-        }
-        const devRow = db.prepare('SELECT user_id FROM devices WHERE id = ?').get(did) as
-          | { user_id: string }
-          | undefined;
-        // 允许同时封装给对方设备与发送者自己的其他活跃设备（多端同步）
-        if (!devRow || (devRow.user_id !== body.toUserId && devRow.user_id !== user.id)) {
-          throw new AppError(400, API_ERROR_CODES.VALIDATION_ERROR, '存在不属于收件人或本账号的设备');
-        }
-        if (devRow.user_id === body.toUserId) peerEnvelopeCount++;
-      }
-      if (!isSelf && peerEnvelopeCount === 0) {
-        throw new AppError(400, API_ERROR_CODES.VALIDATION_ERROR, '至少需要一个收件人设备信封');
-      }
 
       const attIds = [...new Set(body.attachmentIds ?? [])];
       const createdMs = nowMs();

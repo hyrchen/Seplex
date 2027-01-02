@@ -1,10 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { createApiClient, randomKeyB64, startTestServer, type TestServer } from './test-helpers.js';
-
-const ADMIN = { username: 'admin_user', password: 'AdminPass1234!' };
-const BOB = { username: 'bob_0001', password: 'BobPass12345!' };
+import {
+  ADMIN, BOB, addDevice, createApiClient, directMessage, envelope, groupMessage,
+  makeUser, setupAdmin, startTestServer, type TestServer,
+} from './test-helpers.js';
 
 describe('管理员概览与服务器文件', () => {
   let s: TestServer;
@@ -12,26 +12,9 @@ describe('管理员概览与服务器文件', () => {
 
   async function setup() {
     s = await startTestServer();
-    const admin = createApiClient(s.baseUrl);
-    expect((await admin.request('POST', '/api/setup/admin', ADMIN)).status).toBe(201);
-    const invite = await admin.request('POST', '/api/invites', {});
-    expect(invite.status).toBe(201);
-    const bob = createApiClient(s.baseUrl);
-    expect(
-      (
-        await bob.request('POST', '/api/auth/register', {
-          ...BOB,
-          inviteCode: (invite.data as { invite: { code: string } }).invite.code,
-        })
-      ).status,
-    ).toBe(201);
-    const device = await admin.request('POST', '/api/devices', {
-      name: 'admin-device',
-      identityKey: randomKeyB64(),
-      oneTimeKeys: [{ keyId: 'k', key: randomKeyB64(1) }],
-    });
-    expect(device.status).toBe(201);
-    admin.deviceId = (device.data as { device: { id: string } }).device.id;
+    const { client: admin } = await setupAdmin(s);
+    const { client: bob } = await makeUser(s, admin, BOB);
+    await addDevice(admin, 'admin-device', 0, 1);
     return { admin, bob };
   }
 
@@ -124,11 +107,7 @@ describe('管理员概览与服务器文件', () => {
     expect(created.status).toBe(201);
     const groupId = (created.data as { group: { id: string } }).group.id;
     const sent = await admin.request('POST', `/api/groups/${groupId}/messages`, {
-      senderDeviceId: admin.deviceId,
-      sessionId: 'session',
-      ciphertext: 'c2VjcmV0',
-      burn: { mode: 'off' },
-      retention: { mode: 'forever' },
+      ...groupMessage(admin.deviceId!),
       attachmentIds: [id],
     });
     expect(sent.status).toBe(201);
@@ -297,8 +276,7 @@ describe('管理员概览与服务器文件', () => {
 
   it('trustProxy 开关在后台切换后无需重启即可影响限流 IP 识别', async () => {
     s = await startTestServer({ overrides: { rateLimitStrict: 1 } });
-    const admin = createApiClient(s.baseUrl);
-    expect((await admin.request('POST', '/api/setup/admin', ADMIN)).status).toBe(201);
+    const { client: admin } = await setupAdmin(s);
 
     // 默认 trustProxy=false：不同 X-Forwarded-For 仍共用本机回环 IP，第二次即触发 429
     const r1 = await createApiClient(s.baseUrl).request(
@@ -408,14 +386,8 @@ describe('管理员概览与服务器文件', () => {
   it('后台群聊管理支持统计空间/消息，单群定时清空支持可选是否应用到已有历史消息', async () => {
     let now = Date.parse('2026-06-01T00:00:00.000Z');
     s = await startTestServer({ clock: () => now });
-    const admin = createApiClient(s.baseUrl);
-    expect((await admin.request('POST', '/api/setup/admin', ADMIN)).status).toBe(201);
-    const device = await admin.request('POST', '/api/devices', {
-      name: 'admin-dev',
-      identityKey: randomKeyB64(),
-      oneTimeKeys: [{ keyId: 'k1', key: randomKeyB64(1) }],
-    });
-    admin.deviceId = (device.data as { device: { id: string } }).device.id;
+    const { client: admin } = await setupAdmin(s);
+    await addDevice(admin, 'admin-dev', 0, 1);
 
     const gRes = await admin.request('POST', '/api/groups', { name: '清空策略测试群' });
     expect(gRes.status).toBe(201);
@@ -427,11 +399,7 @@ describe('管理员概览与服务器文件', () => {
     });
     const aid = (blob.data as { id: string }).id;
     const oldMsg = await admin.request('POST', `/api/groups/${groupId}/messages`, {
-      senderDeviceId: admin.deviceId,
-      sessionId: 'sess-1',
-      ciphertext: 'c2VjcmV0',
-      burn: { mode: 'off' },
-      retention: { mode: 'forever' },
+      ...groupMessage(admin.deviceId!),
       attachmentIds: [aid],
     });
     expect(oldMsg.status).toBe(201);
@@ -451,11 +419,8 @@ describe('管理员概览与服务器文件', () => {
     ).toMatchObject({ autoClearDays: 7, activeMessageCount: 1 });
 
     const newMsg = await admin.request('POST', `/api/groups/${groupId}/messages`, {
-      senderDeviceId: admin.deviceId,
-      sessionId: 'sess-1',
+      ...groupMessage(admin.deviceId!),
       ciphertext: 'bmV3bXNn',
-      burn: { mode: 'off' },
-      retention: { mode: 'forever' },
     });
     expect(newMsg.status).toBe(201);
     const newExp = (newMsg.data as { message: { expiresAt: string | null } }).message.expiresAt;
@@ -492,34 +457,11 @@ describe('管理员概览与服务器文件', () => {
 
   it('三项独立权限开关按角色实时生效，且支持个人与群头像上传、读取与清理', async () => {
     const { admin, bob } = await setup();
-    bob.deviceId = (
-      (
-        await bob.request('POST', '/api/devices', {
-          name: 'BobPC',
-          identityKey: randomKeyB64(51),
-          oneTimeKeys: [{ keyId: 'k1', key: randomKeyB64(52) }],
-        })
-      ).data as { device: { id: string } }
-    ).device.id;
-    const inv = (await admin.request('POST', '/api/invites', {})).data as { invite: { code: string } };
-    const carol = createApiClient(s.baseUrl);
-    const carolReg = await carol.request('POST', '/api/auth/register', {
-      username: 'carol_perm',
-      password: 'CarolPassword99',
-      inviteCode: inv.invite.code,
+    const bobDev = await addDevice(bob, 'BobPC', 51, 1);
+    const { client: carol, userId: carolId } = await makeUser(s, admin, {
+      username: 'carol_perm', password: 'CarolPassword99',
     });
-    expect(carolReg.status).toBe(201);
-    const carolId = (carolReg.data as { user: { id: string } }).user.id;
-    const carolDev = (
-      (
-        await carol.request('POST', '/api/devices', {
-          name: 'CarolPC',
-          identityKey: randomKeyB64(61),
-          oneTimeKeys: [{ keyId: 'k1', key: randomKeyB64(62) }],
-        })
-      ).data as { device: { id: string } }
-    ).device.id;
-    carol.deviceId = carolDev;
+    const carolDev = await addDevice(carol, 'CarolPC', 61, 1);
 
     const users = (
       (await admin.request('GET', '/api/users')).data as {
@@ -544,24 +486,10 @@ describe('管理员概览与服务器文件', () => {
         })
       ).status,
     ).toBe(200);
-    const msgToCarol = await bob.request('POST', '/api/messages', {
-      toUserId: carolId,
-      senderDeviceId: bob.deviceId,
-      burn: { mode: 'off' },
-      retention: { mode: 'forever' },
-      envelopes: [{ recipientDeviceId: carolDev, olmType: 0, ciphertext: 'c2VjcmV0' }],
-    });
-    expect(msgToCarol.status).toBe(403);
-    const msgToAdmin = await bob.request('POST', '/api/messages', {
-      toUserId: adminUser.id,
-      senderDeviceId: bob.deviceId,
-      burn: { mode: 'off' },
-      retention: { mode: 'forever' },
-      envelopes: [
-        { recipientDeviceId: adminUser.devices[0]!.id, olmType: 0, ciphertext: 'c2VjcmV0' },
-      ],
-    });
-    expect(msgToAdmin.status).toBe(201);
+    const sendTo = (id: string, deviceId: string) =>
+      bob.request('POST', '/api/messages', directMessage(bobDev, id, [envelope(deviceId)]));
+    expect((await sendTo(carolId, carolDev)).status).toBe(403);
+    expect((await sendTo(adminUser.id, adminUser.devices[0]!.id)).status).toBe(201);
 
     // 2. 再关闭普通成员私聊管理员与建群：bob -> admin 被拒 403、bob 建群被拒 403；admin 仍可建群与私聊
     expect(
@@ -578,19 +506,7 @@ describe('管理员概览与服务器文件', () => {
         })
       ).status,
     ).toBe(200);
-    expect(
-      (
-        await bob.request('POST', '/api/messages', {
-          toUserId: adminUser.id,
-          senderDeviceId: bob.deviceId,
-          burn: { mode: 'off' },
-          retention: { mode: 'forever' },
-          envelopes: [
-            { recipientDeviceId: adminUser.devices[0]!.id, olmType: 0, ciphertext: 'c2VjcmV0' },
-          ],
-        })
-      ).status,
-    ).toBe(403);
+    expect((await sendTo(adminUser.id, adminUser.devices[0]!.id)).status).toBe(403);
     expect((await bob.request('POST', '/api/groups', { name: '禁止建群', memberIds: [] })).status).toBe(
       403,
     );
@@ -618,6 +534,10 @@ describe('管理员概览与服务器文件', () => {
     expect(userAvatarId).toMatch(/\.png$/);
     expect(fs.existsSync(path.join(s.dataDir, 'avatars', userAvatarId))).toBe(true);
     expect((await admin.request('GET', `/api/avatars/${userAvatarId}`)).status).toBe(200);
+    // 即使目录内存在同扩展名文件，也只允许读取上传接口生成的 UUIDv4 文件名。
+    const invalidAvatar = `${'a'.repeat(36)}.png`;
+    fs.writeFileSync(path.join(s.dataDir, 'avatars', invalidAvatar), pngBytes);
+    expect((await admin.request('GET', `/api/avatars/${invalidAvatar}`)).status).toBe(404);
 
     // 非群主非管理员不能改群头像
     expect(

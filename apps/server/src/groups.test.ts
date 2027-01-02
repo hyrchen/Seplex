@@ -3,18 +3,14 @@ import path from 'node:path';
 import { once } from 'node:events';
 import WebSocket from 'ws';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { defaultConfig } from './config.js';
 import {
-  createApiClient,
+  groupMessage,
+  registerActor,
   randomKeyB64,
   startTestServer,
   type ApiClient,
   type TestServer,
 } from './test-helpers.js';
-
-it('群人数默认 50', () => {
-  expect(defaultConfig().maxGroupMembers).toBe(50);
-});
 
 describe('群聊服务端', () => {
   let s: TestServer, now: number, url: string;
@@ -32,32 +28,7 @@ describe('群聊服务端', () => {
     expect(r.status, `${method} ${route}`).toBe(status);
     return r.data as Record<string, unknown>;
   }
-  async function register(username: string, admin?: Actor) {
-    const client = createApiClient(s.baseUrl);
-    const auth = admin
-      ? {
-          inviteCode: (
-            (await call(admin, 'POST', '/api/invites', 201, {})).invite as { code: string }
-          ).code,
-        }
-      : {};
-    const { user } = await call(
-      client,
-      'POST',
-      admin ? '/api/auth/register' : '/api/setup/admin',
-      201,
-      { ...auth, username, password: 'password1234' },
-    );
-    const { device } = await call(client, 'POST', '/api/devices', 201, {
-      name: username,
-      identityKey: randomKeyB64(),
-      oneTimeKeys: [{ keyId: '1', key: randomKeyB64(1) }],
-    });
-    return Object.assign(client, {
-      id: (user as { id: string }).id,
-      deviceId: (device as { id: string }).id,
-    });
-  }
+  const register = (username: string, admin?: Actor) => registerActor(s, username, admin);
   beforeEach(async () => {
     now = Date.now();
     s = await startTestServer({
@@ -82,13 +53,7 @@ describe('群聊服务端', () => {
         'content-type': 'application/octet-stream',
       })
     ).id as string;
-  const payload = () => ({
-    senderDeviceId: a.deviceId,
-    sessionId: 'session',
-    ciphertext: 'c2VjcmV0',
-    burn: { mode: 'off' },
-    retention: { mode: 'forever' },
-  });
+  const payload = () => groupMessage(a.deviceId);
   async function send(extra: Record<string, unknown> = {}) {
     const { message } = await call(a, 'POST', url + '/messages', 201, { ...payload(), ...extra });
     expect(message).not.toHaveProperty('ciphertext');
@@ -462,13 +427,7 @@ describe('群聊服务端', () => {
     const muted = await call(a, 'PATCH', url, 200, { muteAll: true });
     expect(muted).toMatchObject({ group: { muteAll: true } });
 
-    const blocked = await b.request('POST', url + '/messages', {
-      senderDeviceId: b.deviceId,
-      sessionId: 's',
-      ciphertext: randomKeyB64(64),
-      burn: { mode: 'off' },
-      retention: { mode: 'forever' },
-    });
+    const blocked = await b.request('POST', url + '/messages', groupMessage(b.deviceId));
     expect(blocked.status).toBe(403);
 
     // 群主将 b 设为群管理员 -> b 获得发言与关闭禁言权限
@@ -481,13 +440,7 @@ describe('群聊服务端', () => {
       },
     });
 
-    const allowed = await b.request('POST', url + '/messages', {
-      senderDeviceId: b.deviceId,
-      sessionId: 's',
-      ciphertext: randomKeyB64(64),
-      burn: { mode: 'off' },
-      retention: { mode: 'forever' },
-    });
+    const allowed = await b.request('POST', url + '/messages', groupMessage(b.deviceId));
     expect(allowed.status).toBe(201);
 
     // 群管理员 b 可关闭全员禁言
@@ -551,11 +504,7 @@ describe('群聊服务端', () => {
     await once(wsC, 'open');
 
     await call(b, 'POST', url + '/messages', 201, {
-      senderDeviceId: b.deviceId,
-      sessionId: 's',
-      ciphertext: randomKeyB64(64),
-      burn: { mode: 'off' },
-      retention: { mode: 'forever' },
+      ...groupMessage(b.deviceId),
       silent: true,
     });
     await vi.waitFor(() => {
@@ -588,13 +537,7 @@ describe('群聊服务端', () => {
       (await b.request('PATCH', `${url}/members/${a.id}/mute`, { mode: 'permanent' })).status,
     ).toBe(403);
 
-    const blocked = await b.request('POST', url + '/messages', {
-      senderDeviceId: b.deviceId,
-      sessionId: 's',
-      ciphertext: randomKeyB64(64),
-      burn: { mode: 'off' },
-      retention: { mode: 'forever' },
-    });
+    const blocked = await b.request('POST', url + '/messages', groupMessage(b.deviceId));
     expect(blocked.status).toBe(403);
 
     // 解除禁言后恢复 201
@@ -604,20 +547,8 @@ describe('群聊服务端', () => {
         members: expect.arrayContaining([expect.objectContaining({ userId: b.id, mutedUntil: null })]),
       },
     });
-    const m1 = await call(b, 'POST', url + '/messages', 201, {
-      senderDeviceId: b.deviceId,
-      sessionId: 's',
-      ciphertext: randomKeyB64(64),
-      burn: { mode: 'off' },
-      retention: { mode: 'forever' },
-    });
-    const m2 = await call(a, 'POST', url + '/messages', 201, {
-      senderDeviceId: a.deviceId,
-      sessionId: 's',
-      ciphertext: randomKeyB64(64),
-      burn: { mode: 'off' },
-      retention: { mode: 'forever' },
-    });
+    const m1 = await call(b, 'POST', url + '/messages', 201, groupMessage(b.deviceId));
+    const m2 = await call(a, 'POST', url + '/messages', 201, payload());
     expect((m1 as { message: { id: string } }).message.id).toBeTruthy();
     expect((m2 as { message: { id: string } }).message.id).toBeTruthy();
 

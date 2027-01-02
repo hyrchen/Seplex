@@ -112,6 +112,18 @@ it('取消时中止在途上传，不启动后续图片', async () => {
   expect(close).toHaveBeenCalledTimes(2);
 });
 
+it('小图原件只用于上传，本地预览仅使用重新编码的像素', async () => {
+  const file = image('small.jpg');
+  const result = upload(file, undefined, { originalImage: true, localPreview: true });
+  await tick();
+  expect(requests[0]!.blob).toBe(file);
+  requests[0]!.finish();
+  const payload = await result;
+  if (payload.type !== 'image') throw new Error('需要图片');
+  const preview = takeLocalPreview(payload.attachment);
+  expect(await preview?.text()).toBe('pixels');
+});
+
 it('原图模式保留原文件，缩略图失败时取消主图并报告原错误', async () => {
   const file = image('large.jpg');
   const result = upload(file, undefined, { originalImage: true });

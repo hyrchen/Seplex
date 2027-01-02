@@ -52,6 +52,8 @@
 
 #### 🐳 Docker 部署
 
+首次部署请使用空数据卷。本版本不迁移旧版数据库；已有旧版实例请先备份，另建数据卷部署。后续重启同一版本时继续挂载原卷即可。
+
 ```bash
 docker run -d --name seplex --restart unless-stopped -p 8443:8443 -v seplex-data:/data ghcr.io/hyrchen/seplex:latest
 ```

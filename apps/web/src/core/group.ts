@@ -244,7 +244,7 @@ export async function createGroupMessaging(ctx: {
       retention,
       attachmentIds,
       ...(input.replyToId ? { replyToId: input.replyToId } : {}),
-      ...(input.clientMessageId !== undefined ? { clientMessageId: input.clientMessageId } : {}),
+      clientMessageId: input.clientMessageId ?? crypto.randomUUID(),
       ...(input.silent ? { silent: true } : {}),
     });
     performance.measure('seplex:group-post', { start: posted });

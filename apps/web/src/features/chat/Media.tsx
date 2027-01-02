@@ -68,7 +68,7 @@ export interface UploadOptions {
   signal?: AbortSignal;
 }
 
-async function encodeImage(file: File, original: boolean, signal: AbortSignal) {
+async function encodeImage(file: File, opts: UploadOptions, signal: AbortSignal) {
   signal.throwIfAborted();
   const img = await createImageBitmap(file).catch(() => {
     throw new Error('浏览器无法读取这张图片');
@@ -88,11 +88,16 @@ async function encodeImage(file: File, original: boolean, signal: AbortSignal) {
     }
     signal.throwIfAborted();
     const needsThumbnail = Math.max(img.width, img.height) > 320;
-    const [main, small] = await Promise.all([
-      original ? file : resize(1280),
-      needsThumbnail ? resize(320) : undefined,
+    // 原图仅用于上传，本地预览始终来自 Canvas 重新编码的像素。
+    const [compressed, small] = await Promise.all([
+      opts.originalImage ? undefined : resize(1280),
+      needsThumbnail || (opts.originalImage && opts.localPreview) ? resize(320) : undefined,
     ]);
-    return { main, small };
+    return {
+      main: compressed ?? file,
+      small: needsThumbnail ? small : undefined,
+      preview: opts.localPreview ? small ?? compressed : undefined,
+    };
   } finally {
     img.close();
   }
@@ -120,12 +125,12 @@ async function uploadImages(files: File[], opts: UploadOptions = {}): Promise<Im
     while (next < files.length) {
       const index = next++;
       const file = files[index]!;
-      const { main, small } = await encodeImage(file, !!opts.originalImage, signal);
+      const { main, small, preview } = await encodeImage(file, opts, signal);
       signal.throwIfAborted();
       const onProgress = progress(index);
       if (!small) {
         const ref = await uploadEncrypted(api, main, file.name, { signal, onProgress });
-        if (opts.localPreview) localPreviews.set(ref, main);
+        if (preview) localPreviews.set(ref, preview);
         attachments[index] = ref;
         continue;
       }
@@ -137,7 +142,7 @@ async function uploadImages(files: File[], opts: UploadOptions = {}): Promise<Im
           onProgress: part(1),
         }),
       ]);
-      if (opts.localPreview) localPreviews.set(thumbnail, small);
+      if (preview) localPreviews.set(thumbnail, preview);
       attachments[index] = { ...ref, thumbnail };
     }
   }
@@ -370,6 +375,11 @@ function Asset({
         if (!/^(image\/(jpeg|png|webp|gif|avif)|video\/[a-z0-9.+-]+)$/i.test(file.mime))
           throw new Error('不支持的媒体格式');
         objectUrl = URL.createObjectURL(blob);
+        if (!objectUrl.startsWith('blob:') || /["'&<>]/.test(objectUrl)) {
+          URL.revokeObjectURL(objectUrl);
+          objectUrl = '';
+          throw new Error('无效的媒体预览地址');
+        }
         set(objectUrl);
       } catch {
         if (active) fail(true);

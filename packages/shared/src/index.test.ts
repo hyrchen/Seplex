@@ -7,9 +7,8 @@ import {
   BURN_PRESET_SECONDS,
   RETENTION_PRESET_SECONDS,
   WS_EVENTS,
-} from './index.js';
-
-import {
+  createMessageRequestSchema,
+  createGroupMessageRequestSchema,
   adminSettingsSchema,
   burnPolicySchema,
   passwordSchema,
@@ -27,51 +26,27 @@ describe('协议校验', () => {
     expect(passwordSchema.safeParse('a'.repeat(256)).success).toBe(true);
   });
   it('后台系统设置范围校验', () => {
-    const perms = {
+    const settings = {
       allowMemberPrivateChat: true,
       allowMemberAdminChat: true,
       allowGroupCreate: true,
+      title: 'Seplex',
+      trustProxy: true,
+      maxUploadMb: 100,
+      maxGroupMembers: 50,
+      sessionDays: 30,
     };
-    expect(
-      adminSettingsSchema.safeParse({
-        ...perms,
-        title: 'Seplex',
-        trustProxy: true,
-        maxUploadMb: 100,
-        maxGroupMembers: 50,
-        sessionDays: 30,
-      }).success,
-    ).toBe(true);
-    expect(
-      adminSettingsSchema.safeParse({
-        ...perms,
-        title: 'Seplex',
-        trustProxy: false,
-        maxUploadMb: 0,
-        maxGroupMembers: 50,
-        sessionDays: 30,
-      }).success,
-    ).toBe(false);
-    expect(
-      adminSettingsSchema.safeParse({
-        ...perms,
-        title: 'Seplex',
-        trustProxy: false,
-        maxUploadMb: 100,
-        maxGroupMembers: 1001,
-        sessionDays: 30,
-      }).success,
-    ).toBe(false);
-    expect(
-      adminSettingsSchema.safeParse({
-        ...perms,
-        title: 'Seplex',
-        trustProxy: false,
-        maxUploadMb: 100,
-        maxGroupMembers: 50,
-        sessionDays: 0,
-      }).success,
-    ).toBe(false);
+    expect(adminSettingsSchema.safeParse(settings).success).toBe(true);
+    for (const invalid of [{ maxUploadMb: 0 }, { maxGroupMembers: 1001 }, { sessionDays: 0 }])
+      expect(adminSettingsSchema.safeParse({ ...settings, ...invalid }).success).toBe(false);
+  });
+  it.each([
+    ['私聊', createMessageRequestSchema, { toUserId: 'u', envelopes: [] }],
+    ['群聊', createGroupMessageRequestSchema, { sessionId: 's', ciphertext: 'YQ==' }],
+  ] as const)('%s发送必须携带 UUID 幂等键', (_, schema, fields) => {
+    const body = { ...fields, senderDeviceId: 'd', burn: { mode: 'off' }, retention: { mode: 'forever' } };
+    expect(schema.safeParse({ ...body, clientMessageId: crypto.randomUUID() }).success).toBe(true);
+    expect(schema.safeParse(body).success).toBe(false);
   });
   it('策略与分页边界', () => {
     for (const seconds of [0, -1, 1.5, 86401])

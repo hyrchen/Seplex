@@ -368,7 +368,7 @@ export async function openMessaging(
       single?: RetentionPolicy,
       policy: BurnPolicy = { mode: 'off' },
       replyToId?: string | null,
-      clientMessageId?: string,
+      clientMessageId: string = crypto.randomUUID(),
       silent = false,
     ) {
       const payload = payloadSchema.parse(input),
@@ -387,12 +387,11 @@ export async function openMessaging(
           ({ message } = await api.send({
             senderDeviceId: self.deviceId,
             toUserId: peerId,
-            validateDevices: true,
+            clientMessageId,
             envelopes,
             burn,
             retention,
             attachmentIds,
-            ...(clientMessageId !== undefined ? { clientMessageId } : {}),
             ...(replyToId ? { replyToId } : {}),
             ...(silent ? { silent: true } : {}),
           }));

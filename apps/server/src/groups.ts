@@ -838,15 +838,13 @@ export function registerGroups<User extends { id: string; role: 'admin' | 'user'
     const body = parseBody(createGroupMessageRequestSchema, req.body);
     checkSender(deviceId, body.senderDeviceId);
     const id = messageIdForSend('group', user.id, deviceId, groupId, body.clientMessageId);
-    if (body.clientMessageId) {
-      const existing = read.get(groupId, id) as GroupMessageRow | undefined;
-      if (existing && existing.sender_id === user.id && existing.sender_device_id === deviceId) {
-        if (existing.status === 'destroyed' || existing.status === 'recalled' || ctx.isMessageExpired(existing, nowMs())) {
-          throw new AppError(409, 'MESSAGE_GONE', '消息已过期、销毁或撤回');
-        }
-        reply.code(201);
-        return { message: metadata(existing, user.id) };
+    const existing = read.get(groupId, id) as GroupMessageRow | undefined;
+    if (existing && existing.sender_id === user.id && existing.sender_device_id === deviceId) {
+      if (existing.status === 'destroyed' || existing.status === 'recalled' || ctx.isMessageExpired(existing, nowMs())) {
+        throw new AppError(409, 'MESSAGE_GONE', '消息已过期、销毁或撤回');
       }
+      reply.code(201);
+      return { message: metadata(existing, user.id) };
     }
     const { retention, burn } = body;
     const replyToId = body.replyToId ?? null;
@@ -1299,15 +1297,6 @@ export function registerGroups<User extends { id: string; role: 'admin' | 'user'
      FROM group_message_views v JOIN group_messages m ON m.id=v.message_id
      WHERE v.destroyed_at IS NULL AND v.revealed_at<=? AND m.status='active'`,
   );
-  // 旧库可能只剩后来入群的成员，不能继续保留无人有权查看的内容。
-  const inaccessible = db
-    .prepare(
-      `SELECT id FROM group_messages m WHERE m.status='active' AND burn_mode!='off'
-     AND NOT EXISTS (SELECT 1 FROM group_message_views v WHERE v.message_id=m.id)`,
-    )
-    .pluck()
-    .all() as string[];
-  for (const id of inaccessible) db.transaction(() => purge(id, 'destroyed', iso(nowMs())))();
   function sweepGroups(now: number): number {
     const time = iso(now);
     const expired = retention.all(time) as { id: string; group_id: string }[];

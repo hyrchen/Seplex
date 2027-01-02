@@ -1,4 +1,6 @@
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
+import { expect } from 'vitest';
 import os from 'node:os';
 import path from 'node:path';
 import type { AddressInfo } from 'node:net';
@@ -113,6 +115,72 @@ export function createApiClient(baseUrl: string, cookie?: string, deviceId?: str
     },
   };
   return client;
+}
+
+export const ADMIN = { username: 'admin_user', password: 'AdminPass1234!' };
+export const BOB = { username: 'bob_0001', password: 'BobPass12345!' };
+
+export async function setupAdmin(s: TestServer, creds = ADMIN) {
+  const client = createApiClient(s.baseUrl);
+  const res = await client.request('POST', '/api/setup/admin', creds);
+  expect(res.status).toBe(201);
+  return { client, adminId: (res.data as { user: { id: string } }).user.id };
+}
+
+export async function makeUser(s: TestServer, admin: ApiClient, creds: typeof BOB) {
+  const inv = await admin.request('POST', '/api/invites', {});
+  expect(inv.status).toBe(201);
+  const inviteCode = (inv.data as { invite: { code: string } }).invite.code;
+  const client = createApiClient(s.baseUrl);
+  const reg = await client.request('POST', '/api/auth/register', { ...creds, inviteCode });
+  expect(reg.status).toBe(201);
+  return { client, userId: (reg.data as { user: { id: string } }).user.id, inviteCode };
+}
+
+export async function addDevice(client: ApiClient, name: string, offset = 1, keyCount = 2) {
+  const res = await client.request('POST', '/api/devices', {
+    name,
+    identityKey: randomKeyB64(offset),
+    oneTimeKeys: Array.from({ length: keyCount }, (_, i) => ({
+      keyId: `k${i + 1}`, key: randomKeyB64(offset + i + 1),
+    })),
+  });
+  expect(res.status).toBe(201);
+  client.deviceId = (res.data as { device: { id: string } }).device.id;
+  return client.deviceId;
+}
+
+export async function registerActor(s: TestServer, username: string, admin?: ApiClient) {
+  const creds = { username, password: 'password1234' };
+  const account = admin ? await makeUser(s, admin, creds) : await setupAdmin(s, creds);
+  const id = 'userId' in account ? account.userId : account.adminId;
+  const deviceId = await addDevice(account.client, username, 0, 1);
+  return Object.assign(account.client, { id, deviceId });
+}
+
+function messageDefaults(senderDeviceId: string) {
+  return {
+    senderDeviceId,
+    clientMessageId: randomUUID(),
+    burn: { mode: 'off' },
+    retention: { mode: 'forever' },
+  };
+}
+
+export function groupMessage(senderDeviceId: string) {
+  return { ...messageDefaults(senderDeviceId), sessionId: 'session', ciphertext: 'c2VjcmV0' };
+}
+
+export function envelope(recipientDeviceId: string, ciphertext = 'c2VjcmV0', olmType = 0) {
+  return { recipientDeviceId, olmType, ciphertext };
+}
+
+export function directMessage(
+  senderDeviceId: string,
+  toUserId: string,
+  envelopes: ReturnType<typeof envelope>[],
+) {
+  return { ...messageDefaults(senderDeviceId), toUserId, envelopes };
 }
 
 export function randomKeyB64(byteOffset = 0): string {
