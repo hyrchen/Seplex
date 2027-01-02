@@ -1,7 +1,7 @@
 <div align="center">
   <img src="./apps/web/public/icon-512.png" alt="Seplex Logo" width="120" />
   <h1>Seplex</h1>
-  <p>安全（Secure）、私密（Private）、轻量（Light）、可扩展（Extensible）的自托管即时通讯平台</p>
+  <p>安全（<b>Se</b>cure）、私密（<b>P</b>rivate）、轻量（<b>L</b>ight）、可扩展（<b>Ex</b>tensible）的自托管即时通讯平台</p>
 </div>
 
 <p align="center">
