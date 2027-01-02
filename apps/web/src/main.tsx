@@ -1,7 +1,7 @@
 import { useState, useEffect } from 'react';
 import { createRoot } from 'react-dom/client';
 import type { MemberPermissions, PublicUser } from '@seplex/shared';
-import { MessagesSquare, Moon, SlidersHorizontal, Sun } from 'lucide-react';
+import { Keyboard, MessagesSquare, Moon, SlidersHorizontal, Sun } from 'lucide-react';
 import { ApiError } from '@/core/api';
 import { api, prepare, type Session, signOut } from '@/lib/device';
 import { route, explain, userDisplayName } from '@/lib/account';
@@ -10,6 +10,7 @@ import { applyAppearance, readAppearance } from '@/lib/chat-prefs';
 import { cn } from '@/lib/utils';
 import { Auth } from '@/components/auth';
 import { AdminConsolePage, UserProfilePage } from '@/components/settings';
+import { ShortcutsModal } from '@/components/shortcuts-modal';
 import { ChatPage } from '@/features/chat';
 import { BrandLogo } from '@/components/ui/brand-logo';
 import { Button } from '@/components/ui/button';
@@ -29,6 +30,7 @@ function Shell({
   permissions,
   targetRoom,
   targetMessageId,
+  joinGroupCode,
   onReset,
   onTitleChange,
   onPermissionsChange,
@@ -41,6 +43,7 @@ function Shell({
   permissions: MemberPermissions;
   targetRoom: string;
   targetMessageId: string;
+  joinGroupCode: string;
   onReset: (logout: boolean) => void;
   onTitleChange: (title: string) => void;
   onPermissionsChange: (perms: MemberPermissions) => void;
@@ -48,9 +51,22 @@ function Shell({
   onUnreadTotalChange: (count: number) => void;
 }) {
   const { resolved, toggle } = useTheme();
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const isAdmin = session.user.role === 'admin';
   const effectiveView: ActiveView = view === 'admin' && !isAdmin ? 'chat' : view;
   const selfName = userDisplayName(session.user);
+
+  // 全局快捷键 Ctrl/Cmd + / 打开或关闭快捷键速查表
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === '/') {
+        e.preventDefault();
+        setShortcutsOpen((v) => !v);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
 
   const navItems = [
     { label: '聊天', href: '#/chat', Icon: MessagesSquare, active: effectiveView === 'chat' },
@@ -114,8 +130,17 @@ function Shell({
           <span className="leading-none">我</span>
         </a>
 
-        {/* 桌面端左侧栏底部：深浅色切换 + 个人头像（点击进入用户设置） */}
+        {/* 桌面端左侧栏底部：快捷键速查 + 深浅色切换 + 个人头像（点击进入用户设置） */}
         <div className="hidden md:mt-auto md:flex md:flex-col md:items-center md:gap-2.5">
+          <button
+            type="button"
+            onClick={() => setShortcutsOpen(true)}
+            title="快捷键速查表 (Ctrl+/)"
+            aria-label="快捷键速查表"
+            className="grid size-10 place-items-center rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+          >
+            <Keyboard size={18} />
+          </button>
           <button
             type="button"
             onClick={toggle}
@@ -166,12 +191,14 @@ function Shell({
             permissions={permissions}
             targetRoom={targetRoom}
             targetMessageId={targetMessageId}
+            joinGroupCode={joinGroupCode}
             onPermissionsChange={onPermissionsChange}
             onSelfChange={onUserChange}
             onUnreadTotalChange={onUnreadTotalChange}
           />
         )}
       </main>
+      {shortcutsOpen && <ShortcutsModal onClose={() => setShortcutsOpen(false)} />}
     </div>
   );
 }
@@ -296,6 +323,7 @@ function App() {
         permissions={permissions}
         targetRoom={page.room}
         targetMessageId={page.msg}
+        joinGroupCode={page.join}
         onReset={(logout) => void reset(session, logout)}
         onTitleChange={(title) =>
           setStatus((current) => (current ? { ...current, title } : current))

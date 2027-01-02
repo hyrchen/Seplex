@@ -1,9 +1,15 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
+  BellOff,
+  Bold,
   Check,
+  Code,
+  EyeOff,
   FileText,
   Film,
   Flame,
+  Italic,
+  Link2,
   Lock,
   Mic,
   Paperclip,
@@ -12,6 +18,7 @@ import {
   Search,
   Send,
   Smile,
+  Strikethrough,
   Timer,
   Trash2,
   UploadCloud,
@@ -29,6 +36,7 @@ import {
   getRecentEmojis,
   recordRecentEmoji,
   setDraft,
+  useAppearance,
 } from '@/lib/chat-prefs';
 import { cn } from '@/lib/utils';
 import {
@@ -202,6 +210,7 @@ export function Composer({
 }) {
   const { chat } = hub,
     key = roomKey(room);
+  const { prefs } = useAppearance();
   const [options, set] = useState<Options>(),
     [panel, show] = useState(false),
     [busy, progress] = useState(''),
@@ -214,7 +223,9 @@ export function Composer({
     [dragging, setDragging] = useState(false),
     [emojiTab, setEmojiTab] = useState<'recent' | (typeof EMOJI_GROUPS)[number]['id']>('common'),
     [emojiQuery, setEmojiQuery] = useState(''),
-    [recentEmojis, setRecentEmojis] = useState<string[]>(() => getRecentEmojis());
+    [recentEmojis, setRecentEmojis] = useState<string[]>(() => getRecentEmojis()),
+    [hasSelection, setHasSelection] = useState(false),
+    [sendMenuOpen, setSendMenuOpen] = useState(false);
 
   // @提及自动补全状态
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
@@ -521,6 +532,7 @@ export function Composer({
     label: string,
     files: File[],
     build: (signal: AbortSignal, progress: (pct: number) => void) => Promise<Payload>,
+    silent = false,
   ) {
     resolveRetention(global, pref, single);
     const replyToId = replyTo?.id ?? null;
@@ -546,12 +558,13 @@ export function Composer({
               burn,
               replyToId,
               clientMessageId,
+              silent,
             })),
             ciphertext: null,
           };
         }
         return {
-          ...(await chat.send(room.id, payload, single, burn, replyToId, clientMessageId)),
+          ...(await chat.send(room.id, payload, single, burn, replyToId, clientMessageId, silent)),
           direction: 'out',
           envelope: null,
         };
@@ -560,6 +573,7 @@ export function Composer({
     fail('');
     onCancelReply?.();
     set({ global, pref, burn: { mode: 'off' } });
+    if (silent) hub.notify('已静音发送（对方不会响铃提醒）');
   }
 
   function applyMention(member: MentionMember) {
@@ -589,7 +603,8 @@ export function Composer({
     });
   }
 
-  async function send() {
+  async function send(silent = false) {
+    setSendMenuOpen(false);
     if (disabledReason) return;
     const trimmed = text.trim();
     const mentions =
@@ -665,17 +680,23 @@ export function Composer({
 
     if (!options || busy || (draftFiles.length === 0 && !trimmed)) return;
     try {
-      enqueue(options, trimmed, draftFiles, async (signal, onProgress) => {
-        const base: Payload = draftFiles.length
-          ? await uploadFiles(draftFiles, trimmed || undefined, {
-              originalImage,
-              localPreview: options.burn.mode === 'off',
-              onProgress,
-              signal,
-            })
-          : { type: 'text', text: trimmed };
-        return mentions ? { ...base, mentions } : base;
-      });
+      enqueue(
+        options,
+        trimmed,
+        draftFiles,
+        async (signal, onProgress) => {
+          const base: Payload = draftFiles.length
+            ? await uploadFiles(draftFiles, trimmed || undefined, {
+                originalImage,
+                localPreview: options.burn.mode === 'off',
+                onProgress,
+                signal,
+              })
+            : { type: 'text', text: trimmed };
+          return mentions ? { ...base, mentions } : base;
+        },
+        silent,
+      );
     } catch (e) {
       fail(explain(e));
       return;
@@ -722,7 +743,21 @@ export function Composer({
       field.setSelectionRange(start + prefix.length, start + prefix.length + selected.length);
     }
     updateDraft(field);
+    setHasSelection(false);
   }
+
+  function syncSelection(field: HTMLTextAreaElement) {
+    const start = field.selectionStart ?? 0;
+    const end = field.selectionEnd ?? 0;
+    setHasSelection(end > start && field.value.slice(start, end).trim().length > 0);
+  }
+
+  useEffect(() => {
+    if (!sendMenuOpen) return;
+    const close = () => setSendMenuOpen(false);
+    window.addEventListener('click', close);
+    return () => window.removeEventListener('click', close);
+  }, [sendMenuOpen]);
 
   const inserted = useRef(false);
   const disabled = !!busy || !options || !!disabledReason;
@@ -785,6 +820,36 @@ export function Composer({
       {/* 底部输入区：悬浮圆角输入岛 + 圆形发送/语音按钮 */}
       <footer className="shrink-0 px-2.5 pt-1.5 pb-[max(0.65rem,env(safe-area-inset-bottom))] md:px-5 md:pb-4">
         <div className="relative mx-auto max-w-[46rem]">
+          {/* 选中文字时的 Telegram 风格浮动富文本格式工具条 */}
+          {hasSelection && !recording && mentionCandidates.length === 0 && (
+            <div
+              role="toolbar"
+              aria-label="文字格式工具栏"
+              onMouseDown={(e) => e.preventDefault()}
+              className="tg-animate-pop tg-menu-shadow absolute bottom-full left-12 z-30 mb-2 inline-flex items-center gap-0.5 rounded-full border border-border/80 bg-card px-1.5 py-1"
+            >
+              {[
+                { label: '加粗 (Ctrl+B)', Icon: Bold, run: () => wrapSelection('**') },
+                { label: '斜体 (Ctrl+I)', Icon: Italic, run: () => wrapSelection('*') },
+                { label: '删除线 (Ctrl+Shift+X)', Icon: Strikethrough, run: () => wrapSelection('~~') },
+                { label: '行内代码 (Ctrl+E)', Icon: Code, run: () => wrapSelection('`') },
+                { label: '隐藏剧透 (Ctrl+Shift+P)', Icon: EyeOff, run: () => wrapSelection('||') },
+                { label: '插入超链接', Icon: Link2, run: () => wrapSelection('[', '](https://)') },
+              ].map(({ label, Icon, run }) => (
+                <button
+                  key={label}
+                  type="button"
+                  aria-label={label}
+                  title={label}
+                  onClick={run}
+                  className="grid size-7.5 place-items-center rounded-full text-foreground/85 transition-colors hover:bg-muted hover:text-primary"
+                >
+                  <Icon size={14.5} />
+                </button>
+              ))}
+            </div>
+          )}
+
           {/* 群聊 @提及 自动补全浮层 */}
           {mentionCandidates.length > 0 && !recording && (
             <div
@@ -1223,7 +1288,14 @@ export function Composer({
                   className="max-h-40 min-h-10 min-w-0 flex-1 resize-none border-0 bg-transparent px-2 py-2 text-[15px] leading-6 focus-visible:outline-none md:text-[14.5px]"
                   value={text}
                   readOnly={!!busy}
-                  onChange={(e) => updateDraft(e.currentTarget)}
+                  onChange={(e) => {
+                    updateDraft(e.currentTarget);
+                    syncSelection(e.currentTarget);
+                  }}
+                  onSelect={(e) => syncSelection(e.currentTarget)}
+                  onMouseUp={(e) => syncSelection(e.currentTarget)}
+                  onKeyUp={(e) => syncSelection(e.currentTarget)}
+                  onBlur={() => setHasSelection(false)}
                   onPaste={(e) => {
                     const files = Array.from(e.clipboardData.items)
                       .filter((it) => it.kind === 'file')
@@ -1341,12 +1413,17 @@ export function Composer({
 
                     if (
                       e.key === 'Enter' &&
-                      !e.shiftKey &&
                       !e.nativeEvent.isComposing &&
                       matchMedia('(min-width:768px) and (pointer:fine)').matches
                     ) {
-                      e.preventDefault();
-                      void send();
+                      const shouldSend =
+                        prefs.sendKey === 'ctrl_enter'
+                          ? e.ctrlKey || e.metaKey
+                          : !e.shiftKey && !e.ctrlKey && !e.metaKey;
+                      if (shouldSend) {
+                        e.preventDefault();
+                        void send();
+                      }
                     }
                   }}
                 />
@@ -1404,16 +1481,56 @@ export function Composer({
                   <Mic size={20} />
                 </Button>
               ) : (
-                <Button
-                  type="button"
-                  aria-label={editing ? '保存编辑' : '发送'}
-                  title={editing ? '保存编辑' : '发送消息'}
-                  className="tg-float size-12 min-h-0 min-w-0 shrink-0 rounded-full p-0 transition-transform hover:scale-[1.03] disabled:scale-100 disabled:opacity-40"
-                  disabled={!canSend}
-                  onClick={() => void send()}
-                >
-                  {editing ? <Check size={20} /> : <Send size={19} className="-ml-0.5" />}
-                </Button>
+                <div className="relative shrink-0">
+                  {sendMenuOpen && !editing && (
+                    <div
+                      role="menu"
+                      aria-label="发送方式"
+                      onClick={(e) => e.stopPropagation()}
+                      className="tg-animate-pop tg-menu-shadow absolute right-0 bottom-full z-40 mb-2 w-44 rounded-2xl border border-border/80 bg-card p-1.5"
+                    >
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => void send(false)}
+                        className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-[13px] font-medium transition-colors hover:bg-muted"
+                      >
+                        <Send size={14} className="text-primary" />
+                        <span>正常发送</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => void send(true)}
+                        className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-[13px] font-medium transition-colors hover:bg-muted"
+                      >
+                        <BellOff size={14} className="text-muted-foreground" />
+                        <span>静音发送</span>
+                      </button>
+                    </div>
+                  )}
+                  <Button
+                    type="button"
+                    aria-label={editing ? '保存编辑' : '发送'}
+                    title={
+                      editing
+                        ? '保存编辑'
+                        : prefs.sendKey === 'ctrl_enter'
+                          ? '发送消息（Ctrl/Cmd+Enter，右键可静音发送）'
+                          : '发送消息（Enter，右键可静音发送）'
+                    }
+                    className="tg-float size-12 min-h-0 min-w-0 shrink-0 rounded-full p-0 transition-transform hover:scale-[1.03] disabled:scale-100 disabled:opacity-40"
+                    disabled={!canSend}
+                    onClick={() => void send(false)}
+                    onContextMenu={(e) => {
+                      if (editing || !canSend) return;
+                      e.preventDefault();
+                      setSendMenuOpen((v) => !v);
+                    }}
+                  >
+                    {editing ? <Check size={20} /> : <Send size={19} className="-ml-0.5" />}
+                  </Button>
+                </div>
               )}
             </div>
           )}

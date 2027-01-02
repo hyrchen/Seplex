@@ -17,6 +17,7 @@ it('解析邀请链接并优先使用片段邀请码', () => {
   expect(route('#/register?invite=A%2BB', '?invite=C')).toEqual({
     page: 'register',
     invite: 'A+B',
+    join: '',
     room: '',
     msg: '',
   });
@@ -27,8 +28,16 @@ it('解析邀请链接并优先使用片段邀请码', () => {
   expect(route('#/chat?room=group:1&msg=m2', '')).toEqual({
     page: 'chat',
     invite: '',
+    join: '',
     room: 'group:1',
     msg: 'm2',
+  });
+  expect(route('#/chat?join=grp_invite_123', '')).toEqual({
+    page: 'chat',
+    invite: '',
+    join: 'grp_invite_123',
+    room: '',
+    msg: '',
   });
   expect(route('#/unknown', '').page).toBe('login');
 });

@@ -14,6 +14,7 @@ const group: GroupDetail = {
   ownerId: 'a',
   avatarId: null,
   autoClearDays: null,
+  muteAll: false,
   createdAt: now,
   members: [],
 };

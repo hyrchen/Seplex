@@ -102,6 +102,11 @@ export function createWsHub(opts: {
         }
         const result = wsClientFrameSchema.safeParse(json);
         if (!result.success) return;
+        if (result.data.type === 'ping') {
+          heartbeat();
+          send(c, 'pong', {});
+          return;
+        }
         if (result.data.type === 'typing') {
           const { toUserId } = result.data.data;
           if (toUserId !== userId) sendToUser(toUserId, 'typing', { fromUserId: userId, toUserId });

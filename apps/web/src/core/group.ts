@@ -27,6 +27,7 @@ export interface GroupSend {
   attachmentIds?: string[];
   replyToId?: string | null;
   clientMessageId?: string;
+  silent?: boolean;
 }
 export function needsRotation(state: {
   createdAt: number;
@@ -244,6 +245,7 @@ export async function createGroupMessaging(ctx: {
       attachmentIds,
       ...(input.replyToId ? { replyToId: input.replyToId } : {}),
       ...(input.clientMessageId !== undefined ? { clientMessageId: input.clientMessageId } : {}),
+      ...(input.silent ? { silent: true } : {}),
     });
     performance.measure('seplex:group-post', { start: posted });
     return message;

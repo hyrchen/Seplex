@@ -1119,4 +1119,103 @@ describe('WebSocket、权限、日志脱敏与持久化', () => {
     ).toBe(200);
     expect(aliceId).toBeTruthy();
   });
+
+  it('WS ping/pong 心跳、Permissions-Policy 麦克风放行、归档会话与设备重命名/一键注销其他设备', async () => {
+    const s = await tracked();
+    const { client: admin } = await setupAdmin(s);
+    const { client: alice } = await makeUser(s, admin, ALICE);
+    const { client: bob, userId: bobId } = await makeUser(s, admin, BOB);
+    const devA1 = await addDevice(alice, 'Alice Laptop', 41);
+    const devA2 = await addDevice(alice, 'Alice Phone', 42);
+    const devB = await addDevice(bob, 'Bob Desktop', 43);
+
+    // 1. Permissions-Policy 放行同源麦克风以支持语音录制
+    const health = await fetch(s.baseUrl + '/healthz');
+    expect(health.headers.get('permissions-policy')).toContain('microphone=(self)');
+
+    // 2. WebSocket ping -> pong 心跳响应
+    const ws = new WebSocket(`${s.wsUrl}/ws?deviceId=${encodeURIComponent(devA1)}`, {
+      headers: { cookie: alice.cookie! },
+    });
+    await new Promise<void>((resolve, reject) => {
+      ws.once('open', () => resolve());
+      ws.once('error', reject);
+    });
+    const pongPromise = new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('pong timeout')), 3000);
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(String(raw)) as { type?: string };
+        if (msg.type === 'pong') {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+    });
+    ws.send(JSON.stringify({ type: 'ping', data: {} }));
+    await pongPromise;
+    ws.close();
+
+    // 3. 会话归档与取消归档
+    const aliceDev1 = createApiClient(s.baseUrl, alice.cookie, devA1);
+    const wsBob = new WebSocket(`${s.wsUrl}/ws?deviceId=${encodeURIComponent(devB)}`, {
+      headers: { cookie: bob.cookie! },
+    });
+    await new Promise<void>((resolve, reject) => {
+      wsBob.once('open', () => resolve());
+      wsBob.once('error', reject);
+    });
+    const silentEventPromise = new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('silent message timeout')), 3000);
+      wsBob.on('message', (raw) => {
+        const msg = JSON.parse(String(raw)) as { type?: string; data?: { silent?: boolean } };
+        if (msg.type === 'message.new' && msg.data?.silent === true) {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+    });
+    expect(
+      (
+        await aliceDev1.request('POST', '/api/messages', {
+          toUserId: bobId,
+          senderDeviceId: devA1,
+          burn: { mode: 'off' },
+          retention: { mode: 'forever' },
+          silent: true,
+          envelopes: [{ recipientDeviceId: devB, olmType: 0, ciphertext: randomKeyB64(24) }],
+        })
+      ).status,
+    ).toBe(201);
+    await silentEventPromise;
+    wsBob.close();
+
+    const archOn = await alice.request('PUT', `/api/rooms/${bobId}/preference`, { archived: true });
+    expect(archOn.status).toBe(200);
+    expect(archOn.data).toMatchObject({ preference: { archived: true } });
+    const convs = await alice.request('GET', '/api/conversations');
+    expect(convs.data).toMatchObject({
+      conversations: [expect.objectContaining({ peer: expect.objectContaining({ id: bobId }), archived: true })],
+    });
+
+    // 4. 设备重命名与注销所有其他设备
+    const renamed = await aliceDev1.request('PATCH', `/api/devices/${devA1}`, {
+      name: 'Workstation Pro',
+    });
+    expect(renamed.status).toBe(200);
+    expect(renamed.data).toMatchObject({ device: { id: devA1, name: 'Workstation Pro' } });
+
+    const aliceOtherSession = createApiClient(s.baseUrl);
+    expect((await aliceOtherSession.request('POST', '/api/auth/login', ALICE)).status).toBe(200);
+
+    const revoked = await aliceDev1.request('DELETE', '/api/devices/others');
+    expect(revoked.status).toBe(200);
+    expect(revoked.data).toEqual({ removedCount: 1 });
+
+    const remaining = await aliceDev1.request('GET', '/api/devices');
+    expect(remaining.data).toMatchObject({
+      devices: [{ id: devA1, name: 'Workstation Pro' }],
+    });
+    expect((await aliceOtherSession.request('GET', '/api/auth/me')).status).toBe(401);
+    expect(devA2).toBeTruthy();
+  });
 });

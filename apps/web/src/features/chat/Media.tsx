@@ -10,6 +10,7 @@ import {
   FileSpreadsheet,
   FileText,
   File as FileIcon,
+  Headphones,
   Loader2,
   Pause,
   Play,
@@ -27,6 +28,7 @@ import {
   type Payload,
 } from '@/core/messaging';
 import { cn } from '@/lib/utils';
+import { globalAudio, useGlobalAudio } from './AudioBar';
 import { Markdown } from './Markdown';
 import { dimensions } from './model';
 
@@ -37,6 +39,18 @@ export type VisualMedia =
 export type ImageItem = Extract<Payload, { type: 'image' }>['attachment'];
 export type FilePayload = Extract<Payload, { type: 'file' }>;
 export type VoicePayload = Extract<Payload, { type: 'voice' }>;
+
+export interface ConversationGallery {
+  items: VisualMedia[];
+  findIndex: (attachmentId: string) => number;
+}
+
+export function isAudioFilePayload(file: FilePayload): boolean {
+  return (
+    /^audio\//i.test(file.attachment.mime) ||
+    /\.(mp3|wav|ogg|m4a|flac|aac|opus)$/i.test(file.attachment.filename || '')
+  );
+}
 
 // 只交给本次发送的首个普通预览，不持久化、不按附件 ID 跨会话共享。
 const localPreviews = new WeakMap<AttachmentRef, Blob>();
@@ -258,6 +272,49 @@ function triggerDownload(blob: Blob, filename: string) {
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+
+/**
+ * 供右键菜单调用：解密并下载单张图片或视频
+ */
+export async function downloadVisualMedia(media: VisualMedia): Promise<void> {
+  const controller = new AbortController();
+  const blob = await fetchDecryptedBlob(media.attachment, controller.signal);
+  const ext =
+    media.attachment.mime.split('/')[1]?.replace(/[^a-z0-9]/gi, '') ||
+    (media.type === 'video' ? 'mp4' : 'jpg');
+  const name =
+    media.attachment.filename || `seplex-${media.attachment.attachmentId.slice(0, 8)}.${ext}`;
+  triggerDownload(blob, name);
+}
+
+/**
+ * 供右键菜单调用：解密图片并转为 PNG 写入系统剪贴板
+ */
+export async function copyVisualImageToClipboard(media: Extract<Payload, { type: 'image' }>): Promise<void> {
+  if (typeof ClipboardItem === 'undefined' || !navigator.clipboard?.write) {
+    throw new Error('当前浏览器不支持直接复制图片到剪贴板');
+  }
+  const controller = new AbortController();
+  const blob = await fetchDecryptedBlob(media.attachment, controller.signal);
+  let pngBlob: Blob = blob;
+  if (blob.type !== 'image/png') {
+    const bmp = await createImageBitmap(blob);
+    try {
+      const canvas = document.createElement('canvas');
+      canvas.width = bmp.width;
+      canvas.height = bmp.height;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) throw new Error('无法转换图片格式');
+      ctx.drawImage(bmp, 0, 0);
+      pngBlob = await new Promise<Blob>((ok, fail) =>
+        canvas.toBlob((b) => (b ? ok(b) : fail(new Error('图片编码失败'))), 'image/png'),
+      );
+    } finally {
+      bmp.close();
+    }
+  }
+  await navigator.clipboard.write([new ClipboardItem({ 'image/png': pngBlob })]);
 }
 
 function Asset({
@@ -666,111 +723,211 @@ export function FileCard({
   );
 }
 
-const SPEEDS = [1, 1.5, 2] as const;
+/**
+ * 音频文件内联播放器（委托全局 AudioBar 播放，切会话/滚动不断流，支持进度拖动与解密下载）
+ */
+export function AudioFileCard({
+  file,
+  inverse = false,
+  compact = false,
+  audioMeta,
+}: {
+  file: FilePayload;
+  inverse?: boolean;
+  compact?: boolean;
+  audioMeta?: { roomKey?: string; messageId?: string; senderName?: string };
+}) {
+  const audio = useGlobalAudio();
+  const [downloading, setDownloading] = useState(false);
+  const [dlError, setDlError] = useState(false);
+  const fileName = file.attachment.filename || '音频文件';
+  const trackId = `audio:${file.attachment.attachmentId}`;
+  const isCurrent = audio.track?.trackId === trackId;
+  const playing = isCurrent && audio.playing;
+  const loading = isCurrent && audio.loading;
+  const error = dlError || (isCurrent && audio.error);
+  const currentSec = isCurrent ? audio.currentTime : 0;
+  const durationSec = isCurrent ? audio.duration : 0;
+
+  function togglePlay(e: React.MouseEvent) {
+    e.stopPropagation();
+    void globalAudio.toggle({
+      trackId,
+      title: fileName,
+      subtitle: audioMeta?.senderName,
+      kind: 'audio',
+      roomKey: audioMeta?.roomKey,
+      messageId: audioMeta?.messageId,
+      attachment: file.attachment,
+    });
+  }
+
+  async function download(e: React.MouseEvent) {
+    e.stopPropagation();
+    if (downloading) return;
+    setDownloading(true);
+    setDlError(false);
+    try {
+      const controller = new AbortController();
+      const blob = await fetchDecryptedBlob(file.attachment, controller.signal);
+      triggerDownload(blob, fileName);
+    } catch {
+      setDlError(true);
+    } finally {
+      setDownloading(false);
+    }
+  }
+
+  const ratio = durationSec > 0 ? Math.min(100, (currentSec / durationSec) * 100) : 0;
+
+  return (
+    <div
+      onDoubleClick={(e) => e.stopPropagation()}
+      className={cn(
+        'flex w-full min-w-[232px] max-w-[310px] items-center gap-2.5 rounded-xl',
+        compact
+          ? 'border border-border/70 bg-muted/35 p-2.5'
+          : inverse
+            ? 'bg-white/12 px-2.5 py-2'
+            : 'bg-muted/65 px-2.5 py-2',
+      )}
+    >
+      <button
+        type="button"
+        aria-label={playing ? `暂停 ${fileName}` : `播放 ${fileName}`}
+        onClick={togglePlay}
+        className={cn(
+          'grid size-10 shrink-0 place-items-center rounded-full transition-transform active:scale-95',
+          inverse ? 'bg-white text-primary' : 'bg-primary text-primary-foreground',
+        )}
+      >
+        {loading ? (
+          <Loader2 size={17} className="animate-spin" />
+        ) : playing ? (
+          <Pause size={17} />
+        ) : (
+          <Play size={17} className="ml-0.5" />
+        )}
+      </button>
+
+      <div className="min-w-0 flex-1 space-y-1">
+        <div className="flex items-center gap-1.5">
+          <Headphones
+            size={12.5}
+            className={cn('shrink-0', inverse ? 'text-white/75' : 'text-primary')}
+          />
+          <span className="truncate text-[13px] font-medium" title={fileName}>
+            {fileName}
+          </span>
+        </div>
+        <div className="flex items-center gap-2">
+          <input
+            type="range"
+            aria-label="音频播放进度"
+            min={0}
+            max={100}
+            step={0.5}
+            value={ratio}
+            disabled={!isCurrent || durationSec <= 0}
+            onClick={(e) => e.stopPropagation()}
+            onChange={(e) => {
+              if (!isCurrent || durationSec <= 0) return;
+              globalAudio.seekRatio(Number(e.target.value) / 100);
+            }}
+            className={cn(
+              'h-1.5 min-w-0 flex-1 cursor-pointer accent-primary',
+              inverse && 'accent-white',
+            )}
+          />
+        </div>
+        <div
+          className={cn(
+            'flex items-center justify-between text-[11px] tabular-nums',
+            error ? 'text-destructive' : inverse ? 'text-white/75' : 'text-muted-foreground',
+          )}
+        >
+          <span>
+            {error
+              ? '音频加载失败'
+              : durationSec > 0
+                ? `${formatDuration(currentSec)} / ${formatDuration(durationSec)}`
+                : formatBytes(file.attachment.size)}
+          </span>
+          {durationSec > 0 && <span>{formatBytes(file.attachment.size)}</span>}
+        </div>
+      </div>
+
+      <button
+        type="button"
+        aria-label={`下载 ${fileName}`}
+        title="下载音频"
+        disabled={downloading}
+        onClick={(e) => void download(e)}
+        className={cn(
+          'grid size-7.5 shrink-0 place-items-center rounded-full transition-colors',
+          inverse
+            ? 'text-white/80 hover:bg-white/15 hover:text-white'
+            : 'text-muted-foreground hover:bg-muted hover:text-foreground',
+        )}
+      >
+        {downloading ? <Loader2 size={14} className="animate-spin" /> : <Download size={14.5} />}
+      </button>
+    </div>
+  );
+}
 
 /**
- * 语音消息波形播放器（支持倍速播放 1x / 1.5x / 2x 与进度点选）
+ * 语音消息波形播放器（委托全局 AudioBar 播放，支持 1x / 1.5x / 2x 与进度点选）
  */
 export function VoicePlayer({
   voice,
   inverse = false,
+  audioMeta,
 }: {
   voice: VoicePayload;
   inverse?: boolean;
+  audioMeta?: { roomKey?: string; messageId?: string; senderName?: string };
 }) {
-  const [url, setUrl] = useState('');
-  const [loading, setLoading] = useState(false);
-  const [playing, setPlaying] = useState(false);
-  const [error, setError] = useState(false);
-  const [progress, setProgress] = useState(0);
-  const [currentSec, setCurrentSec] = useState(0);
-  const [speedIdx, setSpeedIdx] = useState(0);
-  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const audio = useGlobalAudio();
+  const trackId = `voice:${voice.attachment.attachmentId}`;
+  const isCurrent = audio.track?.trackId === trackId;
+  const loading = isCurrent && audio.loading;
+  const playing = isCurrent && audio.playing;
+  const error = isCurrent && audio.error;
+  const totalDuration =
+    isCurrent && audio.duration > 0 ? audio.duration : (voice.attachment.duration ?? 1);
+  const currentSec = isCurrent ? audio.currentTime : 0;
+  const progress = totalDuration > 0 ? Math.min(1, currentSec / totalDuration) : 0;
+  const speed = audio.speed;
 
-  const totalDuration = voice.attachment.duration ?? 1;
   const bars =
     voice.waveform && voice.waveform.length >= 8
       ? voice.waveform.slice(0, 28).map((v) => Math.round(v <= 1 ? v * 100 : v))
       : Array.from({ length: 28 }, (_, i) => 24 + ((i * 37) % 66));
 
-  useEffect(() => {
-    return () => {
-      if (audioRef.current) {
-        audioRef.current.pause();
-        audioRef.current = null;
-      }
-      if (url) URL.revokeObjectURL(url);
-    };
-  }, [url]);
-
-  async function ensureAudio(): Promise<HTMLAudioElement> {
-    if (audioRef.current && url) return audioRef.current;
-    setLoading(true);
-    setError(false);
-    try {
-      const controller = new AbortController();
-      const blob = await fetchDecryptedBlob(voice.attachment, controller.signal);
-      const nextUrl = URL.createObjectURL(blob);
-      setUrl(nextUrl);
-      const audio = new Audio(nextUrl);
-      audio.playbackRate = SPEEDS[speedIdx] ?? 1;
-      audio.ontimeupdate = () => {
-        const dur = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : totalDuration;
-        setCurrentSec(audio.currentTime);
-        setProgress(dur > 0 ? Math.min(1, audio.currentTime / dur) : 0);
-      };
-      audio.onended = () => {
-        setPlaying(false);
-        setProgress(0);
-        setCurrentSec(0);
-      };
-      audio.onerror = () => {
-        setPlaying(false);
-        setError(true);
-      };
-      audioRef.current = audio;
-      return audio;
-    } catch {
-      setError(true);
-      throw new Error('语音加载失败');
-    } finally {
-      setLoading(false);
-    }
-  }
-
-  async function togglePlay(e: React.MouseEvent) {
+  function togglePlay(e: React.MouseEvent) {
     e.stopPropagation();
-    try {
-      const audio = await ensureAudio();
-      if (playing) {
-        audio.pause();
-        setPlaying(false);
-      } else {
-        await audio.play();
-        setPlaying(true);
-      }
-    } catch {
-      setPlaying(false);
-    }
+    void globalAudio.toggle({
+      trackId,
+      title: audioMeta?.senderName ? `${audioMeta.senderName} 的语音消息` : '语音消息',
+      kind: 'voice',
+      roomKey: audioMeta?.roomKey,
+      messageId: audioMeta?.messageId,
+      attachment: voice.attachment,
+      fallbackDuration: voice.attachment.duration ?? 1,
+    });
   }
 
   function seek(ratio: number, e: React.MouseEvent) {
     e.stopPropagation();
-    const audio = audioRef.current;
-    if (!audio) return;
-    const dur = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : totalDuration;
-    audio.currentTime = Math.max(0, Math.min(dur, dur * ratio));
-    setProgress(ratio);
+    if (!isCurrent) return;
+    globalAudio.seekRatio(ratio);
   }
 
   function cycleSpeed(e: React.MouseEvent) {
     e.stopPropagation();
-    const nextIdx = (speedIdx + 1) % SPEEDS.length;
-    setSpeedIdx(nextIdx);
-    if (audioRef.current) audioRef.current.playbackRate = SPEEDS[nextIdx] ?? 1;
+    globalAudio.cycleSpeed();
   }
-
-  const speed = SPEEDS[speedIdx] ?? 1;
 
   return (
     <div
@@ -780,7 +937,7 @@ export function VoicePlayer({
       <button
         type="button"
         aria-label={playing ? '暂停语音' : '播放语音'}
-        onClick={(e) => void togglePlay(e)}
+        onClick={togglePlay}
         className={cn(
           'grid size-10 shrink-0 place-items-center rounded-full transition-transform active:scale-95',
           inverse
@@ -880,6 +1037,8 @@ export function Content({
   inverse = false,
   inlineTail,
   highlight = '',
+  gallery,
+  audioMeta,
 }: {
   payload: Payload;
   onReady?: () => void;
@@ -887,8 +1046,22 @@ export function Content({
   inverse?: boolean;
   inlineTail?: React.ReactNode;
   highlight?: string;
+  gallery?: ConversationGallery;
+  audioMeta?: { roomKey?: string; messageId?: string; senderName?: string };
 }) {
-  const [lightboxIdx, setLightboxIdx] = useState<number | null>(null);
+  const [lightbox, setLightbox] = useState<{ items: VisualMedia[]; index: number } | null>(null);
+
+  function openGalleryAt(localItems: VisualMedia[], localIdx: number) {
+    const target = localItems[localIdx];
+    if (gallery && target) {
+      const globalIdx = gallery.findIndex(target.attachment.attachmentId);
+      if (globalIdx >= 0) {
+        setLightbox({ items: gallery.items, index: globalIdx });
+        return;
+      }
+    }
+    setLightbox({ items: localItems, index: localIdx });
+  }
 
   if (payload.type === 'text') {
     return (
@@ -904,7 +1077,11 @@ export function Content({
   if (payload.type === 'file') {
     return (
       <div className="space-y-1.5">
-        <FileCard file={payload} inverse={inverse} />
+        {isAudioFilePayload(payload) ? (
+          <AudioFileCard file={payload} inverse={inverse} audioMeta={audioMeta} />
+        ) : (
+          <FileCard file={payload} inverse={inverse} />
+        )}
         {payload.text && (
           <div className="text-[15px] leading-[1.48]">
             <Markdown text={payload.text} inverse={inverse} highlight={highlight} />
@@ -915,7 +1092,7 @@ export function Content({
   }
 
   if (payload.type === 'voice') {
-    return <VoicePlayer voice={payload} inverse={inverse} />;
+    return <VoicePlayer voice={payload} inverse={inverse} audioMeta={audioMeta} />;
   }
 
   if (payload.type === 'album') {
@@ -940,7 +1117,7 @@ export function Content({
                 media={item}
                 preview
                 square
-                expand={() => setLightboxIdx(idx)}
+                expand={() => openGalleryAt(items, idx)}
               />
             </div>
           ))}
@@ -950,11 +1127,11 @@ export function Content({
             <Markdown text={payload.text} inverse={inverse} highlight={highlight} />
           </div>
         )}
-        {lightboxIdx !== null && (
+        {lightbox && (
           <LightboxModal
-            items={items}
-            initialIndex={lightboxIdx}
-            onClose={() => setLightboxIdx(null)}
+            items={lightbox.items}
+            initialIndex={lightbox.index}
+            onClose={() => setLightbox(null)}
           />
         )}
       </div>
@@ -972,12 +1149,12 @@ export function Content({
 
   return (
     <div className="relative grid w-fit max-w-full justify-items-start gap-1.5">
-      <Asset media={payload} preview expand={() => setLightboxIdx(0)} />
+      <Asset media={payload} preview expand={() => openGalleryAt([payload], 0)} />
       {payload.type === 'video' && (
         <button
           type="button"
           className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[11px] font-medium opacity-75 hover:opacity-100"
-          onClick={() => setLightboxIdx(0)}
+          onClick={() => openGalleryAt([payload], 0)}
         >
           <Expand size={11.5} />
           全屏播放
@@ -988,8 +1165,12 @@ export function Content({
           <Markdown text={payload.text} inverse={inverse} highlight={highlight} />
         </div>
       )}
-      {lightboxIdx !== null && (
-        <LightboxModal items={[payload]} onClose={() => setLightboxIdx(null)} />
+      {lightbox && (
+        <LightboxModal
+          items={lightbox.items}
+          initialIndex={lightbox.index}
+          onClose={() => setLightbox(null)}
+        />
       )}
     </div>
   );

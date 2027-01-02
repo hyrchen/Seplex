@@ -13,12 +13,14 @@ import {
   ArrowLeft,
   AtSign,
   Bookmark,
+  Calendar,
   ChevronDown,
   ChevronUp,
   Clock,
   Copy,
   Forward,
   Info,
+  List,
   MessageSquare,
   PanelRight,
   Pin,
@@ -37,10 +39,12 @@ import { explain, formatDateTime, userDisplayName } from '@/lib/account';
 import {
   addRoomMention,
   getRoomMentions,
+  getUserTrustState,
   indexLocalMessage,
   removeLocalIndexedMessage,
   removeRoomMention,
   setRoomPreview,
+  useLocalRoomMeta,
 } from '@/lib/chat-prefs';
 import { ApiError } from '@/core/api';
 import type { Payload, ReplyQuote } from '@/core/messaging';
@@ -64,16 +68,25 @@ import { Management, RoomInfoPanel } from './People';
 import { Verify } from './Verify';
 import { MessageBubble } from './MessageBubble';
 import { Composer } from './Composer';
-import { Content, isRasterImage } from './Media';
+import {
+  Content,
+  copyVisualImageToClipboard,
+  downloadVisualMedia,
+  isRasterImage,
+  type ConversationGallery,
+  type VisualMedia,
+} from './Media';
 import { Panel } from './Panel';
 import {
   EditHistoryModal,
   ForwardModal,
   MessageContextMenu,
   MessageInfoModal,
+  PinnedMessagesModal,
   RepliesModal,
   UserProfileModal,
   type ContextMenuState,
+  type ForwardItem,
 } from './MessageActions';
 
 function LocalPreview({ file }: { file: File }) {
@@ -144,6 +157,7 @@ export function Conversation({
   const { chat } = hub;
   const self = selfUser.id;
   const isAdmin = selfUser.role === 'admin';
+  const localMetaTick = useLocalRoomMeta();
 
   const [group, detail] = useState<GroupDetail>(),
     [messages, set] = useState<Message[]>([]),
@@ -157,7 +171,7 @@ export function Conversation({
     [loading, busy] = useState(false),
     [resolvedPayloads, setResolvedPayloads] = useState<Map<string, Payload>>(() => new Map());
 
-  // 头像、昵称、简介与角色映射（用于聊天页双方头像、名片弹窗与私聊权限判断）
+  // 头像、昵称、简介、角色与设备列表映射（用于聊天页双方头像、名片弹窗、私聊权限与核验标记）
   const [userDirectory, setUserDirectory] = useState<
     Map<
       string,
@@ -167,6 +181,7 @@ export function Conversation({
         bio: string | null;
         avatarId: string | null;
         role: UserRole;
+        devices: Array<{ id: string; identityKey: string }>;
       }
     >
   >(() => new Map());
@@ -180,9 +195,13 @@ export function Conversation({
     [profileUserId, setProfileUserId] = useState<string>(),
     [verifyTarget, setVerifyTarget] = useState<{ id: string; name: string }>(),
     [pinIdx, setPinIdx] = useState(0),
+    [pinsModalOpen, setPinsModalOpen] = useState(false),
     [searchOpen, setSearchOpen] = useState(false),
     [searchTerm, setSearchTerm] = useState(''),
+    [searchSender, setSearchSender] = useState(''),
     [searchIdx, setSearchIdx] = useState(0),
+    [dateJumpOpen, setDateJumpOpen] = useState(false),
+    [dateJumpValue, setDateJumpValue] = useState(() => new Date().toISOString().slice(0, 10)),
     [stickyDate, setStickyDate] = useState(''),
     [showStickyDate, setShowStickyDate] = useState(false),
     [unreadBelow, setUnreadBelow] = useState(0);
@@ -198,7 +217,7 @@ export function Conversation({
     [menu, setMenu] = useState<ContextMenuState>(),
     [recallTarget, setRecallTarget] = useState<Message>(),
     [editHistoryTarget, setEditHistoryTarget] = useState<{ message: Message; payload?: Payload }>(),
-    [forwardPayloads, setForwardPayloads] = useState<Payload[]>(),
+    [forwardItems, setForwardItems] = useState<ForwardItem[]>(),
     [repliesTarget, setRepliesTarget] = useState<{ message: Message; payload?: Payload }>(),
     [selecting, setSelecting] = useState(false),
     [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set()),
@@ -218,6 +237,16 @@ export function Conversation({
   const detailVersion = useRef(0);
   const visibleError = historyError || error;
   const syncVersion = useRef(0);
+  const cursorRef = useRef<string | undefined>(undefined);
+  cursorRef.current = cursor;
+  const messagesRef = useRef<Message[]>(messages);
+  messagesRef.current = messages;
+
+  const expectedPinRoomKey = room.group
+    ? `group:${room.id}`
+    : room.id === self
+      ? `saved:${self}`
+      : `dm:${[self, room.id].sort().join(':')}`;
 
   const loadDirectory = useCallback(() => {
     void chat
@@ -232,6 +261,7 @@ export function Conversation({
             bio: string | null;
             avatarId: string | null;
             role: UserRole;
+            devices: Array<{ id: string; identityKey: string }>;
           }
         >();
         for (const u of res.users) {
@@ -241,6 +271,7 @@ export function Conversation({
             bio: u.bio,
             avatarId: u.avatarId,
             role: u.role,
+            devices: u.devices.map((d) => ({ id: d.id, identityKey: d.identityKey })),
           });
         }
         setUserDirectory(next);
@@ -441,13 +472,17 @@ export function Conversation({
           }
           break;
         case 'message.new':
-          if (!room.group && (e.data.senderId === room.id || e.data.recipientId === room.id)) {
+          if (
+            !room.group &&
+            ((e.data.senderId === room.id && e.data.recipientId === self) ||
+              (e.data.senderId === self && e.data.recipientId === room.id))
+          ) {
             if (!pinned.current && e.data.senderId !== self) setUnreadBelow((n) => n + 1);
             void load();
           }
           break;
         case 'pin.updated':
-          if (e.data.roomKey === roomKey(room)) loadPins();
+          if (e.data.roomKey === expectedPinRoomKey) loadPins();
           break;
         case 'group.event':
           if (room.group && e.data.groupId === room.id) {
@@ -463,7 +498,11 @@ export function Conversation({
           }
           break;
         case 'message.edited':
-          if (!room.group && (e.data.senderId === room.id || e.data.recipientId === room.id)) {
+          if (
+            !room.group &&
+            ((e.data.senderId === room.id && e.data.recipientId === self) ||
+              (e.data.senderId === self && e.data.recipientId === room.id))
+          ) {
             local.current.delete(e.data.messageId);
             void load();
           }
@@ -566,6 +605,7 @@ export function Conversation({
               return next !== undefined && next > m.readCount ? { ...m, readCount: next } : m;
             }),
           );
+          hub.refresh();
         })
         .catch(() => {
           for (const id of pending) reportedReads.current.delete(id);
@@ -596,30 +636,72 @@ export function Conversation({
     return () => observer.disconnect();
   }, []);
 
+  const scrollAndHighlight = useCallback((id: string) => {
+    const target = list.current?.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(id)}"]`);
+    if (!target) return false;
+    target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    setHighlightedId(id);
+    clearTimeout(highlightTimer.current);
+    highlightTimer.current = setTimeout(() => setHighlightedId(''), 1800);
+    return true;
+  }, []);
+
   const jumpToMessage = useCallback(
-    (id: string) => {
-      const target = list.current?.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(id)}"]`);
-      if (!target) {
-        hub.notify('目标消息尚未加载，请先点击顶部「加载更早消息」');
-        return;
+    async (id: string) => {
+      if (scrollAndHighlight(id)) return;
+      // 目标消息不在当前页时自动向前翻页拉取（最多 8 页），找到后平滑定位并高亮
+      for (let step = 0; step < 8; step++) {
+        const nextCursor = cursorRef.current;
+        if (!nextCursor || !active.current) break;
+        await load(nextCursor);
+        if (!active.current) return;
+        await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+        if (scrollAndHighlight(id)) return;
+        if (messagesRef.current.some((m) => m.id === id)) {
+          await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+          if (scrollAndHighlight(id)) return;
+        }
       }
-      target.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      setHighlightedId(id);
-      clearTimeout(highlightTimer.current);
-      highlightTimer.current = setTimeout(() => setHighlightedId(''), 1800);
+      hub.notify('目标消息较早或已被删除，暂未在历史记录中找到');
     },
-    [hub],
+    [hub, load, scrollAndHighlight],
   );
 
-  // 支持从拷贝的消息链接自动定位并高亮
+  // 支持按日期跳转历史（目标日期不在当前页时自动向前翻页拉取）
+  const jumpToDate = useCallback(
+    async (dateStr: string) => {
+      if (!dateStr) return;
+      const targetStart = new Date(`${dateStr}T00:00:00`).getTime();
+      if (!Number.isFinite(targetStart)) return;
+      const findMatch = () =>
+        messagesRef.current.find((m) => Date.parse(m.createdAt) >= targetStart);
+      for (let step = 0; step < 8; step++) {
+        const earliest = messagesRef.current[0];
+        if (!earliest || Date.parse(earliest.createdAt) <= targetStart) break;
+        const nextCursor = cursorRef.current;
+        if (!nextCursor || !active.current) break;
+        await load(nextCursor);
+        if (!active.current) return;
+        await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+      }
+      const hit = findMatch();
+      if (hit) {
+        setDateJumpOpen(false);
+        await jumpToMessage(hit.id);
+      } else {
+        hub.notify('该日期之后暂无聊天记录');
+      }
+    },
+    [hub, jumpToMessage, load],
+  );
+
+  // 支持从拷贝的消息链接或全局搜索结果自动跨页定位并高亮
   const jumpedTarget = useRef('');
   useEffect(() => {
     if (!targetMessageId || !ready || jumpedTarget.current === targetMessageId) return;
-    if (messages.some((m) => m.id === targetMessageId)) {
-      jumpedTarget.current = targetMessageId;
-      requestAnimationFrame(() => jumpToMessage(targetMessageId));
-    }
-  }, [targetMessageId, ready, messages, jumpToMessage]);
+    jumpedTarget.current = targetMessageId;
+    void jumpToMessage(targetMessageId);
+  }, [targetMessageId, ready, jumpToMessage]);
 
   function sent(m: Message, payload: Payload) {
     if (removed.current.has(m.id)) return;
@@ -768,13 +850,18 @@ export function Conversation({
     }
   }, [messages, resolvedPayloads, room, self, selfUser, nameOf]);
 
-  // 会话内关键词搜索（仅在本地已解密消息中匹配）
+  // 会话内关键词 + 发送者组合筛选（仅在本地已解密消息中匹配）
   const searchMatches = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
-    if (!searchOpen || !q) return [];
+    if (!searchOpen || (!q && !searchSender)) return [];
     const hits: string[] = [];
     for (const m of messages) {
       if (m.status === 'recalled' || m.status === 'destroyed' || m.burn.mode !== 'off') continue;
+      if (searchSender && m.senderId !== searchSender) continue;
+      if (!q) {
+        hits.push(m.id);
+        continue;
+      }
       const p = resolvedPayloads.get(m.id);
       if (!p) continue;
       const hay =
@@ -784,7 +871,7 @@ export function Conversation({
       if (hay.includes(q)) hits.push(m.id);
     }
     return hits;
-  }, [searchOpen, searchTerm, messages, resolvedPayloads]);
+  }, [searchOpen, searchTerm, searchSender, messages, resolvedPayloads]);
 
   const searchMatchSet = useMemo(() => new Set(searchMatches), [searchMatches]);
 
@@ -812,6 +899,7 @@ export function Conversation({
       if (searchOpen) {
         setSearchOpen(false);
         setSearchTerm('');
+        setSearchSender('');
       } else if (selecting) {
         exitSelectMode();
       }
@@ -933,21 +1021,87 @@ export function Conversation({
   }
 
   function batchForwardSelected() {
-    const payloads = selectedMessages
+    const items = selectedMessages
       .filter((m) => m.burn.mode === 'off')
-      .map((m) => resolvedPayloads.get(m.id))
-      .filter((p): p is Payload => !!p);
-    if (payloads.length === 0) {
+      .map((m) => {
+        const payload = resolvedPayloads.get(m.id);
+        return payload ? { payload, senderId: m.senderId, senderName: nameOf(m.senderId) } : null;
+      })
+      .filter((item): item is ForwardItem => !!item);
+    if (items.length === 0) {
       hub.notify('选中的消息中没有可转发的普通消息');
       return;
     }
-    setForwardPayloads(payloads);
+    setForwardItems(items);
     exitSelectMode();
   }
 
-  // 计算当前私聊是否被后台权限开关禁止（管理员与收藏夹不受限制）
+  async function copyImageFromPayload(p?: Payload) {
+    if (!p) return;
+    const img: Extract<Payload, { type: 'image' }> | null =
+      p.type === 'image'
+        ? p
+        : p.type === 'album' && p.attachments[0]
+          ? { type: 'image', attachment: p.attachments[0] }
+          : null;
+    if (!img) return;
+    try {
+      await copyVisualImageToClipboard(img);
+      hub.notify('已复制图片到剪贴板');
+    } catch (e) {
+      hub.notify(explain(e));
+    }
+  }
+
+  async function saveMediaFromPayload(p?: Payload) {
+    if (!p) return;
+    const media: VisualMedia | null =
+      p.type === 'image' || p.type === 'video'
+        ? p
+        : p.type === 'album' && p.attachments[0]
+          ? { type: 'image', attachment: p.attachments[0] }
+          : null;
+    if (!media) return;
+    try {
+      await downloadVisualMedia(media);
+      hub.notify(media.type === 'video' ? '开始保存视频' : '开始保存原图');
+    } catch (e) {
+      hub.notify(explain(e));
+    }
+  }
+
+  // 全会话已解密图片/视频合集（供 Lightbox 左右连续浏览整个会话的媒体画廊）
+  const conversationGallery = useMemo<ConversationGallery>(() => {
+    const items: VisualMedia[] = [];
+    const indexByAttachment = new Map<string, number>();
+    for (const m of messages) {
+      if (m.status === 'recalled' || m.status === 'destroyed' || m.burn.mode !== 'off') continue;
+      const p = resolvedPayloads.get(m.id);
+      if (!p) continue;
+      if (p.type === 'image' || p.type === 'video') {
+        indexByAttachment.set(p.attachment.attachmentId, items.length);
+        items.push(p);
+      } else if (p.type === 'album') {
+        for (const attachment of p.attachments) {
+          indexByAttachment.set(attachment.attachmentId, items.length);
+          items.push({ type: 'image', attachment });
+        }
+      }
+    }
+    return {
+      items,
+      findIndex: (attachmentId: string) => indexByAttachment.get(attachmentId) ?? -1,
+    };
+  }, [messages, resolvedPayloads]);
+
+  // 计算当前私聊或群聊是否受权限开关或全员禁言限制
   let disabledReason: string | undefined;
-  if (!room.group && !room.saved && !isAdmin) {
+  if (room.group && group?.muteAll && !isAdmin) {
+    const myGroupRole = groupMemberMap.get(self)?.role;
+    if (myGroupRole !== 'owner' && myGroupRole !== 'admin') {
+      disabledReason = '群主或管理员已开启全员禁言';
+    }
+  } else if (!room.group && !room.saved && !isAdmin) {
     const peerRole = room.peerRole ?? userDirectory.get(room.id)?.role;
     if (peerRole === 'admin' && !permissions.allowMemberAdminChat) {
       disabledReason = '管理员已关闭普通成员私聊管理员权限';
@@ -955,6 +1109,13 @@ export function Conversation({
       disabledReason = '管理员已关闭普通成员互相私聊权限';
     }
   }
+
+  const peerTrustState = useMemo(() => {
+    void localMetaTick;
+    if (room.group || room.saved) return 'unverified' as const;
+    const devs = userDirectory.get(room.id)?.devices ?? [];
+    return getUserTrustState(room.id, devs);
+  }, [room.group, room.saved, room.id, userDirectory, localMetaTick]);
 
   const roomTitle = group?.name ?? room.name;
   const roomAvatarId = room.group ? (group?.avatarId ?? room.avatarId) : (avatarOf(room.id) ?? room.avatarId);
@@ -1016,6 +1177,20 @@ export function Conversation({
         return `${actor} 将群名修改为「${String(ev.detail.name ?? '')}」`;
       case 'group_avatar_updated':
         return ev.detail.removed ? `${actor} 移除了群头像` : `${actor} 更新了群头像`;
+      case 'member_role_updated': {
+        const tid = String(ev.detail.targetUserId ?? '');
+        const targetName = tid === self ? '你' : nameOf(tid);
+        return ev.detail.role === 'admin'
+          ? `${actor} 将 ${targetName} 设为群管理员`
+          : `${actor} 取消了 ${targetName} 的群管理员身份`;
+      }
+      case 'owner_transferred': {
+        const tid = String(ev.detail.targetUserId ?? '');
+        const targetName = tid === self ? '你' : nameOf(tid);
+        return `${actor} 将群主转让给了 ${targetName}`;
+      }
+      case 'group_mute_updated':
+        return ev.detail.muteAll ? `${actor} 开启了全员禁言` : `${actor} 关闭了全员禁言`;
       case 'message_pinned':
         return `${actor} 置顶了一条消息`;
       case 'message_unpinned':
@@ -1103,9 +1278,34 @@ export function Conversation({
               )}
             </span>
             <div className="min-w-0 flex-1">
-              <h2 className="truncate text-[15px] font-semibold leading-tight" title={roomTitle}>
-                {roomTitle}
-              </h2>
+              <div className="flex items-center gap-1.5">
+                <h2 className="truncate text-[15px] font-semibold leading-tight" title={roomTitle}>
+                  {roomTitle}
+                </h2>
+                {peerTrustState === 'verified' && (
+                  <span
+                    title="该联系人设备已通过本地安全码核验"
+                    className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-emerald-500/14 px-1.5 py-0.5 text-[10.5px] font-semibold text-emerald-700 dark:text-emerald-300"
+                  >
+                    <ShieldCheck size={11} />
+                    已核验
+                  </span>
+                )}
+                {peerTrustState === 'changed' && (
+                  <span
+                    title="该联系人已核验设备的公钥已变更，建议重新核验"
+                    className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-amber-500/16 px-1.5 py-0.5 text-[10.5px] font-semibold text-amber-700 dark:text-amber-300"
+                  >
+                    <AlertCircle size={11} />
+                    公钥已变更
+                  </span>
+                )}
+                {room.group && group?.muteAll && (
+                  <span className="inline-flex shrink-0 items-center rounded-full bg-amber-500/14 px-1.5 py-0.5 text-[10.5px] font-semibold text-amber-700 dark:text-amber-300">
+                    全员禁言
+                  </span>
+                )}
+              </div>
               <p
                 className={cn(
                   'mt-0.5 truncate text-xs',
@@ -1147,7 +1347,10 @@ export function Conversation({
               )}
               onClick={() => {
                 setSearchOpen((v) => {
-                  if (v) setSearchTerm('');
+                  if (v) {
+                    setSearchTerm('');
+                    setSearchSender('');
+                  }
                   return !v;
                 });
               }}
@@ -1264,6 +1467,16 @@ export function Conversation({
             <Button
               type="button"
               variant="ghost"
+              aria-label="查看全部置顶消息"
+              title={`查看全部置顶消息（${pins.length}）`}
+              className="size-7 min-h-0 min-w-0 shrink-0 rounded-full p-0 text-muted-foreground hover:text-primary"
+              onClick={() => setPinsModalOpen(true)}
+            >
+              <List size={14.5} />
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
               aria-label="取消置顶"
               title="取消置顶"
               className="size-7 min-h-0 min-w-0 shrink-0 rounded-full p-0 text-muted-foreground hover:text-foreground"
@@ -1284,9 +1497,9 @@ export function Conversation({
           </div>
         )}
 
-        {/* 会话内消息搜索栏 */}
+        {/* 会话内消息搜索栏（支持关键词 + 群成员筛选 + 按日期跳转） */}
         {searchOpen && (
-          <div className="tg-animate-in z-10 flex items-center gap-2 border-b border-border/75 bg-card/96 px-3 py-2 backdrop-blur-md md:px-4">
+          <div className="tg-animate-in z-10 flex flex-wrap items-center gap-2 border-b border-border/75 bg-card/96 px-3 py-2 backdrop-blur-md md:px-4">
             <Search size={15} className="shrink-0 text-muted-foreground" />
             <input
               ref={searchInputRef}
@@ -1302,11 +1515,37 @@ export function Conversation({
                 } else if (e.key === 'Escape') {
                   setSearchOpen(false);
                   setSearchTerm('');
+                  setSearchSender('');
                 }
               }}
-              className="h-8 min-w-0 flex-1 bg-transparent text-sm text-foreground outline-none placeholder:text-muted-foreground/75"
+              className="h-8 min-w-[8rem] flex-1 bg-transparent text-sm text-foreground outline-none placeholder:text-muted-foreground/75"
             />
-            {searchTerm.trim() && (
+            {room.group && group && (
+              <select
+                aria-label="按成员筛选"
+                value={searchSender}
+                onChange={(e) => setSearchSender(e.target.value)}
+                className="h-7.5 max-w-[9rem] rounded-lg border border-border/80 bg-muted/70 px-2 text-xs text-foreground outline-none focus-visible:border-primary"
+              >
+                <option value="">全部成员</option>
+                {group.members.map((gm) => (
+                  <option key={gm.userId} value={gm.userId}>
+                    {userDisplayName(gm)}
+                  </option>
+                ))}
+              </select>
+            )}
+            <Button
+              type="button"
+              variant="ghost"
+              aria-label="按日期跳转"
+              title="按日期跳转历史"
+              className="size-7.5 min-h-0 min-w-0 shrink-0 rounded-full p-0 text-muted-foreground hover:text-primary"
+              onClick={() => setDateJumpOpen(true)}
+            >
+              <Calendar size={15} />
+            </Button>
+            {(searchTerm.trim() || searchSender) && (
               <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
                 {searchMatches.length > 0
                   ? `${searchIdx + 1} / ${searchMatches.length}`
@@ -1342,6 +1581,7 @@ export function Conversation({
                 onClick={() => {
                   setSearchOpen(false);
                   setSearchTerm('');
+                  setSearchSender('');
                 }}
               >
                 <X size={15} />
@@ -1504,9 +1744,17 @@ export function Conversation({
                           data-day-marker={dayLabel(m.createdAt)}
                           className="my-3.5 flex justify-center"
                         >
-                          <span className="rounded-full bg-[var(--bubble-system)] px-3 py-1 text-[11.5px] font-medium text-[var(--bubble-system-text)] shadow-xs backdrop-blur-md">
+                          <button
+                            type="button"
+                            title="点击按日期跳转历史消息"
+                            onClick={() => {
+                              setDateJumpValue(new Date(m.createdAt).toISOString().slice(0, 10));
+                              setDateJumpOpen(true);
+                            }}
+                            className="rounded-full bg-[var(--bubble-system)] px-3 py-1 text-[11.5px] font-medium text-[var(--bubble-system-text)] shadow-xs backdrop-blur-md transition-opacity hover:opacity-85"
+                          >
                             {dayLabel(m.createdAt)}
-                          </span>
+                          </button>
                         </div>
                       )}
                       {firstUnreadId === m.id && (
@@ -1534,6 +1782,8 @@ export function Conversation({
                           groupedBottom={groupedBottom}
                           initial={local.current.get(m.id)}
                           revision={revision}
+                          currentRoomKey={roomKey(room)}
+                          gallery={conversationGallery}
                           highlighted={highlightedId === m.id}
                           searchMatch={searchMatchSet.has(m.id)}
                           highlightTerm={searchOpen ? searchTerm.trim() : ''}
@@ -1553,7 +1803,7 @@ export function Conversation({
                           }
                           onQuickReply={(payload) => startReply(m, payload)}
                           onReact={(emoji) => void toggleReaction(m, emoji)}
-                          onJumpTo={jumpToMessage}
+                          onJumpTo={(id) => void jumpToMessage(id)}
                           onViewReplies={(payload) =>
                             setRepliesTarget({
                               message: m,
@@ -1759,6 +2009,7 @@ export function Conversation({
               hasMoreHistory={!!cursor}
               loadingHistory={loading}
               onLoadMoreHistory={() => cursor && void load(cursor)}
+              onJumpToMessage={(id) => void jumpToMessage(id)}
               back={back}
               updated={() => {
                 updateGroup();
@@ -1824,9 +2075,19 @@ export function Conversation({
             const txt = menu.payload && 'text' in menu.payload ? menu.payload.text : undefined;
             if (txt) void copyText(txt, '已复制文本');
           }}
+          onCopyImage={() => void copyImageFromPayload(menu.payload)}
+          onSaveMedia={() => void saveMediaFromPayload(menu.payload)}
           onCopyLink={() => copyMessageLink(menu.message)}
           onForward={() => {
-            if (menu.payload) setForwardPayloads([menu.payload]);
+            if (menu.payload) {
+              setForwardItems([
+                {
+                  payload: menu.payload,
+                  senderId: menu.message.senderId,
+                  senderName: nameOf(menu.message.senderId),
+                },
+              ]);
+            }
           }}
           onSelect={() => {
             setSelecting(true);
@@ -1866,16 +2127,61 @@ export function Conversation({
         />
       )}
 
-      {/* 转发弹窗 */}
-      {forwardPayloads && (
+      {/* 转发弹窗（含转发来源标记与可选附言） */}
+      {forwardItems && (
         <ForwardModal
           hub={hub}
           rooms={rooms}
           selfRole={selfUser.role}
           permissions={permissions}
-          payloads={forwardPayloads}
-          close={() => setForwardPayloads(undefined)}
+          items={forwardItems}
+          close={() => setForwardItems(undefined)}
         />
+      )}
+
+      {/* 全部置顶消息列表弹窗 */}
+      {pinsModalOpen && (
+        <PinnedMessagesModal
+          pins={pins}
+          messages={messages}
+          resolvedPayloads={resolvedPayloads}
+          nameOf={nameOf}
+          onJump={(id) => void jumpToMessage(id)}
+          onUnpin={(messageId) => {
+            const targetMsg = messages.find((m) => m.id === messageId);
+            if (targetMsg) {
+              void togglePinMessage(targetMsg);
+            } else {
+              const req = room.group
+                ? api.unpinGroupMessage(room.id, messageId)
+                : api.unpinMessage(messageId);
+              void req.then(loadPins).catch((e) => hub.notify(explain(e)));
+            }
+          }}
+          close={() => setPinsModalOpen(false)}
+        />
+      )}
+
+      {/* 按日期跳转历史弹窗 */}
+      {dateJumpOpen && (
+        <Panel
+          title="按日期跳转历史消息"
+          hint="选择目标日期，自动定位至当天及之后的首条消息"
+          label="跳转到该日期"
+          close={() => setDateJumpOpen(false)}
+          submit={async () => {
+            await jumpToDate(dateJumpValue);
+          }}
+        >
+          <input
+            type="date"
+            aria-label="选择目标日期"
+            value={dateJumpValue}
+            max={new Date().toISOString().slice(0, 10)}
+            onChange={(e) => setDateJumpValue(e.target.value)}
+            className="h-11 w-full rounded-xl border border-input bg-card px-3.5 text-sm focus-visible:border-primary focus-visible:ring-2 focus-visible:ring-primary/15 focus-visible:outline-none"
+          />
+        </Panel>
       )}
 
       {/* 回复列表抽屉 */}
@@ -1887,7 +2193,7 @@ export function Conversation({
           resolvedPayloads={resolvedPayloads}
           nameOf={nameOf}
           avatarOf={avatarOf}
-          onJump={jumpToMessage}
+          onJump={(id) => void jumpToMessage(id)}
           close={() => setRepliesTarget(undefined)}
         />
       )}
@@ -1903,6 +2209,16 @@ export function Conversation({
           profile={profileData}
           isSelf={profileData.id === self}
           online={hub.onlineIds.has(profileData.id)}
+          trustState={
+            profileData.id === self
+              ? 'unverified'
+              : getUserTrustState(
+                  profileData.id,
+                  userDirectory.get(profileData.id)?.devices ??
+                    groupMemberMap.get(profileData.id)?.devices ??
+                    [],
+                )
+          }
           canDirect={
             isAdmin ||
             (profileData.role === 'admin'

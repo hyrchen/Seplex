@@ -3,8 +3,10 @@ import type { MemberPermissions, PublicUser } from '@seplex/shared';
 import {
   Bell,
   Camera,
+  Check,
   HardDrive,
   Image as ImageIcon,
+  Keyboard,
   Laptop,
   LayoutDashboard,
   LogOut,
@@ -13,6 +15,7 @@ import {
   MonitorSmartphone,
   Moon,
   Palette,
+  Pencil,
   RefreshCw,
   ShieldCheck,
   SlidersHorizontal,
@@ -22,6 +25,7 @@ import {
   UserRound,
   Users,
   Volume2,
+  X,
 } from 'lucide-react';
 import { api, signOut, type Session, type Device } from '@/lib/device';
 import {
@@ -132,10 +136,14 @@ export function UserProfilePage({
     [notice, setNotice] = useState(''),
     [busy, setBusy] = useState(false),
     [avatarBusy, setAvatarBusy] = useState(false);
-  const [action, setAction] = useState<Device | 'logout'>(),
-    [reload, setReload] = useState(0);
+  const [action, setAction] = useState<Device | 'logout' | 'revoke_others'>(),
+    [reload, setReload] = useState(0),
+    [renamingId, setRenamingId] = useState(''),
+    [renameDraft, setRenameDraft] = useState(''),
+    [renameBusy, setRenameBusy] = useState(false);
   const logout = action === 'logout',
-    local = logout || action?.id === deviceId;
+    revokeOthers = action === 'revoke_others',
+    local = logout || (typeof action === 'object' && action?.id === deviceId);
 
   useEffect(() => {
     let active = true;
@@ -273,7 +281,15 @@ export function UserProfilePage({
     setError('');
     try {
       if (logout) await signOut();
-      else await api.revokeDevice(action.id);
+      else if (revokeOthers) {
+        const res = await api.revokeOtherDevices();
+        setDevices((list) => list?.filter((d) => d.id === deviceId));
+        setNotice(
+          res.removedCount > 0 ? `已注销 ${res.removedCount} 台其他设备` : '没有可注销的其他设备',
+        );
+        setAction(undefined);
+        return;
+      } else await api.revokeDevice(action.id);
       if (local) {
         onReset(logout);
         return;
@@ -285,6 +301,23 @@ export function UserProfilePage({
       setError(explain(e));
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function submitRename(id: string) {
+    const trimmed = renameDraft.trim();
+    if (!trimmed || renameBusy) return;
+    setRenameBusy(true);
+    setError('');
+    try {
+      const { device: updated } = await api.renameDevice(id, trimmed);
+      setDevices((list) => list?.map((d) => (d.id === id ? { ...d, name: updated.name } : d)));
+      setRenamingId('');
+      setNotice('设备名称已更新');
+    } catch (e) {
+      setError(explain(e));
+    } finally {
+      setRenameBusy(false);
     }
   }
 
@@ -327,15 +360,31 @@ export function UserProfilePage({
               {sections.find(({ id }) => id === section)?.label}
             </h2>
             {section === 'devices' && (
-              <Button
-                variant="ghost"
-                aria-label="刷新设备"
-                className="size-8.5 min-h-0 min-w-0 shrink-0 rounded-full p-0 text-muted-foreground"
-                disabled={busy}
-                onClick={() => setReload((n) => n + 1)}
-              >
-                <RefreshCw size={16} />
-              </Button>
+              <div className="flex items-center gap-2">
+                {devices && devices.length > 1 && (
+                  <Button
+                    variant="outline"
+                    disabled={busy}
+                    className="h-8.5 min-h-0 rounded-xl border-destructive/35 px-3 text-xs text-destructive hover:bg-destructive/10"
+                    onClick={() => {
+                      setError('');
+                      setAction('revoke_others');
+                    }}
+                  >
+                    <LogOut size={13.5} />
+                    注销所有其他设备
+                  </Button>
+                )}
+                <Button
+                  variant="ghost"
+                  aria-label="刷新设备"
+                  className="size-8.5 min-h-0 min-w-0 shrink-0 rounded-full p-0 text-muted-foreground"
+                  disabled={busy}
+                  onClick={() => setReload((n) => n + 1)}
+                >
+                  <RefreshCw size={16} />
+                </Button>
+              </div>
             )}
           </header>
 
@@ -496,6 +545,41 @@ export function UserProfilePage({
                     onChange={(e) => updateAppearance({ soundEnabled: e.target.checked })}
                     className="h-6 w-11 shrink-0 cursor-pointer appearance-none rounded-full bg-input p-0.5 transition-colors before:block before:size-5 before:rounded-full before:bg-white before:shadow-sm before:transition-transform checked:bg-primary checked:before:translate-x-5"
                   />
+                </div>
+                <div className="grid gap-3 pt-2 sm:grid-cols-[1fr_auto] sm:items-center">
+                  <div className="flex items-start gap-2.5">
+                    <Keyboard size={16} className="mt-0.5 shrink-0 text-muted-foreground" />
+                    <div>
+                      <span className="text-sm font-medium">发送消息快捷键</span>
+                      <p className="mt-0.5 text-xs text-muted-foreground">
+                        控制桌面端输入框按 Enter 时的默认行为。
+                      </p>
+                    </div>
+                  </div>
+                  <div className="inline-grid grid-cols-2 gap-1 rounded-xl bg-muted/85 p-1">
+                    {[
+                      { value: 'enter' as const, label: 'Enter 发送' },
+                      { value: 'ctrl_enter' as const, label: 'Ctrl+Enter 发送' },
+                    ].map((opt) => {
+                      const active = prefs.sendKey === opt.value;
+                      return (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          aria-pressed={active}
+                          onClick={() => updateAppearance({ sendKey: opt.value })}
+                          className={cn(
+                            'inline-flex h-8 items-center justify-center rounded-[8px] px-3 text-xs font-medium transition-all',
+                            active
+                              ? 'bg-background text-foreground shadow-xs'
+                              : 'text-muted-foreground hover:text-foreground',
+                          )}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
               </div>
 
@@ -825,15 +909,53 @@ export function UserProfilePage({
                           <Laptop size={17} />
                         </span>
                         <div className="min-w-0 flex-1 space-y-0.5">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span className="text-sm font-medium">{device.name}</span>
-                            {isCurrent && (
-                              <span className="inline-flex items-center gap-1 text-xs text-success">
-                                <span className="size-1.5 rounded-full bg-success" />
-                                当前本机
-                              </span>
-                            )}
-                          </div>
+                          {renamingId === device.id ? (
+                            <form
+                              className="flex flex-wrap items-center gap-1.5"
+                              onSubmit={(e) => {
+                                e.preventDefault();
+                                void submitRename(device.id);
+                              }}
+                            >
+                              <Input
+                                aria-label="设备名称"
+                                maxLength={64}
+                                autoFocus
+                                disabled={renameBusy}
+                                value={renameDraft}
+                                onChange={(e) => setRenameDraft(e.target.value)}
+                                className="h-8 max-w-60 rounded-lg text-xs"
+                              />
+                              <Button
+                                type="submit"
+                                disabled={renameBusy || !renameDraft.trim()}
+                                className="h-8 min-h-0 rounded-lg px-2.5 text-xs"
+                              >
+                                <Check size={13} />
+                                保存
+                              </Button>
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                disabled={renameBusy}
+                                className="size-8 min-h-0 min-w-0 rounded-lg p-0"
+                                aria-label="取消重命名"
+                                onClick={() => setRenamingId('')}
+                              >
+                                <X size={14} />
+                              </Button>
+                            </form>
+                          ) : (
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="text-sm font-medium">{device.name}</span>
+                              {isCurrent && (
+                                <span className="inline-flex items-center gap-1 text-xs text-success">
+                                  <span className="size-1.5 rounded-full bg-success" />
+                                  当前本机
+                                </span>
+                              )}
+                            </div>
+                          )}
                           <p className="text-xs text-muted-foreground">
                             创建于 {formatDateTime(device.createdAt)} · 公钥{' '}
                             <code className="font-mono text-[11.5px] text-foreground/80">
@@ -841,19 +963,34 @@ export function UserProfilePage({
                             </code>
                           </p>
                         </div>
-                        <Button
-                          disabled={busy}
-                          variant="ghost"
-                          className="size-8.5 min-h-0 min-w-0 shrink-0 rounded-full p-0 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
-                          aria-label={`移除 ${device.name}`}
-                          title={`移除 ${device.name}`}
-                          onClick={() => {
-                            setError('');
-                            setAction(device);
-                          }}
-                        >
-                          <Trash2 size={16} />
-                        </Button>
+                        <div className="flex shrink-0 items-center gap-0.5">
+                          <Button
+                            disabled={busy || renameBusy}
+                            variant="ghost"
+                            className="size-8.5 min-h-0 min-w-0 shrink-0 rounded-full p-0 text-muted-foreground hover:bg-muted hover:text-foreground"
+                            aria-label={`重命名 ${device.name}`}
+                            title="重命名设备"
+                            onClick={() => {
+                              setRenamingId(device.id);
+                              setRenameDraft(device.name);
+                            }}
+                          >
+                            <Pencil size={15} />
+                          </Button>
+                          <Button
+                            disabled={busy}
+                            variant="ghost"
+                            className="size-8.5 min-h-0 min-w-0 shrink-0 rounded-full p-0 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                            aria-label={`移除 ${device.name}`}
+                            title={`移除 ${device.name}`}
+                            onClick={() => {
+                              setError('');
+                              setAction(device);
+                            }}
+                          >
+                            <Trash2 size={16} />
+                          </Button>
+                        </div>
                       </li>
                     );
                   })}
@@ -874,13 +1011,23 @@ export function UserProfilePage({
         }}
       >
         <SheetContent>
-          <SheetTitle>{logout ? '退出登录？' : local ? '移除本机？' : '移除设备？'}</SheetTitle>
+          <SheetTitle>
+            {logout
+              ? '退出登录？'
+              : revokeOthers
+                ? '注销所有其他设备？'
+                : local
+                  ? '移除本机？'
+                  : '移除设备？'}
+          </SheetTitle>
           <SheetDescription className="text-pretty">
             {logout
               ? '清除本机密钥、消息和保留偏好后，将无法恢复历史消息。'
-              : local
-                ? '将清除本机数据和密钥，需重新注册设备才能继续使用。'
-                : `「${action?.name}」将无法再以此设备身份接收新消息。`}
+              : revokeOthers
+                ? '除当前本机外，该账号的所有其他设备与登录会话都将立即失效并断开连接。'
+                : local
+                  ? '将清除本机数据和密钥，需重新注册设备才能继续使用。'
+                  : `「${typeof action === 'object' ? action.name : ''}」将无法再以此设备身份接收新消息。`}
           </SheetDescription>
           {error && (
             <p role="alert" className="rounded-xl bg-destructive/10 p-3 text-sm text-destructive">
@@ -894,7 +1041,7 @@ export function UserProfilePage({
               </Button>
             </SheetClose>
             <Button disabled={busy} variant="destructive" onClick={() => void confirm()}>
-              {busy ? '处理中…' : logout ? '确认退出' : '确认移除'}
+              {busy ? '处理中…' : logout ? '确认退出' : revokeOthers ? '确认注销' : '确认移除'}
             </Button>
           </div>
         </SheetContent>

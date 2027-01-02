@@ -24,6 +24,8 @@ export type Room = {
   pinnedAt?: string | null;
   muted?: boolean;
   manualUnread?: boolean;
+  archived?: boolean;
+  muteAll?: boolean;
 };
 export type Message = GroupMessageListItem | MessageListItem;
 export type Signal =
@@ -135,7 +137,10 @@ export function payloadPreview(payload?: Payload): string {
     return payload.text ? `${tag} ${sanitizePreviewText(payload.text).slice(0, 80)}` : tag;
   }
   if (payload.type === 'file') {
-    const tag = `[文件] ${payload.attachment.filename || '未命名文件'}`;
+    const isAudio =
+      /^audio\//i.test(payload.attachment.mime) ||
+      /\.(mp3|wav|ogg|m4a|flac|aac|opus)$/i.test(payload.attachment.filename || '');
+    const tag = `${isAudio ? '[音频]' : '[文件]'} ${payload.attachment.filename || '未命名文件'}`;
     return payload.text ? `${tag} · ${sanitizePreviewText(payload.text).slice(0, 70)}` : tag;
   }
   if (payload.type === 'voice') {

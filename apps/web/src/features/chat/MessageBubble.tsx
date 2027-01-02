@@ -6,6 +6,7 @@ import {
   Ellipsis,
   Eye,
   Flame,
+  Forward,
   Reply,
   RotateCcw,
   Timer,
@@ -19,7 +20,7 @@ import { scheduleExpiry } from '@/core/policy';
 import { explain, formatDateTime } from '@/lib/account';
 import { cn } from '@/lib/utils';
 import { Panel } from './Panel';
-import { Content } from './Media';
+import { Content, type ConversationGallery } from './Media';
 import { canInlineMeta } from './Markdown';
 import { burnLabel } from './Options';
 import { deadline, type Hub, type Message } from './model';
@@ -42,6 +43,8 @@ type Props = {
   groupedBottom: boolean;
   initial?: Payload;
   revision: number;
+  currentRoomKey?: string;
+  gallery?: ConversationGallery;
   highlighted?: boolean;
   searchMatch?: boolean;
   highlightTerm?: string;
@@ -75,6 +78,8 @@ export const MessageBubble = memo(function MessageBubble({
   groupedBottom,
   initial,
   revision,
+  currentRoomKey,
+  gallery,
   highlighted = false,
   searchMatch = false,
   highlightTerm = '',
@@ -100,7 +105,8 @@ export const MessageBubble = memo(function MessageBubble({
     [busy, wait] = useState(false),
     [phase, show] = useState<Phase>('closed'),
     [error, report] = useState(''),
-    [attempt, retry] = useState(0);
+    [attempt, retry] = useState(0),
+    [expandedLong, setExpandedLong] = useState(false);
   const generation = useRef(0),
     viewing = useRef(false),
     confirming = useRef(false),
@@ -245,8 +251,14 @@ export const MessageBubble = memo(function MessageBubble({
     body &&
     (body.type === 'image' || body.type === 'video' || body.type === 'album');
   const replyQuote = burn.mode === 'off' ? body?.replyTo : undefined;
+  const forwardedFrom = burn.mode === 'off' ? body?.forwardedFrom : undefined;
+  const audioMeta = { roomKey: currentRoomKey, messageId: m.id, senderName: name };
+  const isLongText =
+    burn.mode === 'off' &&
+    body?.type === 'text' &&
+    (body.text.length > 1000 || body.text.split('\n').length > 16);
   const inlineMeta =
-    burn.mode === 'off' && body?.type === 'text' && canInlineMeta(body.text);
+    burn.mode === 'off' && !isLongText && body?.type === 'text' && canInlineMeta(body.text);
 
   const metaContent = (
     <span
@@ -510,6 +522,20 @@ export const MessageBubble = memo(function MessageBubble({
             </button>
           )}
 
+          {/* 转发来源标头（Telegram 风格） */}
+          {forwardedFrom && (
+            <div
+              className={cn(
+                'mb-1 flex items-center gap-1 text-[12px] font-medium',
+                isMedia && 'px-2 pt-1',
+                mine ? 'text-white/85' : 'text-primary',
+              )}
+            >
+              <Forward size={12} className="shrink-0" />
+              <span className="truncate">转发自 {forwardedFrom.senderName}</span>
+            </div>
+          )}
+
           {/* 引用回复卡片（Telegram 风格彩色竖条） */}
           {replyQuote && (
             <button
@@ -581,12 +607,52 @@ export const MessageBubble = memo(function MessageBubble({
               </span>
             </button>
           ) : body ? (
-            <Content
-              payload={body}
-              inverse={mine}
-              inlineTail={inlineMeta ? metaContent : undefined}
-              highlight={highlightTerm}
-            />
+            isLongText ? (
+              <div>
+                <div className={cn('relative', !expandedLong && 'max-h-72 overflow-hidden')}>
+                  <Content
+                    payload={body}
+                    inverse={mine}
+                    highlight={highlightTerm}
+                    gallery={gallery}
+                    audioMeta={audioMeta}
+                  />
+                  {!expandedLong && (
+                    <div
+                      aria-hidden="true"
+                      className={cn(
+                        'pointer-events-none absolute inset-x-0 bottom-0 h-14 bg-gradient-to-t to-transparent',
+                        mine ? 'from-[var(--bubble-out)]' : 'from-[var(--bubble-in)]',
+                      )}
+                    />
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setExpandedLong((v) => !v);
+                  }}
+                  className={cn(
+                    'mt-1.5 inline-flex items-center rounded-lg px-2 py-0.5 text-xs font-semibold transition-colors',
+                    mine
+                      ? 'bg-white/16 text-white hover:bg-white/24'
+                      : 'bg-primary/10 text-primary hover:bg-primary/18',
+                  )}
+                >
+                  {expandedLong ? '收起长文' : '展开全文'}
+                </button>
+              </div>
+            ) : (
+              <Content
+                payload={body}
+                inverse={mine}
+                inlineTail={inlineMeta ? metaContent : undefined}
+                highlight={highlightTerm}
+                gallery={gallery}
+                audioMeta={audioMeta}
+              />
+            )
           ) : !failed ? (
             <span
               className={cn(

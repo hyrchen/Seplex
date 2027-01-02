@@ -1,10 +1,13 @@
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { z } from 'zod';
 import {
   addGroupMembersRequestSchema,
   createGroupRequestSchema,
   updateGroupRequestSchema,
+  updateGroupMemberRoleRequestSchema,
+  transferGroupOwnerRequestSchema,
+  joinGroupByInviteRequestSchema,
   postGroupSessionKeysRequestSchema,
   createGroupMessageRequestSchema,
   editGroupMessageRequestSchema,
@@ -84,15 +87,24 @@ export function registerGroups<User extends { id: string; role: 'admin' | 'user'
   function notify<K extends keyof WsEventData>(ids: string[], event: K, data: WsEventData[K]) {
     for (const uid of ids) hub.sendToUser(uid, event, data);
   }
-  // 必须先校验成员，再校验设备、管理员权限和业务参数，避免泄露群是否存在。
-  function member(req: FastifyRequest<GroupRoute>, ownerOnly = false) {
-    const user = requireUser(req);
+  function memberRole(groupId: string, userId: string): 'owner' | 'admin' | 'member' | null {
     const role = db
       .prepare('SELECT role FROM group_members WHERE group_id=? AND user_id=?')
       .pluck()
-      .get(req.params.id, user.id);
+      .get(groupId, userId) as 'owner' | 'admin' | 'member' | undefined;
+    return role ?? null;
+  }
+  // 必须先校验成员，再校验设备、管理员权限和业务参数，避免泄露群是否存在。
+  function member(req: FastifyRequest<GroupRoute>, perm: boolean | 'owner' | 'manager' = false) {
+    const user = requireUser(req);
+    const role = memberRole(req.params.id, user.id);
     if (!role) throw missing();
-    if (ownerOnly && role !== 'owner') throw new AppError(403, 'FORBIDDEN', '仅群主可管理群组');
+    if (perm === true || perm === 'owner') {
+      if (role !== 'owner') throw new AppError(403, 'FORBIDDEN', '仅群主可执行此操作');
+    } else if (perm === 'manager') {
+      if (role !== 'owner' && role !== 'admin')
+        throw new AppError(403, 'FORBIDDEN', '仅群主或群管理员可管理群组');
+    }
     return user;
   }
   function device(req: FastifyRequest<GroupRoute>) {
@@ -105,12 +117,15 @@ export function registerGroups<User extends { id: string; role: 'admin' | 'user'
   const devices = db.prepare(
     'SELECT id,name,identity_key AS identityKey,created_at AS createdAt FROM devices WHERE user_id=? ORDER BY created_at',
   );
-  function detail(id: string): GroupDetail {
-    const group = db
+  function detail(id: string, includeInviteCode = false): GroupDetail {
+    const raw = db
       .prepare(
-        'SELECT id,name,description,owner_id AS ownerId,avatar_id AS avatarId,auto_clear_days AS autoClearDays,created_at AS createdAt FROM groups WHERE id=?',
+        'SELECT id,name,description,owner_id AS ownerId,avatar_id AS avatarId,auto_clear_days AS autoClearDays,mute_all AS muteAll,invite_code AS inviteCode,created_at AS createdAt FROM groups WHERE id=?',
       )
-      .get(id) as Omit<GroupDetail, 'members'>;
+      .get(id) as Omit<GroupDetail, 'members' | 'muteAll'> & {
+      muteAll: number;
+      inviteCode: string | null;
+    };
     const rows = db
       .prepare(
         `SELECT gm.user_id AS userId,u.username,u.display_name AS displayName,u.bio,u.avatar_id AS avatarId,gm.role,gm.joined_at AS joinedAt
@@ -118,7 +133,9 @@ export function registerGroups<User extends { id: string; role: 'admin' | 'user'
       )
       .all(id) as Omit<GroupMemberInfo, 'devices'>[];
     return {
-      ...group,
+      ...raw,
+      muteAll: raw.muteAll === 1,
+      inviteCode: includeInviteCode ? raw.inviteCode : null,
       members: rows.map((m) => ({
         ...m,
         devices: devices.all(m.userId) as GroupMemberInfo['devices'],
@@ -135,6 +152,7 @@ export function registerGroups<User extends { id: string; role: 'admin' | 'user'
       description: group.description,
       ownerId: group.ownerId,
       avatarId: group.avatarId,
+      muteAll: group.muteAll,
       memberIds: ids,
     });
     return { group };
@@ -203,7 +221,7 @@ export function registerGroups<User extends { id: string; role: 'admin' | 'user'
     sweepExpired();
     const rows = db
       .prepare(
-        `SELECT g.id,g.name,g.description,g.owner_id AS ownerId,g.avatar_id AS avatarId,g.auto_clear_days AS autoClearDays,g.created_at AS createdAt,
+        `SELECT g.id,g.name,g.description,g.owner_id AS ownerId,g.avatar_id AS avatarId,g.auto_clear_days AS autoClearDays,g.mute_all AS muteAll,g.created_at AS createdAt,
       (SELECT count(*) FROM group_members WHERE group_id=g.id) AS memberCount,
       (SELECT max(created_at) FROM group_messages WHERE group_id=g.id) AS lastMessageAt,
       (SELECT count(*) FROM group_messages m
@@ -212,7 +230,8 @@ export function registerGroups<User extends { id: string; role: 'admin' | 'user'
           AND NOT EXISTS (SELECT 1 FROM group_message_reads r WHERE r.message_id=m.id AND r.user_id=?)) AS unreadCount,
       rp.pinned_at AS pinnedAt,
       COALESCE(rp.muted, 0) AS muted,
-      COALESCE(rp.manual_unread, 0) AS manualUnread
+      COALESCE(rp.manual_unread, 0) AS manualUnread,
+      COALESCE(rp.archived, 0) AS archived
       FROM groups g
       JOIN group_members gm ON gm.group_id=g.id
       LEFT JOIN room_preferences rp ON rp.user_id=? AND rp.room_key=('group:' || g.id)
@@ -226,6 +245,7 @@ export function registerGroups<User extends { id: string; role: 'admin' | 'user'
       ownerId: string;
       avatarId: string | null;
       autoClearDays: number | null;
+      muteAll: number;
       createdAt: string;
       memberCount: number;
       lastMessageAt: string | null;
@@ -233,24 +253,23 @@ export function registerGroups<User extends { id: string; role: 'admin' | 'user'
       pinnedAt: string | null;
       muted: number;
       manualUnread: number;
+      archived: number;
     }>;
     return {
       groups: rows.map((r) => ({
         ...r,
+        muteAll: r.muteAll === 1,
         unreadCount: Number(r.unreadCount),
         muted: r.muted === 1,
         manualUnread: r.manualUnread === 1,
+        archived: r.archived === 1,
       })),
     };
   });
   app.put<GroupRoute>(groupPath + '/avatar', async (req) => {
     const user = member(req);
-    const isOwner =
-      db
-        .prepare('SELECT role FROM group_members WHERE group_id=? AND user_id=?')
-        .pluck()
-        .get(req.params.id, user.id) === 'owner';
-    if (!isOwner && user.role !== 'admin') {
+    const r = memberRole(req.params.id, user.id);
+    if (r !== 'owner' && r !== 'admin' && user.role !== 'admin') {
       throw new AppError(403, 'FORBIDDEN', '仅群主或管理员可修改群头像');
     }
     const oldAvatar = db
@@ -269,12 +288,8 @@ export function registerGroups<User extends { id: string; role: 'admin' | 'user'
   });
   app.delete<GroupRoute>(groupPath + '/avatar', async (req) => {
     const user = member(req);
-    const isOwner =
-      db
-        .prepare('SELECT role FROM group_members WHERE group_id=? AND user_id=?')
-        .pluck()
-        .get(req.params.id, user.id) === 'owner';
-    if (!isOwner && user.role !== 'admin') {
+    const r = memberRole(req.params.id, user.id);
+    if (r !== 'owner' && r !== 'admin' && user.role !== 'admin') {
       throw new AppError(403, 'FORBIDDEN', '仅群主或管理员可移除群头像');
     }
     const oldAvatar = db
@@ -290,18 +305,46 @@ export function registerGroups<User extends { id: string; role: 'admin' | 'user'
     return updated(req.params.id);
   });
   app.get<GroupRoute>(groupPath, async (req) => {
-    member(req);
-    return { group: detail(req.params.id) };
+    const user = member(req);
+    const role = memberRole(req.params.id, user.id);
+    return { group: detail(req.params.id, role === 'owner' || role === 'admin') };
+  });
+
+  app.post(root + '/join-by-invite', async (req) => {
+    const user = requireUser(req);
+    const { code } = parseBody(joinGroupByInviteRequestSchema, req.body);
+    const row = db
+      .prepare('SELECT id, owner_id FROM groups WHERE invite_code = ?')
+      .get(code) as { id: string; owner_id: string } | undefined;
+    if (!row) throw new AppError(404, 'NOT_FOUND', '群邀请链接无效或已失效');
+    const time = iso(nowMs());
+    let added: string[] = [];
+    db.transaction(() => {
+      added = addMembers(row.id, row.owner_id, [user.id], time);
+      if (added.length > 0) {
+        db.prepare('UPDATE groups SET updated_at=? WHERE id=?').run(time, row.id);
+      }
+    })();
+    if (added.length > 0) {
+      recordEvent(row.id, user.id, 'members_added', { userIds: [user.id], viaInvite: true }, time);
+      return updated(row.id);
+    }
+    const role = memberRole(row.id, user.id);
+    return { group: detail(row.id, role === 'owner' || role === 'admin') };
   });
   app.patch<GroupRoute>(groupPath, async (req) => {
-    const actor = member(req, true);
-    const { name, description, autoClearDays, applyToExisting } = parseBody(
+    const actor = member(req, 'manager');
+    const actorRole = memberRole(req.params.id, actor.id);
+    const { name, description, autoClearDays, applyToExisting, muteAll } = parseBody(
       updateGroupRequestSchema,
       req.body,
     );
-    const prevName = db.prepare('SELECT name FROM groups WHERE id=?').pluck().get(req.params.id) as
-      | string
-      | undefined;
+    if (autoClearDays !== undefined && actorRole !== 'owner') {
+      throw new AppError(403, 'FORBIDDEN', '仅群主可修改定时清空策略');
+    }
+    const prev = db
+      .prepare('SELECT name, mute_all FROM groups WHERE id=?')
+      .get(req.params.id) as { name: string; mute_all: number } | undefined;
     const time = iso(nowMs());
     db.transaction(() => {
       if (name !== undefined) {
@@ -315,6 +358,13 @@ export function registerGroups<User extends { id: string; role: 'admin' | 'user'
         const cleanDesc = description && description.trim() ? description.trim() : null;
         db.prepare('UPDATE groups SET description=?,updated_at=? WHERE id=?').run(
           cleanDesc,
+          time,
+          req.params.id,
+        );
+      }
+      if (muteAll !== undefined) {
+        db.prepare('UPDATE groups SET mute_all=?,updated_at=? WHERE id=?').run(
+          muteAll ? 1 : 0,
           time,
           req.params.id,
         );
@@ -345,8 +395,11 @@ export function registerGroups<User extends { id: string; role: 'admin' | 'user'
         }
       }
     })();
-    if (name !== undefined && name !== prevName) {
+    if (name !== undefined && name !== prev?.name) {
       recordEvent(req.params.id, actor.id, 'group_renamed', { name }, time);
+    }
+    if (muteAll !== undefined && (muteAll ? 1 : 0) !== (prev?.mute_all ?? 0)) {
+      recordEvent(req.params.id, actor.id, 'group_mute_updated', { muteAll }, time);
     }
     if (applyToExisting && autoClearDays !== null && autoClearDays !== undefined) {
       sweepExpired();
@@ -354,19 +407,87 @@ export function registerGroups<User extends { id: string; role: 'admin' | 'user'
     return updated(req.params.id);
   });
   app.post<GroupRoute>(groupPath + '/members', async (req) => {
-    const owner = member(req, true);
+    const manager = member(req, 'manager');
     const { userIds } = parseBody(addGroupMembersRequestSchema, req.body);
     const { id } = req.params;
+    const ownerId = db.prepare('SELECT owner_id FROM groups WHERE id=?').pluck().get(id) as string;
     const time = iso(nowMs());
     let added: string[] = [];
     db.transaction(() => {
-      added = addMembers(id, owner.id, userIds, time);
+      added = addMembers(id, ownerId, userIds, time);
       db.prepare('UPDATE groups SET updated_at=? WHERE id=?').run(time, id);
     })();
     if (added.length > 0) {
-      recordEvent(id, owner.id, 'members_added', { userIds: added }, time);
+      recordEvent(id, manager.id, 'members_added', { userIds: added }, time);
     }
     return updated(id);
+  });
+  app.patch<{ Params: { id: string; userId: string } }>(
+    groupPath + '/members/:userId/role',
+    async (req) => {
+      const owner = member(req, 'owner');
+      const { id, userId } = req.params;
+      if (userId === owner.id) throw invalid('不能修改群主自身角色');
+      const { role } = parseBody(updateGroupMemberRoleRequestSchema, req.body);
+      const current = memberRole(id, userId);
+      if (!current) throw missing();
+      const time = iso(nowMs());
+      db.prepare('UPDATE group_members SET role=? WHERE group_id=? AND user_id=?').run(
+        role,
+        id,
+        userId,
+      );
+      db.prepare('UPDATE groups SET updated_at=? WHERE id=?').run(time, id);
+      if (current !== role) {
+        recordEvent(id, owner.id, 'member_role_updated', { targetUserId: userId, role }, time);
+      }
+      return updated(id);
+    },
+  );
+  app.post<GroupRoute>(groupPath + '/transfer-owner', async (req) => {
+    const owner = member(req, 'owner');
+    const { id } = req.params;
+    const { targetUserId } = parseBody(transferGroupOwnerRequestSchema, req.body);
+    if (targetUserId === owner.id) throw invalid('目标成员已是群主');
+    if (!memberRole(id, targetUserId)) throw missing();
+    const time = iso(nowMs());
+    db.transaction(() => {
+      db.prepare("UPDATE group_members SET role='admin' WHERE group_id=? AND user_id=?").run(
+        id,
+        owner.id,
+      );
+      db.prepare("UPDATE group_members SET role='owner' WHERE group_id=? AND user_id=?").run(
+        id,
+        targetUserId,
+      );
+      db.prepare('UPDATE groups SET owner_id=?, updated_at=? WHERE id=?').run(
+        targetUserId,
+        time,
+        id,
+      );
+    })();
+    recordEvent(id, owner.id, 'owner_transferred', { targetUserId }, time);
+    return updated(id);
+  });
+  app.post<GroupRoute>(groupPath + '/invite-link', async (req) => {
+    member(req, 'manager');
+    const { id } = req.params;
+    const code = randomBytes(14).toString('base64url');
+    db.prepare('UPDATE groups SET invite_code=?, updated_at=? WHERE id=?').run(
+      code,
+      iso(nowMs()),
+      id,
+    );
+    return { inviteCode: code };
+  });
+  app.delete<GroupRoute>(groupPath + '/invite-link', async (req) => {
+    member(req, 'manager');
+    const { id } = req.params;
+    db.prepare('UPDATE groups SET invite_code=NULL, updated_at=? WHERE id=?').run(
+      iso(nowMs()),
+      id,
+    );
+    return { inviteCode: null };
   });
   const removeFiles = db
     .prepare('DELETE FROM attachments WHERE group_message_id=? RETURNING id')
@@ -402,7 +523,13 @@ export function registerGroups<User extends { id: string; role: 'admin' | 'user'
     async (req, reply) => {
       const { id, userId } = req.params;
       const user = member(req);
-      if (user.id !== userId) member(req, true);
+      if (user.id !== userId) {
+        const actorRole = memberRole(id, user.id);
+        const targetRole = memberRole(id, userId);
+        if (actorRole !== 'owner' && !(actorRole === 'admin' && targetRole === 'member')) {
+          throw new AppError(403, 'FORBIDDEN', '无权移除该成员');
+        }
+      }
       const deleted = db.transaction(() => {
         const role = db
           .prepare('DELETE FROM group_members WHERE group_id=? AND user_id=? RETURNING role')
@@ -570,6 +697,15 @@ export function registerGroups<User extends { id: string; role: 'admin' | 'user'
   const read = db.prepare('SELECT * FROM group_messages WHERE group_id=? AND id=?');
   app.post<GroupRoute>(messages, async (req, reply) => {
     const { user, deviceId, groupId } = device(req);
+    const muteAll = db.prepare('SELECT mute_all FROM groups WHERE id=?').pluck().get(groupId) as
+      | number
+      | undefined;
+    if (muteAll === 1 && user.role !== 'admin') {
+      const r = memberRole(groupId, user.id);
+      if (r !== 'owner' && r !== 'admin') {
+        throw new AppError(403, 'FORBIDDEN', '群聊已开启全员禁言，仅群主和管理员可发言');
+      }
+    }
     const body = parseBody(createGroupMessageRequestSchema, req.body);
     checkSender(deviceId, body.senderDeviceId);
     const id = messageIdForSend('group', user.id, deviceId, groupId, body.clientMessageId);
@@ -642,7 +778,7 @@ export function registerGroups<User extends { id: string; role: 'admin' | 'user'
       }
     })();
     const message = metadata(read.get(groupId, id) as GroupMessageRow, user.id);
-    notify(members(groupId), 'group.message.new', message);
+    notify(members(groupId), 'group.message.new', { ...message, silent: !!body.silent });
     reply.code(201);
     return { message };
   });

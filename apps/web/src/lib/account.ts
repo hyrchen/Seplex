@@ -6,6 +6,7 @@ export function route(hash: string, search: string) {
   const hashParams = new URLSearchParams(query);
   const searchParams = new URLSearchParams(search);
   const invite = hashParams.get('invite') ?? searchParams.get('invite') ?? '';
+  const join = hashParams.get('join') ?? searchParams.get('join') ?? '';
   const room = hashParams.get('room') ?? '';
   const msg = hashParams.get('msg') ?? '';
   const page =
@@ -20,7 +21,7 @@ export function route(hash: string, search: string) {
             : path === '#/register' || (!path && invite)
               ? 'register'
               : 'login';
-  return { page, invite, room, msg } as const;
+  return { page, invite, join, room, msg } as const;
 }
 export function authPage(page: ReturnType<typeof route>['page'], needsSetup: boolean) {
   if (needsSetup) return 'setup';

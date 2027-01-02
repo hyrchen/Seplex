@@ -14,17 +14,24 @@ import {
   ChevronRight,
   Clock,
   Copy,
+  CornerUpRight,
+  Crown,
   Ellipsis,
   ExternalLink,
   FileText,
   Flame,
+  Headphones,
   Image as ImageIcon,
   Link2,
   LogOut,
   Mic,
+  MicOff,
   Pencil,
+  RefreshCw,
   Search,
+  Shield,
   ShieldCheck,
+  ShieldOff,
   Trash2,
   UserMinus,
   UserPlus,
@@ -46,16 +53,29 @@ import { api } from '@/lib/device';
 import { explain, formatDateTime, userDisplayName } from '@/lib/account';
 import type { Payload } from '@/core/messaging';
 import { cn } from '@/lib/utils';
-import { add, createGroup, remove, rename, updateGroup } from './groups';
 import {
+  add,
+  createGroup,
+  remove,
+  rename,
+  revokeInviteLink,
+  rotateInviteLink,
+  setMemberRole,
+  transferOwner,
+  updateGroup,
+} from './groups';
+import {
+  AudioFileCard,
   FileCard,
   MediaTile,
   VoicePlayer,
+  isAudioFilePayload,
   type FilePayload,
   type VisualMedia,
   type VoicePayload,
 } from './Media';
 import type { Hub, Room, Person, Message } from './model';
+import { roomKey } from './model';
 import { Panel } from './Panel';
 import { Verify } from './Verify';
 
@@ -404,7 +424,7 @@ export function GroupAutoClearPanel({
   );
 }
 
-type SharedCategory = 'images' | 'videos' | 'files' | 'links' | 'voices' | 'burns';
+type SharedCategory = 'images' | 'videos' | 'files' | 'audios' | 'links' | 'voices' | 'burns';
 
 /**
  * Telegram Desktop 风格的右侧详情栏（含分类共享内容统计与单独查看 + 单群定时清空设置）
@@ -420,6 +440,7 @@ export function RoomInfoPanel({
   hasMoreHistory,
   loadingHistory,
   onLoadMoreHistory,
+  onJumpToMessage,
   back,
   updated,
   close,
@@ -434,23 +455,100 @@ export function RoomInfoPanel({
   hasMoreHistory: boolean;
   loadingHistory: boolean;
   onLoadMoreHistory: () => void;
+  onJumpToMessage?: (messageId: string) => void;
   back: () => void;
   updated: () => void;
   close: () => void;
 }) {
-  const [panel, show] = useState<'rename' | 'desc' | 'add' | 'remove' | 'leave' | 'verify' | 'clear'>(),
+  const [panel, show] = useState<
+      'rename' | 'desc' | 'add' | 'remove' | 'transfer' | 'leave' | 'verify' | 'clear'
+    >(),
     [name, change] = useState(''),
     [descDraft, setDescDraft] = useState(''),
     [target, choose] = useState(''),
     [activeCategory, setActiveCategory] = useState<SharedCategory | null>(null),
     [copiedUrl, setCopiedUrl] = useState(''),
-    [avatarBusy, setAvatarBusy] = useState(false);
+    [avatarBusy, setAvatarBusy] = useState(false),
+    [muteBusy, setMuteBusy] = useState(false),
+    [inviteBusy, setInviteBusy] = useState(false),
+    [roleBusyId, setRoleBusyId] = useState('');
   const avatarPicker = useRef<HTMLInputElement>(null);
+  const currentRoomKey = roomKey(room);
+
+  function jumpToOriginal(messageId: string) {
+    if (!onJumpToMessage) return;
+    onJumpToMessage(messageId);
+    if (typeof window !== 'undefined' && window.innerWidth < 1280) close();
+  }
 
   const owner = !!group && group.ownerId === self;
-  const canEditAvatar = !!group && (owner || selfRole === 'admin');
+  const myGroupRole = group?.members.find((m) => m.userId === self)?.role;
+  const isManager = !!group && (owner || myGroupRole === 'admin');
+  const canEditAvatar = !!group && (isManager || selfRole === 'admin');
   const member = group?.members.find((m) => m.userId === target);
   const closeModal = () => show(undefined);
+
+  async function toggleMuteAll(nextMute: boolean) {
+    if (!group || muteBusy) return;
+    setMuteBusy(true);
+    try {
+      await updateGroup(group.id, { muteAll: nextMute });
+      hub.notify(nextMute ? '已开启全员禁言' : '已关闭全员禁言');
+      updated();
+    } catch (e) {
+      hub.notify(explain(e));
+    } finally {
+      setMuteBusy(false);
+    }
+  }
+
+  async function toggleMemberAdmin(userId: string, nextRole: 'admin' | 'member', display: string) {
+    if (!group || roleBusyId) return;
+    setRoleBusyId(userId);
+    try {
+      await setMemberRole(group.id, userId, nextRole);
+      hub.notify(nextRole === 'admin' ? `已将 ${display} 设为群管理员` : `已取消 ${display} 的群管理员`);
+      updated();
+    } catch (e) {
+      hub.notify(explain(e));
+    } finally {
+      setRoleBusyId('');
+    }
+  }
+
+  async function generateInviteLink() {
+    if (!group || inviteBusy) return;
+    setInviteBusy(true);
+    try {
+      const code = await rotateInviteLink(group.id);
+      const url = `${location.origin}${location.pathname}#/chat?join=${encodeURIComponent(code)}`;
+      try {
+        await navigator.clipboard.writeText(url);
+        hub.notify('群邀请链接已生成并复制到剪贴板');
+      } catch {
+        hub.notify('群邀请链接已生成');
+      }
+      updated();
+    } catch (e) {
+      hub.notify(explain(e));
+    } finally {
+      setInviteBusy(false);
+    }
+  }
+
+  async function clearInviteLink() {
+    if (!group || inviteBusy) return;
+    setInviteBusy(true);
+    try {
+      await revokeInviteLink(group.id);
+      hub.notify('已停用群邀请链接');
+      updated();
+    } catch (e) {
+      hub.notify(explain(e));
+    } finally {
+      setInviteBusy(false);
+    }
+  }
 
   async function uploadGroupAvatar(file: File) {
     if (!group) return;
@@ -486,13 +584,50 @@ export function RoomInfoPanel({
     [group],
   );
 
-  // 汇总当前会话中已加载并解码的各类共享内容
+  // 汇总当前会话中已加载并解码的各类共享内容（保留 messageId 以便一键定位上下文）
   const shared = useMemo(() => {
-    const images: Array<{ id: string; media: VisualMedia; sender: string; createdAt: string }> = [];
-    const videos: Array<{ id: string; media: VisualMedia; sender: string; createdAt: string }> = [];
-    const files: Array<{ id: string; file: FilePayload; sender: string; createdAt: string }> = [];
-    const links: Array<{ id: string; url: string; sender: string; createdAt: string }> = [];
-    const voices: Array<{ id: string; voice: VoicePayload; sender: string; createdAt: string }> = [];
+    const images: Array<{
+      id: string;
+      messageId: string;
+      media: VisualMedia;
+      sender: string;
+      createdAt: string;
+    }> = [];
+    const videos: Array<{
+      id: string;
+      messageId: string;
+      media: VisualMedia;
+      sender: string;
+      createdAt: string;
+    }> = [];
+    const files: Array<{
+      id: string;
+      messageId: string;
+      file: FilePayload;
+      sender: string;
+      createdAt: string;
+    }> = [];
+    const audios: Array<{
+      id: string;
+      messageId: string;
+      file: FilePayload;
+      sender: string;
+      createdAt: string;
+    }> = [];
+    const links: Array<{
+      id: string;
+      messageId: string;
+      url: string;
+      sender: string;
+      createdAt: string;
+    }> = [];
+    const voices: Array<{
+      id: string;
+      messageId: string;
+      voice: VoicePayload;
+      sender: string;
+      createdAt: string;
+    }> = [];
     const burns: Array<{ m: Message; sender: string }> = [];
 
     for (let i = messages.length - 1; i >= 0; i--) {
@@ -512,30 +647,41 @@ export function RoomInfoPanel({
       const p = payloads.get(m.id);
       if (!p) continue;
       if (p.type === 'image') {
-        images.push({ id: m.id, media: p, sender, createdAt: m.createdAt });
+        images.push({ id: m.id, messageId: m.id, media: p, sender, createdAt: m.createdAt });
       } else if (p.type === 'album') {
         p.attachments.forEach((attachment, idx) => {
           images.push({
             id: `${m.id}-${idx}`,
+            messageId: m.id,
             media: { type: 'image', attachment },
             sender,
             createdAt: m.createdAt,
           });
         });
       } else if (p.type === 'video') {
-        videos.push({ id: m.id, media: p, sender, createdAt: m.createdAt });
+        videos.push({ id: m.id, messageId: m.id, media: p, sender, createdAt: m.createdAt });
       } else if (p.type === 'file') {
-        files.push({ id: m.id, file: p, sender, createdAt: m.createdAt });
+        if (isAudioFilePayload(p)) {
+          audios.push({ id: m.id, messageId: m.id, file: p, sender, createdAt: m.createdAt });
+        } else {
+          files.push({ id: m.id, messageId: m.id, file: p, sender, createdAt: m.createdAt });
+        }
       } else if (p.type === 'voice') {
-        voices.push({ id: m.id, voice: p, sender, createdAt: m.createdAt });
+        voices.push({ id: m.id, messageId: m.id, voice: p, sender, createdAt: m.createdAt });
       }
       if ('text' in p && p.text) {
         for (const url of extractLinks(p.text)) {
-          links.push({ id: `${m.id}-${url}`, url, sender, createdAt: m.createdAt });
+          links.push({
+            id: `${m.id}-${url}`,
+            messageId: m.id,
+            url,
+            sender,
+            createdAt: m.createdAt,
+          });
         }
       }
     }
-    return { images, videos, files, links, voices, burns };
+    return { images, videos, files, audios, links, voices, burns };
   }, [messages, payloads, memberNames, room.group, room.name, self]);
 
   function editName() {
@@ -569,6 +715,7 @@ export function RoomInfoPanel({
     { id: 'images', Icon: ImageIcon, label: `${shared.images.length} 张图片`, count: shared.images.length },
     { id: 'videos', Icon: Video, label: `${shared.videos.length} 段视频`, count: shared.videos.length },
     { id: 'files', Icon: FileText, label: `${shared.files.length} 个文件`, count: shared.files.length },
+    { id: 'audios', Icon: Headphones, label: `${shared.audios.length} 个音频`, count: shared.audios.length },
     { id: 'links', Icon: Link2, label: `${shared.links.length} 条分享的链接`, count: shared.links.length },
     { id: 'voices', Icon: Mic, label: `${shared.voices.length} 条语音消息`, count: shared.voices.length },
     { id: 'burns', Icon: Flame, label: `${shared.burns.length} 条阅后即焚`, count: shared.burns.length },
@@ -578,6 +725,7 @@ export function RoomInfoPanel({
     images: `图片（${shared.images.length}）`,
     videos: `视频（${shared.videos.length}）`,
     files: `文件（${shared.files.length}）`,
+    audios: `音频（${shared.audios.length}）`,
     links: `分享的链接（${shared.links.length}）`,
     voices: `语音消息（${shared.voices.length}）`,
     burns: `阅后即焚（${shared.burns.length}）`,
@@ -637,7 +785,23 @@ export function RoomInfoPanel({
             ) : (
               <div className="grid grid-cols-3 gap-1.5">
                 {shared.images.map((item) => (
-                  <MediaTile key={item.id} media={item.media} square />
+                  <div key={item.id} className="group/tile relative">
+                    <MediaTile media={item.media} square />
+                    {onJumpToMessage && (
+                      <button
+                        type="button"
+                        aria-label="定位到原消息"
+                        title="定位到原消息"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          jumpToOriginal(item.messageId);
+                        }}
+                        className="absolute right-1 bottom-1 grid size-6 place-items-center rounded-full bg-black/60 text-white opacity-0 backdrop-blur-xs transition-opacity group-hover/tile:opacity-100 hover:bg-black/80"
+                      >
+                        <CornerUpRight size={12} />
+                      </button>
+                    )}
+                  </div>
                 ))}
               </div>
             ))}
@@ -653,9 +817,22 @@ export function RoomInfoPanel({
                     className="overflow-hidden rounded-2xl border border-border/70 bg-muted/35 p-2"
                   >
                     <MediaTile media={item.media} />
-                    <div className="mt-1.5 flex items-center justify-between px-1 text-xs text-muted-foreground">
+                    <div className="mt-1.5 flex items-center justify-between gap-2 px-1 text-xs text-muted-foreground">
                       <span className="truncate font-medium text-foreground">{item.sender}</span>
-                      <span className="tabular-nums">{formatDateTime(item.createdAt)}</span>
+                      <div className="flex items-center gap-1.5">
+                        <span className="tabular-nums">{formatDateTime(item.createdAt)}</span>
+                        {onJumpToMessage && (
+                          <button
+                            type="button"
+                            aria-label="定位到原消息"
+                            title="定位到原消息"
+                            onClick={() => jumpToOriginal(item.messageId)}
+                            className="grid size-6 place-items-center rounded-md text-muted-foreground hover:bg-muted hover:text-primary"
+                          >
+                            <CornerUpRight size={13} />
+                          </button>
+                        )}
+                      </div>
                     </div>
                   </div>
                 ))}
@@ -692,6 +869,17 @@ export function RoomInfoPanel({
                           <span className="mt-0.5 block break-all text-[13px]">{item.url}</span>
                         </a>
                         <div className="flex shrink-0 items-center gap-0.5">
+                          {onJumpToMessage && (
+                            <button
+                              type="button"
+                              aria-label="定位到原消息"
+                              title="定位到原消息"
+                              onClick={() => jumpToOriginal(item.messageId)}
+                              className="grid size-7 place-items-center rounded-lg text-muted-foreground hover:bg-muted hover:text-primary"
+                            >
+                              <CornerUpRight size={14} />
+                            </button>
+                          )}
                           <button
                             type="button"
                             aria-label="复制链接"
@@ -731,9 +919,62 @@ export function RoomInfoPanel({
                 {shared.files.map((item) => (
                   <li key={item.id} className="space-y-1">
                     <FileCard file={item.file} compact />
-                    <div className="flex items-center justify-between px-1 text-[11px] text-muted-foreground">
+                    <div className="flex items-center justify-between gap-2 px-1 text-[11px] text-muted-foreground">
                       <span>{item.sender}</span>
-                      <span className="tabular-nums">{formatDateTime(item.createdAt)}</span>
+                      <div className="flex items-center gap-1.5">
+                        <span className="tabular-nums">{formatDateTime(item.createdAt)}</span>
+                        {onJumpToMessage && (
+                          <button
+                            type="button"
+                            aria-label="定位到原消息"
+                            title="定位到原消息"
+                            onClick={() => jumpToOriginal(item.messageId)}
+                            className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-primary hover:bg-primary/10"
+                          >
+                            <CornerUpRight size={11.5} />
+                            定位
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            ))}
+
+          {activeCategory === 'audios' &&
+            (shared.audios.length === 0 ? (
+              <p className="py-12 text-center text-sm text-muted-foreground">当前暂无音频文件</p>
+            ) : (
+              <ul className="space-y-2">
+                {shared.audios.map((item) => (
+                  <li key={item.id} className="space-y-1">
+                    <AudioFileCard
+                      file={item.file}
+                      compact
+                      audioMeta={{
+                        roomKey: currentRoomKey,
+                        messageId: item.messageId,
+                        senderName: item.sender,
+                      }}
+                    />
+                    <div className="flex items-center justify-between gap-2 px-1 text-[11px] text-muted-foreground">
+                      <span>{item.sender}</span>
+                      <div className="flex items-center gap-1.5">
+                        <span className="tabular-nums">{formatDateTime(item.createdAt)}</span>
+                        {onJumpToMessage && (
+                          <button
+                            type="button"
+                            aria-label="定位到原消息"
+                            title="定位到原消息"
+                            onClick={() => jumpToOriginal(item.messageId)}
+                            className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-primary hover:bg-primary/10"
+                          >
+                            <CornerUpRight size={11.5} />
+                            定位
+                          </button>
+                        )}
+                      </div>
                     </div>
                   </li>
                 ))}
@@ -750,10 +991,31 @@ export function RoomInfoPanel({
                     key={item.id}
                     className="rounded-2xl border border-border/70 bg-muted/35 p-3"
                   >
-                    <VoicePlayer voice={item.voice} />
-                    <div className="mt-1.5 flex items-center justify-between text-[11px] text-muted-foreground">
+                    <VoicePlayer
+                      voice={item.voice}
+                      audioMeta={{
+                        roomKey: currentRoomKey,
+                        messageId: item.messageId,
+                        senderName: item.sender,
+                      }}
+                    />
+                    <div className="mt-1.5 flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
                       <span>{item.sender}</span>
-                      <span className="tabular-nums">{formatDateTime(item.createdAt)}</span>
+                      <div className="flex items-center gap-1.5">
+                        <span className="tabular-nums">{formatDateTime(item.createdAt)}</span>
+                        {onJumpToMessage && (
+                          <button
+                            type="button"
+                            aria-label="定位到原消息"
+                            title="定位到原消息"
+                            onClick={() => jumpToOriginal(item.messageId)}
+                            className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-primary hover:bg-primary/10"
+                          >
+                            <CornerUpRight size={11.5} />
+                            定位
+                          </button>
+                        )}
+                      </div>
                     </div>
                   </li>
                 ))}
@@ -786,6 +1048,17 @@ export function RoomInfoPanel({
                         · {formatDateTime(m.createdAt)}
                       </p>
                     </div>
+                    {onJumpToMessage && (
+                      <button
+                        type="button"
+                        aria-label="定位到原消息"
+                        title="定位到原消息"
+                        onClick={() => jumpToOriginal(m.id)}
+                        className="grid size-7 shrink-0 place-items-center rounded-lg text-muted-foreground hover:bg-muted hover:text-primary"
+                      >
+                        <CornerUpRight size={14} />
+                      </button>
+                    )}
                   </li>
                 ))}
               </ul>
@@ -889,7 +1162,7 @@ export function RoomInfoPanel({
               </Button>
             )}
 
-            {owner && (
+            {isManager && (
               <div className="mt-4 grid w-full grid-cols-2 gap-2">
                 <Button variant="outline" className="h-9 rounded-xl text-xs" onClick={editName}>
                   <Pencil size={14} />
@@ -903,9 +1176,9 @@ export function RoomInfoPanel({
             )}
           </div>
 
-          {/* 群定时清空设置行 */}
+          {/* 群定时清空与全员禁言设置 */}
           {room.group && group && (
-            <div className="border-b border-border/70 px-3 py-2.5">
+            <div className="space-y-0.5 border-b border-border/70 px-3 py-2.5">
               <button
                 type="button"
                 disabled={!owner}
@@ -924,6 +1197,94 @@ export function RoomInfoPanel({
                 </span>
                 {owner && <ChevronRight size={16} className="shrink-0 text-muted-foreground" />}
               </button>
+
+              <div className="flex items-center gap-3 rounded-xl px-2.5 py-2.5 text-sm">
+                <MicOff size={18} className="shrink-0 text-muted-foreground" />
+                <span className="min-w-0 flex-1">
+                  <span className="block font-medium text-foreground">全员禁言</span>
+                  <span className="block text-xs text-muted-foreground">
+                    {group.muteAll ? '仅群主与群管理员可发言' : '所有群成员均可发言'}
+                  </span>
+                </span>
+                {isManager ? (
+                  <input
+                    type="checkbox"
+                    role="switch"
+                    aria-label="全员禁言开关"
+                    disabled={muteBusy}
+                    checked={group.muteAll}
+                    onChange={(e) => void toggleMuteAll(e.target.checked)}
+                    className="h-5.5 w-10 shrink-0 cursor-pointer appearance-none rounded-full bg-input p-0.5 transition-colors before:block before:size-4.5 before:rounded-full before:bg-white before:shadow-sm before:transition-transform checked:bg-primary checked:before:translate-x-4.5 disabled:opacity-50"
+                  />
+                ) : (
+                  <span className="shrink-0 text-xs text-muted-foreground">
+                    {group.muteAll ? '已开启' : '未开启'}
+                  </span>
+                )}
+              </div>
+
+              {/* 群邀请链接（仅群主/群管理员可生成、复制、重置与停用） */}
+              {isManager && (
+                <div className="rounded-xl px-2.5 py-2.5 text-sm">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-2 font-medium text-foreground">
+                      <Link2 size={17} className="shrink-0 text-muted-foreground" />
+                      群邀请链接
+                    </span>
+                    <div className="flex items-center gap-1">
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        disabled={inviteBusy}
+                        onClick={() => void generateInviteLink()}
+                        className="h-7 min-h-0 rounded-lg px-2 text-xs text-primary"
+                      >
+                        <RefreshCw size={12.5} />
+                        {group.inviteCode ? '重置' : '生成链接'}
+                      </Button>
+                      {group.inviteCode && (
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          disabled={inviteBusy}
+                          onClick={() => void clearInviteLink()}
+                          className="h-7 min-h-0 rounded-lg px-2 text-xs text-destructive hover:bg-destructive/10"
+                        >
+                          停用
+                        </Button>
+                      )}
+                    </div>
+                  </div>
+                  {group.inviteCode ? (
+                    <div className="mt-2 flex items-center gap-1.5 rounded-xl bg-muted/65 px-2.5 py-1.5">
+                      <code className="min-w-0 flex-1 truncate font-mono text-[11.5px] text-foreground/85">
+                        {`${location.origin}${location.pathname}#/chat?join=${group.inviteCode}`}
+                      </code>
+                      <button
+                        type="button"
+                        aria-label="复制群邀请链接"
+                        title="复制群邀请链接"
+                        onClick={() =>
+                          void copyUrl(
+                            `${location.origin}${location.pathname}#/chat?join=${group.inviteCode}`,
+                          )
+                        }
+                        className="grid size-6.5 shrink-0 place-items-center rounded-md text-primary hover:bg-primary/10"
+                      >
+                        {copiedUrl.includes(group.inviteCode) ? (
+                          <Check size={13.5} />
+                        ) : (
+                          <Copy size={13.5} />
+                        )}
+                      </button>
+                    </div>
+                  ) : (
+                    <p className="mt-1 pl-6 text-xs text-muted-foreground">
+                      生成后可将链接发给已注册成员，一键自助加入群聊。
+                    </p>
+                  )}
+                </div>
+              )}
             </div>
           )}
 
@@ -995,6 +1356,11 @@ export function RoomInfoPanel({
                                 群主
                               </span>
                             )}
+                            {m.role === 'admin' && (
+                              <span className="shrink-0 rounded-md bg-sky-500/14 px-1.5 py-0.5 text-[10px] font-semibold text-sky-700 dark:text-sky-300">
+                                群管
+                              </span>
+                            )}
                           </span>
                           <span className="block truncate text-xs text-muted-foreground">
                             {m.bio ? m.bio : `${m.devices.length} 台设备`}
@@ -1008,6 +1374,39 @@ export function RoomInfoPanel({
                         <span className="sr-only">核验设备</span>
                       </button>
                       {owner && m.userId !== self && (
+                        <>
+                          <Button
+                            variant="ghost"
+                            disabled={roleBusyId === m.userId}
+                            aria-label={m.role === 'admin' ? `取消 ${display} 的群管` : `设 ${display} 为群管`}
+                            title={m.role === 'admin' ? '取消群管理员' : '设为群管理员'}
+                            className="size-8 min-h-0 min-w-0 shrink-0 rounded-full p-0 text-muted-foreground hover:bg-primary/10 hover:text-primary"
+                            onClick={() =>
+                              void toggleMemberAdmin(
+                                m.userId,
+                                m.role === 'admin' ? 'member' : 'admin',
+                                display,
+                              )
+                            }
+                          >
+                            {m.role === 'admin' ? <ShieldOff size={14.5} /> : <Shield size={14.5} />}
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            aria-label={`转让群主给 ${display}`}
+                            title={`转让群主给 ${display}`}
+                            className="size-8 min-h-0 min-w-0 shrink-0 rounded-full p-0 text-muted-foreground hover:bg-amber-500/15 hover:text-amber-600 dark:hover:text-amber-300"
+                            onClick={() => {
+                              choose(m.userId);
+                              show('transfer');
+                            }}
+                          >
+                            <Crown size={14.5} />
+                          </Button>
+                        </>
+                      )}
+                      {((owner && m.userId !== self) ||
+                        (!owner && isManager && m.role === 'member')) && (
                         <Button
                           variant="ghost"
                           aria-label={`移除 ${display}`}
@@ -1051,7 +1450,7 @@ export function RoomInfoPanel({
           close={closeModal}
         />
       )}
-      {owner && group && panel === 'rename' && (
+      {isManager && group && panel === 'rename' && (
         <Panel
           title="修改群名"
           label="保存"
@@ -1102,10 +1501,24 @@ export function RoomInfoPanel({
           }}
         />
       )}
-      {owner && group && panel === 'add' && (
+      {isManager && group && panel === 'add' && (
         <People mode="add" group={group} self={self} updated={updated} close={closeModal} />
       )}
-      {owner && group && panel === 'remove' && member && (
+      {owner && group && panel === 'transfer' && member && (
+        <Panel
+          title={`转让群主给 ${userDisplayName(member)}？`}
+          hint="转让后对方将成为新群主，你将自动变为群管理员，操作立即生效。"
+          close={closeModal}
+          danger
+          label="确认转让"
+          submit={async () => {
+            await transferOwner(group.id, target);
+            hub.notify(`已将群主转让给 ${userDisplayName(member)}`);
+            updated();
+          }}
+        />
+      )}
+      {isManager && group && panel === 'remove' && member && (
         <Panel
           title={`移除 ${member.username}？`}
           hint="移除后将无法继续接收群消息。"
@@ -1154,6 +1567,8 @@ export function Management({
   const [panel, show] = useState<'rename' | 'add' | 'leave' | 'clear'>(),
     [name, change] = useState('');
   const owner = group.ownerId === self,
+    myRole = group.members.find((m) => m.userId === self)?.role,
+    isManager = owner || myRole === 'admin',
     close = () => show(undefined);
 
   function editName() {
@@ -1178,16 +1593,18 @@ export function Management({
             <Users size={16} />
             查看成员与共享内容
           </DropdownMenuItem>
-          {owner && (
+          {isManager && (
             <>
               <DropdownMenuItem onSelect={editName}>
                 <Pencil size={16} />
                 修改群名
               </DropdownMenuItem>
-              <DropdownMenuItem onSelect={() => show('clear')}>
-                <Clock size={16} />
-                定时清空设置
-              </DropdownMenuItem>
+              {owner && (
+                <DropdownMenuItem onSelect={() => show('clear')}>
+                  <Clock size={16} />
+                  定时清空设置
+                </DropdownMenuItem>
+              )}
               <DropdownMenuItem onSelect={() => show('add')}>
                 <UserPlus size={16} />
                 添加成员
@@ -1204,7 +1621,7 @@ export function Management({
         </DropdownMenuContent>
       </DropdownMenu>
 
-      {owner && panel === 'rename' && (
+      {isManager && panel === 'rename' && (
         <Panel
           title="修改群名"
           label="保存"
@@ -1235,7 +1652,7 @@ export function Management({
           }}
         />
       )}
-      {owner && panel === 'add' && (
+      {isManager && panel === 'add' && (
         <People mode="add" group={group} self={self} updated={updated} close={close} />
       )}
       {panel === 'leave' && (

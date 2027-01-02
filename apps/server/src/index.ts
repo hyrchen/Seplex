@@ -41,6 +41,7 @@ import {
   markReadRequestSchema,
   registerRequestSchema,
   registrationSettingsSchema,
+  renameDeviceRequestSchema,
   replenishOneTimeKeysRequestSchema,
   retentionPolicySchema,
   saveChatFolderRequestSchema,
@@ -247,7 +248,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     reply.header('X-Content-Type-Options', 'nosniff');
     reply.header('X-Frame-Options', 'DENY');
     reply.header('Referrer-Policy', 'no-referrer');
-    reply.header('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    reply.header('Permissions-Policy', 'camera=(), microphone=(self), geolocation=()');
     reply.header('Strict-Transport-Security', 'max-age=63072000; includeSubDomains');
     return payload;
   });
@@ -1216,17 +1217,19 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       description: string | null;
       ownerId: string;
       avatarId: string | null;
+      muteAll: boolean;
       memberIds: string[];
     }> = [];
     db.transaction(() => {
       // 处理该用户创建的群聊：有其他成员则移交群主，否则随账号删除并清理附件
       const ownedGroups = db
-        .prepare('SELECT id, name, description, avatar_id FROM groups WHERE owner_id = ?')
+        .prepare('SELECT id, name, description, avatar_id, mute_all FROM groups WHERE owner_id = ?')
         .all(target.id) as Array<{
         id: string;
         name: string;
         description: string | null;
         avatar_id: string | null;
+        mute_all: number;
       }>;
       for (const g of ownedGroups) {
         const others = db
@@ -1265,6 +1268,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
             description: g.description ?? null,
             ownerId: nextOwner,
             avatarId: g.avatar_id ?? null,
+            muteAll: g.mute_all === 1,
             memberIds: others,
           });
         }
@@ -1345,7 +1349,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     requireAdmin(req);
     const { autoClearDays, applyToExisting } = parseBody(updateAdminGroupRequestSchema, req.body);
     const existing = db
-      .prepare('SELECT id, name, description, owner_id, avatar_id FROM groups WHERE id = ?')
+      .prepare('SELECT id, name, description, owner_id, avatar_id, mute_all FROM groups WHERE id = ?')
       .get(req.params.id) as
       | {
           id: string;
@@ -1353,6 +1357,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
           description: string | null;
           owner_id: string;
           avatar_id: string | null;
+          mute_all: number;
         }
       | undefined;
     if (!existing) throw new AppError(404, API_ERROR_CODES.NOT_FOUND, '群聊不存在');
@@ -1393,6 +1398,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         description: existing.description ?? null,
         ownerId: existing.owner_id,
         avatarId: existing.avatar_id ?? null,
+        muteAll: existing.mute_all === 1,
         memberIds,
       });
     }
@@ -1557,9 +1563,11 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     }
     const body = parseBody(updateRoomPreferenceRequestSchema, req.body);
     const existing = db
-      .prepare('SELECT pinned_at, muted, manual_unread FROM room_preferences WHERE user_id = ? AND room_key = ?')
+      .prepare(
+        'SELECT pinned_at, muted, manual_unread, archived FROM room_preferences WHERE user_id = ? AND room_key = ?',
+      )
       .get(user.id, rk) as
-      | { pinned_at: string | null; muted: number; manual_unread: number }
+      | { pinned_at: string | null; muted: number; manual_unread: number; archived: number }
       | undefined;
     const pinnedAt =
       body.pinned === undefined
@@ -1574,20 +1582,24 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         : body.manualUnread
           ? 1
           : 0;
+    const archived =
+      body.archived === undefined ? (existing?.archived ?? 0) : body.archived ? 1 : 0;
     db.prepare(
-      `INSERT INTO room_preferences(user_id, room_key, pinned_at, muted, manual_unread)
-       VALUES (?, ?, ?, ?, ?)
+      `INSERT INTO room_preferences(user_id, room_key, pinned_at, muted, manual_unread, archived)
+       VALUES (?, ?, ?, ?, ?, ?)
        ON CONFLICT(user_id, room_key) DO UPDATE SET
          pinned_at = excluded.pinned_at,
          muted = excluded.muted,
-         manual_unread = excluded.manual_unread`,
-    ).run(user.id, rk, pinnedAt, muted, manualUnread);
+         manual_unread = excluded.manual_unread,
+         archived = excluded.archived`,
+    ).run(user.id, rk, pinnedAt, muted, manualUnread, archived);
     return {
       preference: {
         roomKey: rk,
         pinnedAt,
         muted: muted === 1,
         manualUnread: manualUnread === 1,
+        archived: archived === 1,
       },
     };
   });
@@ -1830,6 +1842,47 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       return { count: after.c };
     },
   );
+
+  app.patch<{ Params: { id: string } }>('/api/devices/:id', async (req) => {
+    const user = requireUser(req);
+    const body = parseBody(renameDeviceRequestSchema, req.body);
+    const res = db
+      .prepare('UPDATE devices SET name = ? WHERE id = ? AND user_id = ?')
+      .run(body.name, req.params.id, user.id);
+    if (!res.changes) throw new AppError(404, API_ERROR_CODES.NOT_FOUND, '设备不存在');
+    const row = db
+      .prepare('SELECT * FROM devices WHERE id = ? AND user_id = ?')
+      .get(req.params.id, user.id) as DeviceRow;
+    return { device: devicePublic(row) };
+  });
+
+  app.delete('/api/devices/others', async (req) => {
+    const sess = getSession(req);
+    if (!sess) throw new AppError(401, API_ERROR_CODES.UNAUTHORIZED, '请先登录');
+    const currentDeviceId = requireDevice(sess.user, req);
+    const others = db
+      .prepare('SELECT id FROM devices WHERE user_id = ? AND id != ?')
+      .pluck()
+      .all(sess.user.id, currentDeviceId) as string[];
+    db.transaction(() => {
+      db.prepare('DELETE FROM devices WHERE user_id = ? AND id != ?').run(
+        sess.user.id,
+        currentDeviceId,
+      );
+      db.prepare('DELETE FROM sessions WHERE user_id = ? AND id != ?').run(
+        sess.user.id,
+        sess.sessionId,
+      );
+    })();
+    for (const removedId of others) {
+      hub.broadcastAll(WS_EVENTS.DEVICE_KEY_CHANGED, {
+        userId: sess.user.id,
+        deviceId: removedId,
+        reason: 'device_removed',
+      });
+    }
+    return { removedCount: others.length };
+  });
 
   app.delete<{ Params: { id: string } }>('/api/devices/:id', async (req, reply) => {
     const user = requireUser(req);
@@ -2119,6 +2172,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       const notifyData = {
         ...meta,
         recipientDeviceIds: deviceIds,
+        silent: !!body.silent,
       };
       hub.sendToUser(body.toUserId, WS_EVENTS.MESSAGE_NEW, notifyData);
       if (!isSelf) {
@@ -2150,7 +2204,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
          AND NOT EXISTS (SELECT 1 FROM message_reads r WHERE r.message_id = m.id AND r.user_id = ?)`,
     );
     const prefStmt = db.prepare(
-      'SELECT pinned_at, muted, manual_unread FROM room_preferences WHERE user_id = ? AND room_key = ?',
+      'SELECT pinned_at, muted, manual_unread, archived FROM room_preferences WHERE user_id = ? AND room_key = ?',
     );
     const conversations: Array<{
       peer: {
@@ -2166,6 +2220,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       pinnedAt: string | null;
       muted: boolean;
       manualUnread: boolean;
+      archived: boolean;
     }> = [];
     for (const [peerId, lastMessageAt] of byPeer) {
       const u = db
@@ -2185,7 +2240,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       if (!u) continue;
       const unreadCount = Number(unreadStmt.pluck().get(peerId, user.id, user.id) ?? 0);
       const pref = prefStmt.get(user.id, peerId) as
-        | { pinned_at: string | null; muted: number; manual_unread: number }
+        | { pinned_at: string | null; muted: number; manual_unread: number; archived: number }
         | undefined;
       conversations.push({
         peer: {
@@ -2201,6 +2256,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         pinnedAt: pref?.pinned_at ?? null,
         muted: pref?.muted === 1,
         manualUnread: pref?.manual_unread === 1,
+        archived: pref?.archived === 1,
       });
     }
     conversations.sort((a, b) => {
@@ -2211,7 +2267,18 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       }
       return a.lastMessageAt < b.lastMessageAt ? 1 : -1;
     });
-    return { conversations };
+    const selfPrefRow = prefStmt.get(user.id, user.id) as
+      | { pinned_at: string | null; muted: number; manual_unread: number; archived: number }
+      | undefined;
+    const selfPreference = selfPrefRow
+      ? {
+          pinnedAt: selfPrefRow.pinned_at ?? null,
+          muted: selfPrefRow.muted === 1,
+          manualUnread: selfPrefRow.manual_unread === 1,
+          archived: selfPrefRow.archived === 1,
+        }
+      : null;
+    return { conversations, selfPreference };
   });
 
   app.get<{ Params: { peerId: string }; Querystring: { before?: string; limit?: string } }>(

@@ -123,13 +123,15 @@ const SCHEMA_SQL = `
     owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     avatar_id TEXT NULL,
     auto_clear_days INTEGER NULL CHECK(auto_clear_days IS NULL OR auto_clear_days BETWEEN 1 AND 3650),
+    mute_all INTEGER NOT NULL DEFAULT 0,
+    invite_code TEXT NULL UNIQUE,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
   );
   CREATE TABLE IF NOT EXISTS group_members (
     group_id TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    role TEXT NOT NULL CHECK(role IN ('owner','member')),
+    role TEXT NOT NULL CHECK(role IN ('owner','admin','member')),
     joined_at TEXT NOT NULL,
     PRIMARY KEY (group_id, user_id)
   );
@@ -234,6 +236,7 @@ const SCHEMA_SQL = `
     pinned_at TEXT NULL,
     muted INTEGER NOT NULL DEFAULT 0,
     manual_unread INTEGER NOT NULL DEFAULT 0,
+    archived INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (user_id, room_key)
   );
   CREATE TABLE IF NOT EXISTS chat_folders (

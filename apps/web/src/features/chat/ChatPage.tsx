@@ -1,11 +1,16 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ChatFolder, MemberPermissions, PublicUser } from '@seplex/shared';
 import {
+  Archive,
+  ArchiveRestore,
+  ArrowLeft,
   Bell,
   BellOff,
   Bookmark,
   CheckCheck,
+  ChevronRight,
   FolderPlus,
+  Link2,
   MailOpen,
   MessageCirclePlus,
   MessagesSquare,
@@ -38,9 +43,11 @@ import {
   type LocalSearchEntry,
 } from '@/lib/chat-prefs';
 import { cn } from '@/lib/utils';
-import { listGroups } from './groups';
+import { GlobalAudioBar } from './AudioBar';
+import { joinByInvite, listGroups } from './groups';
 import { filterRooms, roomKey, stamp, type Hub, type Room, type Signal } from './model';
 import { Outbox } from './outbox';
+import { Panel } from './Panel';
 import { People } from './People';
 import { Conversation } from './Conversation';
 
@@ -52,6 +59,7 @@ type ChatProps = {
   permissions: MemberPermissions;
   targetRoom?: string;
   targetMessageId?: string;
+  joinGroupCode?: string;
   onPermissionsChange?: (perms: MemberPermissions) => void;
   onSelfChange?: (user: PublicUser) => void;
   onUnreadTotalChange?: (count: number) => void;
@@ -67,6 +75,7 @@ function SessionChat({
   permissions,
   targetRoom,
   targetMessageId,
+  joinGroupCode,
   onPermissionsChange,
   onSelfChange,
   onUnreadTotalChange,
@@ -332,6 +341,7 @@ function SessionChat({
         permissions={permissions}
         targetRoom={targetRoom}
         targetMessageId={targetMessageId}
+        joinGroupCode={joinGroupCode}
         onUnreadTotalChange={onUnreadTotalChange}
       />
       {notice && <Toast key={notice} message={notice} onClose={() => notify('')} />}
@@ -350,6 +360,7 @@ function Directory({
   permissions,
   targetRoom,
   targetMessageId,
+  joinGroupCode,
   onUnreadTotalChange,
 }: {
   hub: Hub;
@@ -359,6 +370,7 @@ function Directory({
   permissions: MemberPermissions;
   targetRoom?: string;
   targetMessageId?: string;
+  joinGroupCode?: string;
   onUnreadTotalChange?: (count: number) => void;
 }) {
   const self = selfUser.id;
@@ -374,6 +386,7 @@ function Directory({
     () => new URLSearchParams(location.hash.split('?')[1] ?? '').get('q') ?? '',
   );
   const [tab, setTab] = useState<BuiltinTab | string>('all');
+  const [viewingArchive, setViewingArchive] = useState(false);
   const [folders, setFolders] = useState<ChatFolder[]>([]);
   const [editingFolder, setEditingFolder] = useState<ChatFolder | 'new' | null>(null);
   const [roomMenu, setRoomMenu] = useState<{ room: Entry; x: number; y: number } | null>(null);
@@ -390,8 +403,33 @@ function Directory({
   const [items, setItems] = useState<Entry[]>(),
     [room, select] = useState<Room>(),
     [jumpMsgId, setJumpMsgId] = useState<string>(),
-    [dialog, show] = useState<'create' | 'direct'>(),
+    [dialog, show] = useState<'create' | 'direct' | 'join'>(),
+    [joinInput, setJoinInput] = useState(''),
     [error, setError] = useState('');
+  const handledJoinRef = useRef('');
+
+  function extractJoinCode(raw: string): string {
+    const trimmed = raw.trim();
+    const match = /[?&]join=([^&#\s]+)/i.exec(trimmed);
+    return match ? decodeURIComponent(match[1] ?? '').trim() : trimmed;
+  }
+
+  // 支持通过群邀请深链接（#/chat?join=<code>）自动加入并打开目标群聊
+  useEffect(() => {
+    if (!joinGroupCode || handledJoinRef.current === joinGroupCode) return;
+    handledJoinRef.current = joinGroupCode;
+    void joinByInvite(joinGroupCode)
+      .then((group) => {
+        hub.notify(`已加入群聊「${group.name}」`);
+        history.replaceState(null, '', location.pathname + '#/chat');
+        select({ id: group.id, name: group.name, group: true });
+        hub.refresh();
+      })
+      .catch((e) => {
+        hub.notify(explain(e));
+        history.replaceState(null, '', location.pathname + '#/chat');
+      });
+  }, [joinGroupCode, hub]);
   const [globalHits, setGlobalHits] = useState<LocalSearchEntry[]>([]);
 
   // 跨会话本地已解密消息搜索（合并 localStorage 群+私聊索引与 IndexedDB 私聊缓存）
@@ -464,10 +502,11 @@ function Directory({
   useEffect(() => {
     let live = true;
     Promise.all([listGroups(), api.conversations()])
-      .then(([groups, { conversations }]) => {
+      .then(([groups, { conversations, selfPreference }]) => {
         if (!live) return;
         setError('');
         const selfConv = conversations.find((c) => c.peer.id === self);
+        const savedPref = selfConv ?? selfPreference;
         const savedEntry: Entry = {
           group: false,
           id: self,
@@ -479,9 +518,10 @@ function Directory({
           saved: true,
           time: selfConv?.lastMessageAt ?? null,
           unreadCount: 0,
-          pinnedAt: selfConv?.pinnedAt ?? null,
-          muted: selfConv?.muted ?? false,
-          manualUnread: selfConv?.manualUnread ?? false,
+          pinnedAt: savedPref?.pinnedAt ?? null,
+          muted: savedPref?.muted ?? false,
+          manualUnread: savedPref?.manualUnread ?? false,
+          archived: savedPref?.archived ?? false,
         };
         const merged: Entry[] = [
           savedEntry,
@@ -493,11 +533,13 @@ function Directory({
             avatarId: g.avatarId,
             count: g.memberCount,
             autoClearDays: g.autoClearDays,
+            muteAll: g.muteAll,
             time: g.lastMessageAt,
             unreadCount: g.unreadCount,
             pinnedAt: g.pinnedAt,
             muted: g.muted,
             manualUnread: g.manualUnread,
+            archived: g.archived,
           })),
           ...conversations
             .filter((c) => c.peer.id !== self)
@@ -514,6 +556,7 @@ function Directory({
               pinnedAt: c.pinnedAt,
               muted: c.muted,
               manualUnread: c.manualUnread,
+              archived: c.archived,
             })),
         ];
         merged.sort((a, b) => {
@@ -545,6 +588,8 @@ function Directory({
                 pinnedAt: found.pinnedAt,
                 muted: found.muted,
                 manualUnread: found.manualUnread,
+                archived: found.archived,
+                muteAll: found.muteAll,
                 unreadCount: found.unreadCount,
               }
             : prev;
@@ -558,23 +603,25 @@ function Directory({
     };
   }, [version, self, selfUser.avatarId, selfUser.role]);
 
-  // 上报全局未读数用于动态更新浏览器标签标题 `(N) Seplex`
+  // 上报全局未读数用于动态更新浏览器标签标题 `(N) Seplex`（当前正在浏览的活跃会话不重复计入未读）
   useEffect(() => {
     if (!items) return;
+    const activeKey = room && document.visibilityState === 'visible' ? roomKey(room) : '';
     let total = 0;
     for (const item of items) {
-      if (item.muted) continue;
+      if (item.muted || item.archived) continue;
+      if (activeKey && roomKey(item) === activeKey) continue;
       const count = item.unreadCount ?? 0;
       total += count > 0 ? count : item.manualUnread ? 1 : 0;
     }
     onUnreadTotalChange?.(total);
-  }, [items, onUnreadTotalChange]);
+  }, [items, room, onUnreadTotalChange]);
 
   // 收到后台/非当前会话的新消息时播放轻柔提示音并弹出桌面通知
   useEffect(() => {
     const onSignal = (event: Signal) => {
       if (event.type === 'message.new') {
-        if (event.data.senderId === self) return;
+        if (event.data.senderId === self || event.data.silent) return;
         const rk = event.data.senderId;
         const isCurrentFocused =
           activeRoomRef.current &&
@@ -592,7 +639,7 @@ function Directory({
           },
         });
       } else if (event.type === 'group.message.new') {
-        if (event.data.senderId === self) return;
+        if (event.data.senderId === self || event.data.silent) return;
         const rk = `group:${event.data.groupId}`;
         const isCurrentFocused =
           activeRoomRef.current &&
@@ -625,18 +672,36 @@ function Directory({
   }, [targetRoom, items]);
 
   const activeFolder = folders.find((f) => f.id === tab);
+  const archivedItems = useMemo(() => items?.filter((i) => !!i.archived) ?? [], [items]);
+  const archivedUnreadCount = useMemo(
+    () =>
+      archivedItems.reduce(
+        (acc, item) => acc + ((item.unreadCount ?? 0) > 0 ? item.unreadCount! : item.manualUnread ? 1 : 0),
+        0,
+      ),
+    [archivedItems],
+  );
   const matches = items && filterRooms(items, query);
   const visible = useMemo(() => {
     if (!matches) return undefined;
-    if (tab === 'all') return matches;
-    if (tab === 'direct') return matches.filter((item) => !item.group);
-    if (tab === 'group') return matches.filter((item) => item.group);
+    const searching = query.trim().length > 0;
+    if (viewingArchive && !searching) {
+      return matches.filter((item) => !!item.archived);
+    }
+    const base = searching ? matches : matches.filter((item) => !item.archived);
+    if (tab === 'all') return base;
+    if (tab === 'direct') return base.filter((item) => !item.group);
+    if (tab === 'group') return base.filter((item) => item.group);
     if (activeFolder) {
       const set = new Set(activeFolder.roomKeys);
       return matches.filter((item) => set.has(roomKey(item)));
     }
-    return matches;
-  }, [matches, tab, activeFolder]);
+    return base;
+  }, [matches, tab, activeFolder, viewingArchive, query]);
+
+  useEffect(() => {
+    if (viewingArchive && archivedItems.length === 0) setViewingArchive(false);
+  }, [viewingArchive, archivedItems.length]);
 
   // 全局快捷键：Ctrl/Cmd+K 聚焦会话搜索，Alt+↑/↓ 切换会话
   useEffect(() => {
@@ -681,8 +746,9 @@ function Directory({
     };
   }, [roomMenu]);
 
-  const directCount = items?.filter((i) => !i.group).length ?? 0;
-  const groupCount = items?.filter((i) => i.group).length ?? 0;
+  const nonArchivedItems = items?.filter((i) => !i.archived);
+  const directCount = nonArchivedItems?.filter((i) => !i.group).length ?? 0;
+  const groupCount = nonArchivedItems?.filter((i) => i.group).length ?? 0;
 
   function openRoom(r: Entry, targetMsg?: string) {
     select(r);
@@ -721,6 +787,17 @@ function Directory({
     try {
       await api.updateRoomPreference(roomKey(r), { muted: !r.muted });
       hub.notify(r.muted ? '已恢复消息提醒' : '已开启免打扰');
+      hub.refresh();
+    } catch (err) {
+      hub.notify(explain(err));
+    }
+  }
+
+  async function toggleArchiveRoom(r: Entry) {
+    setRoomMenu(null);
+    try {
+      await api.updateRoomPreference(roomKey(r), { archived: !r.archived });
+      hub.notify(r.archived ? '已从归档移回会话列表' : '已归档该会话');
       hub.refresh();
     } catch (err) {
       hub.notify(explain(err));
@@ -795,6 +872,18 @@ function Directory({
             <Button
               variant="ghost"
               className="size-11 min-h-0 min-w-0 rounded-full p-0 text-muted-foreground hover:text-foreground md:size-9"
+              aria-label="通过邀请链接加群"
+              title="通过邀请链接加群"
+              onClick={() => {
+                setJoinInput('');
+                show('join');
+              }}
+            >
+              <Link2 size={18} />
+            </Button>
+            <Button
+              variant="ghost"
+              className="size-11 min-h-0 min-w-0 rounded-full p-0 text-muted-foreground hover:text-foreground md:size-9"
               aria-label="新建会话分组"
               title="新建会话分组"
               onClick={() => setEditingFolder('new')}
@@ -864,18 +953,21 @@ function Directory({
           className="no-scrollbar flex shrink-0 items-center gap-1 overflow-x-auto border-b border-border/70 px-3"
         >
           {[
-            { id: 'all', label: '全部', count: items?.length ?? 0 },
+            { id: 'all', label: '全部', count: nonArchivedItems?.length ?? 0 },
             { id: 'direct', label: '私聊', count: directCount },
             { id: 'group', label: '群聊', count: groupCount },
           ].map(({ id, label, count }) => {
-            const active = tab === id;
+            const active = !viewingArchive && tab === id;
             return (
               <button
                 key={id}
                 role="tab"
                 type="button"
                 aria-selected={active}
-                onClick={() => setTab(id)}
+                onClick={() => {
+                  setViewingArchive(false);
+                  setTab(id);
+                }}
                 className={cn(
                   'relative flex shrink-0 items-center gap-1.5 px-2.5 py-2.5 text-[13px] font-medium transition-colors',
                   active ? 'text-primary' : 'text-muted-foreground hover:text-foreground',
@@ -899,14 +991,17 @@ function Directory({
             );
           })}
           {folders.map((folder) => {
-            const active = tab === folder.id;
+            const active = !viewingArchive && tab === folder.id;
             return (
               <div key={folder.id} className="relative flex shrink-0 items-center">
                 <button
                   role="tab"
                   type="button"
                   aria-selected={active}
-                  onClick={() => setTab(folder.id)}
+                  onClick={() => {
+                    setViewingArchive(false);
+                    setTab(folder.id);
+                  }}
                   onDoubleClick={() => setEditingFolder(folder)}
                   title={`${folder.name}（双击编辑分组）`}
                   className={cn(
@@ -980,7 +1075,10 @@ function Directory({
                 </div>
               ))}
             </div>
-          ) : visible && visible.length === 0 && globalHits.length === 0 ? (
+          ) : visible &&
+            visible.length === 0 &&
+            globalHits.length === 0 &&
+            (viewingArchive || query.trim().length > 0 || tab !== 'all' || archivedItems.length === 0) ? (
             <div className="flex flex-col items-center justify-center px-4 py-12 text-center">
               <div className="grid size-12 place-items-center rounded-2xl bg-muted text-muted-foreground">
                 <MessagesSquare size={22} />
@@ -1034,6 +1132,60 @@ function Directory({
             </div>
           ) : (
             <div className="space-y-0.5">
+              {/* Telegram 风格已归档会话折叠入口 / 归档视图返回栏 */}
+              {!query.trim() && viewingArchive && (
+                <div className="mb-1 flex items-center gap-2 rounded-xl bg-muted/60 px-2.5 py-2">
+                  <button
+                    type="button"
+                    aria-label="返回全部会话"
+                    onClick={() => setViewingArchive(false)}
+                    className="grid size-7 place-items-center rounded-full text-muted-foreground transition-colors hover:bg-card hover:text-foreground"
+                  >
+                    <ArrowLeft size={16} />
+                  </button>
+                  <div className="min-w-0 flex-1">
+                    <p className="text-[13.5px] font-semibold">已归档会话</p>
+                    <p className="text-[11.5px] text-muted-foreground">
+                      共 {archivedItems.length} 个会话 · 右键可取消归档
+                    </p>
+                  </div>
+                </div>
+              )}
+
+              {!query.trim() && !viewingArchive && tab === 'all' && archivedItems.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setViewingArchive(true)}
+                  className="mb-1 flex w-full items-center gap-3 rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-[var(--chat-hover)]"
+                >
+                  <span className="grid size-11 shrink-0 place-items-center rounded-full bg-muted text-muted-foreground">
+                    <Archive size={19} />
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="flex items-center justify-between gap-2">
+                      <span className="text-[14px] font-semibold text-foreground">
+                        已归档会话
+                      </span>
+                      <span className="flex items-center gap-1 text-[11.5px] text-muted-foreground tabular-nums">
+                        {archivedUnreadCount > 0 && (
+                          <span className="inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-muted-foreground/30 px-1.5 text-[10.5px] font-semibold text-foreground">
+                            {archivedUnreadCount > 99 ? '99+' : archivedUnreadCount}
+                          </span>
+                        )}
+                        <ChevronRight size={14} />
+                      </span>
+                    </span>
+                    <span className="mt-0.5 block truncate text-[12px] text-muted-foreground">
+                      {archivedItems
+                        .slice(0, 4)
+                        .map((item) => item.name)
+                        .join('、')}
+                      {archivedItems.length > 4 ? ` 等 ${archivedItems.length} 个` : ''}
+                    </span>
+                  </span>
+                </button>
+              )}
+
               {visible?.map((r) => {
                 const rk = roomKey(r);
                 const active = !!room && roomKey(room) === rk;
@@ -1042,8 +1194,9 @@ function Directory({
                 const isTyping = !!typingUsers && typingUsers.size > 0;
                 const draft = getDraft(rk);
                 const preview = getRoomPreview(rk);
-                const unread = r.unreadCount ?? 0;
-                const showUnread = unread > 0 || !!r.manualUnread;
+                const unread =
+                  active && document.visibilityState === 'visible' ? 0 : (r.unreadCount ?? 0);
+                const showUnread = unread > 0 || (!!r.manualUnread && !active);
 
                 return (
                   <button
@@ -1235,55 +1388,63 @@ function Directory({
         </div>
       </aside>
 
-      {room ? (
-        <Conversation
-          key={roomKey(room)}
-          room={room}
-          rooms={items ?? []}
-          hub={hub}
-          selfUser={selfUser}
-          permissions={permissions}
-          targetMessageId={
-            jumpMsgId ?? (targetRoom === roomKey(room) ? targetMessageId : undefined)
-          }
-          onOpenDirect={(peer) => {
-            const existing = items?.find((e) => !e.group && e.id === peer.id);
-            if (existing) openRoom(existing);
-            else enter({ ...peer, group: false });
+      <div className={cn('flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden', !room && 'hidden md:flex')}>
+        <GlobalAudioBar
+          onLocate={(targetRk, msgId) => {
+            const target = items?.find((e) => roomKey(e) === targetRk);
+            if (target) openRoom(target, msgId);
           }}
-          back={() => select(undefined)}
         />
-      ) : (
-        <div className="chat-canvas hidden min-w-0 flex-1 flex-col items-center justify-center p-8 text-center md:flex">
-          <div className="tg-glass tg-animate-pop tg-float max-w-sm rounded-[26px] border border-border/60 px-8 py-9">
-            <div className="mx-auto grid size-16 place-items-center rounded-[22px] bg-primary/14 text-primary">
-              <MessagesSquare size={30} strokeWidth={1.7} />
-            </div>
-            <h2 className="mt-4 text-lg font-semibold">选择一个会话开始聊天</h2>
-            <p className="mt-1.5 text-sm leading-6 text-muted-foreground">
-              从左侧选择现有会话、使用快捷键 Ctrl+K 搜索，或发起新的私聊与群聊对话。
-            </p>
-            <div className="mt-6 flex flex-wrap justify-center gap-2.5">
-              {canStartDirect && (
-                <Button className="rounded-full px-5" onClick={() => show('direct')}>
-                  <MessageCirclePlus size={17} />
-                  发起私聊
-                </Button>
-              )}
-              {canCreateGroup && (
-                <Button
-                  variant="outline"
-                  className="rounded-full px-5"
-                  onClick={() => show('create')}
-                >
-                  <Users size={17} />
-                  创建群聊
-                </Button>
-              )}
+        {room ? (
+          <Conversation
+            key={roomKey(room)}
+            room={room}
+            rooms={items ?? []}
+            hub={hub}
+            selfUser={selfUser}
+            permissions={permissions}
+            targetMessageId={
+              jumpMsgId ?? (targetRoom === roomKey(room) ? targetMessageId : undefined)
+            }
+            onOpenDirect={(peer) => {
+              const existing = items?.find((e) => !e.group && e.id === peer.id);
+              if (existing) openRoom(existing);
+              else enter({ ...peer, group: false });
+            }}
+            back={() => select(undefined)}
+          />
+        ) : (
+          <div className="chat-canvas flex min-w-0 flex-1 flex-col items-center justify-center p-8 text-center">
+            <div className="tg-glass tg-animate-pop tg-float max-w-sm rounded-[26px] border border-border/60 px-8 py-9">
+              <div className="mx-auto grid size-16 place-items-center rounded-[22px] bg-primary/14 text-primary">
+                <MessagesSquare size={30} strokeWidth={1.7} />
+              </div>
+              <h2 className="mt-4 text-lg font-semibold">选择一个会话开始聊天</h2>
+              <p className="mt-1.5 text-sm leading-6 text-muted-foreground">
+                从左侧选择现有会话、使用快捷键 Ctrl+K 搜索，或发起新的私聊与群聊对话。
+              </p>
+              <div className="mt-6 flex flex-wrap justify-center gap-2.5">
+                {canStartDirect && (
+                  <Button className="rounded-full px-5" onClick={() => show('direct')}>
+                    <MessageCirclePlus size={17} />
+                    发起私聊
+                  </Button>
+                )}
+                {canCreateGroup && (
+                  <Button
+                    variant="outline"
+                    className="rounded-full px-5"
+                    onClick={() => show('create')}
+                  >
+                    <Users size={17} />
+                    创建群聊
+                  </Button>
+                )}
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        )}
+      </div>
 
       {/* 会话列表右键菜单 */}
       {roomMenu && (
@@ -1330,6 +1491,24 @@ function Directory({
               </>
             )}
           </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-[13.5px] transition-colors hover:bg-muted"
+            onClick={() => void toggleArchiveRoom(roomMenu.room)}
+          >
+            {roomMenu.room.archived ? (
+              <>
+                <ArchiveRestore size={15} />
+                <span>取消归档</span>
+              </>
+            ) : (
+              <>
+                <Archive size={15} />
+                <span>归档会话</span>
+              </>
+            )}
+          </button>
         </div>
       )}
 
@@ -1357,7 +1536,7 @@ function Directory({
         />
       )}
 
-      {dialog && (
+      {(dialog === 'create' || dialog === 'direct') && (
         <People
           mode={dialog}
           self={self}
@@ -1366,6 +1545,30 @@ function Directory({
           close={() => show(undefined)}
           enter={enter}
         />
+      )}
+
+      {dialog === 'join' && (
+        <Panel
+          title="通过邀请链接加入群聊"
+          hint="粘贴群主或群管理员分享的完整邀请链接，或直接输入邀请码。"
+          label="加入群聊"
+          disabled={!extractJoinCode(joinInput)}
+          close={() => show(undefined)}
+          submit={async () => {
+            const code = extractJoinCode(joinInput);
+            const group = await joinByInvite(code);
+            hub.notify(`已加入群聊「${group.name}」`);
+            enter({ id: group.id, name: group.name, group: true });
+          }}
+        >
+          <Input
+            aria-label="群邀请链接或邀请码"
+            placeholder="例如：https://.../chat?join=... 或邀请码"
+            value={joinInput}
+            onChange={(e) => setJoinInput(e.target.value)}
+            autoFocus
+          />
+        </Panel>
       )}
     </div>
   );

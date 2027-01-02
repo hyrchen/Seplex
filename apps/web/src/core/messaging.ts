@@ -36,11 +36,17 @@ export const replyQuoteSchema = z.object({
   type: z.enum(['text', 'image', 'video', 'album', 'file', 'voice']),
 });
 export type ReplyQuote = z.infer<typeof replyQuoteSchema>;
+export const forwardedFromSchema = z.object({
+  senderId: z.string().min(1),
+  senderName: z.string().min(1),
+});
+export type ForwardedFrom = z.infer<typeof forwardedFromSchema>;
 export type AttachmentRef = z.infer<typeof ref>;
 export type MediaAttachmentRef = z.infer<typeof media>;
 
 const commonMeta = {
   replyTo: replyQuoteSchema.optional(),
+  forwardedFrom: forwardedFromSchema.optional(),
   mentions: z.array(z.string().min(1)).max(50).optional(),
 };
 
@@ -363,6 +369,7 @@ export async function openMessaging(
       policy: BurnPolicy = { mode: 'off' },
       replyToId?: string | null,
       clientMessageId?: string,
+      silent = false,
     ) {
       const payload = payloadSchema.parse(input),
         burn = burnPolicySchema.parse(policy);
@@ -387,6 +394,7 @@ export async function openMessaging(
             attachmentIds,
             ...(clientMessageId !== undefined ? { clientMessageId } : {}),
             ...(replyToId ? { replyToId } : {}),
+            ...(silent ? { silent: true } : {}),
           }));
           performance.measure('seplex:direct-post', { start: posted });
           break;

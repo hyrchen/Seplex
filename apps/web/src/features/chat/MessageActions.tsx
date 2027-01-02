@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type {
   MemberPermissions,
   MessageReaderInfo,
+  PinnedMessageInfo,
   ReactionDetailItem,
   UserRole,
 } from '@seplex/shared';
@@ -10,9 +11,12 @@ import {
   CheckCircle2,
   ChevronDown,
   Copy,
+  CornerUpRight,
+  Download,
   Eye,
   Forward,
   History,
+  Image as ImageIcon,
   Link2,
   MessageCircle,
   MessageSquareReply,
@@ -28,9 +32,11 @@ import {
 import type { Payload } from '@/core/messaging';
 import { api } from '@/lib/device';
 import { explain, formatDateTime, userDisplayName } from '@/lib/account';
+import type { UserTrustState } from '@/lib/chat-prefs';
 import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
 import { EntityAvatar } from '@/components/ui/entity-avatar';
+import { Input } from '@/components/ui/input';
 import { Content } from './Media';
 import { Panel } from './Panel';
 import { payloadPreview, roomKey, type Hub, type Message, type Room } from './model';
@@ -59,6 +65,8 @@ export function MessageContextMenu({
   onEdit,
   onViewEditHistory,
   onCopyText,
+  onCopyImage,
+  onSaveMedia,
   onCopyLink,
   onForward,
   onSelect,
@@ -76,6 +84,8 @@ export function MessageContextMenu({
   onEdit: () => void;
   onViewEditHistory: () => void;
   onCopyText: () => void;
+  onCopyImage?: () => void;
+  onSaveMedia?: () => void;
   onCopyLink: () => void;
   onForward: () => void;
   onSelect: () => void;
@@ -123,6 +133,16 @@ export function MessageContextMenu({
   const canEdit = mine && m.burn.mode === 'off' && m.status === 'active' && !!payload;
   const canViewEdits = isAdmin && m.editCount > 0;
   const canCopyText = !!(payload && 'text' in payload && payload.text);
+  const canCopyImage =
+    m.burn.mode === 'off' &&
+    activeNormal &&
+    !!payload &&
+    (payload.type === 'image' || payload.type === 'album');
+  const canSaveMedia =
+    m.burn.mode === 'off' &&
+    activeNormal &&
+    !!payload &&
+    (payload.type === 'image' || payload.type === 'video' || payload.type === 'album');
   const canForward = m.burn.mode === 'off' && activeNormal && !!payload;
   const canRecall = mine && m.status === 'active';
   const reactedSet = new Set(m.reactions.filter((r) => r.reacted).map((r) => r.emoji));
@@ -227,6 +247,16 @@ export function MessageContextMenu({
         )}
         {canCopyText && (
           <MenuAction icon={Copy} label="复制文本" onClick={() => run(onCopyText)} />
+        )}
+        {canCopyImage && onCopyImage && (
+          <MenuAction icon={ImageIcon} label="复制图片" onClick={() => run(onCopyImage)} />
+        )}
+        {canSaveMedia && onSaveMedia && (
+          <MenuAction
+            icon={Download}
+            label={payload?.type === 'video' ? '保存视频' : '保存原图'}
+            onClick={() => run(onSaveMedia)}
+          />
         )}
         <MenuAction icon={Link2} label="拷贝消息链接" onClick={() => run(onCopyLink)} />
         {canForward && (
@@ -374,22 +404,30 @@ export function EditHistoryModal({
   );
 }
 
+export interface ForwardItem {
+  payload: Payload;
+  senderId: string;
+  senderName: string;
+}
+
 export function ForwardModal({
   hub,
   rooms,
   selfRole,
   permissions,
-  payloads,
+  items,
   close,
 }: {
   hub: Hub;
   rooms: Room[];
   selfRole: UserRole;
   permissions: MemberPermissions;
-  payloads: Payload[];
+  items: ForwardItem[];
   close: () => void;
 }) {
   const [filter, setFilter] = useState('');
+  const [hideSender, setHideSender] = useState(false);
+  const [comment, setComment] = useState('');
   const [busyId, setBusyId] = useState('');
   const [error, setError] = useState('');
 
@@ -401,46 +439,75 @@ export function ForwardModal({
   const term = filter.trim().toLowerCase();
   const list = allowedRooms.filter((r) => !term || r.name.toLowerCase().includes(term));
 
+  async function sendClean(target: Room, payload: Payload) {
+    if (target.group) {
+      await hub.chat.groups.sendGroupMessage({
+        groupId: target.id,
+        senderDeviceId: hub.chat.deviceId,
+        payload,
+      });
+    } else {
+      await hub.chat.send(target.id, payload);
+    }
+  }
+
   async function forwardTo(target: Room) {
     if (busyId) return;
     setBusyId(roomKey(target));
     setError('');
     try {
-      for (const p of payloads) {
-        // 转发去除原会话引用上下文与 @提及，仅保留核心内容
+      for (const item of items) {
+        const p = item.payload;
+        const origin = hideSender
+          ? undefined
+          : (p.forwardedFrom ?? { senderId: item.senderId, senderName: item.senderName });
+        // 转发去除原会话引用上下文与 @提及，保留核心内容与可选转发来源标头
         let clean: Payload;
         if (p.type === 'text') {
-          clean = { type: 'text', text: p.text };
+          clean = { type: 'text', text: p.text, ...(origin ? { forwardedFrom: origin } : {}) };
         } else if (p.type === 'image') {
-          clean = { type: 'image', attachment: p.attachment, ...(p.text ? { text: p.text } : {}) };
+          clean = {
+            type: 'image',
+            attachment: p.attachment,
+            ...(p.text ? { text: p.text } : {}),
+            ...(origin ? { forwardedFrom: origin } : {}),
+          };
         } else if (p.type === 'video') {
-          clean = { type: 'video', attachment: p.attachment, ...(p.text ? { text: p.text } : {}) };
+          clean = {
+            type: 'video',
+            attachment: p.attachment,
+            ...(p.text ? { text: p.text } : {}),
+            ...(origin ? { forwardedFrom: origin } : {}),
+          };
         } else if (p.type === 'album') {
-          clean = { type: 'album', attachments: p.attachments, ...(p.text ? { text: p.text } : {}) };
+          clean = {
+            type: 'album',
+            attachments: p.attachments,
+            ...(p.text ? { text: p.text } : {}),
+            ...(origin ? { forwardedFrom: origin } : {}),
+          };
         } else if (p.type === 'file') {
           clean = {
             type: 'file',
             attachment: p.attachment,
             ...(p.text ? { text: p.text } : {}),
+            ...(origin ? { forwardedFrom: origin } : {}),
           };
         } else {
           clean = {
             type: 'voice',
             attachment: p.attachment,
             ...(p.waveform ? { waveform: p.waveform } : {}),
+            ...(origin ? { forwardedFrom: origin } : {}),
           };
         }
-        if (target.group) {
-          await hub.chat.groups.sendGroupMessage({
-            groupId: target.id,
-            senderDeviceId: hub.chat.deviceId,
-            payload: clean,
-          });
-        } else {
-          await hub.chat.send(target.id, clean);
-        }
+        await sendClean(target, clean);
       }
-      hub.notify(`已转发 ${payloads.length} 条消息到「${target.name}」`);
+      const note = comment.trim();
+      if (note) {
+        await sendClean(target, { type: 'text', text: note });
+      }
+      hub.notify(`已转发 ${items.length} 条消息到「${target.name}」`);
       hub.refresh();
       close();
     } catch (e) {
@@ -450,27 +517,48 @@ export function ForwardModal({
   }
 
   return (
-    <Panel title={`转发消息（${payloads.length} 条）`} hint="选择目标会话或群聊" close={close}>
-      <div className="flex items-center gap-2 rounded-full bg-muted/85 px-3.5 text-muted-foreground focus-within:bg-card focus-within:ring-2 focus-within:ring-primary/20">
-        <Search size={15} />
-        <input
-          type="text"
-          aria-label="筛选目标会话"
-          placeholder="搜索群聊或联系人…"
-          value={filter}
-          onChange={(e) => setFilter(e.target.value)}
-          className="h-9 min-w-0 flex-1 bg-transparent text-sm text-foreground outline-none placeholder:text-muted-foreground/75"
-        />
-        {filter && (
-          <button
-            type="button"
-            aria-label="清除搜索"
-            onClick={() => setFilter('')}
-            className="grid size-6 place-items-center rounded-full hover:bg-muted"
-          >
-            <X size={13} />
-          </button>
-        )}
+    <Panel title={`转发消息（${items.length} 条）`} hint="选择目标会话或群聊" close={close}>
+      <div className="space-y-2.5">
+        <div className="flex items-center gap-2 rounded-full bg-muted/85 px-3.5 text-muted-foreground focus-within:bg-card focus-within:ring-2 focus-within:ring-primary/20">
+          <Search size={15} />
+          <input
+            type="text"
+            aria-label="筛选目标会话"
+            placeholder="搜索群聊或联系人…"
+            value={filter}
+            onChange={(e) => setFilter(e.target.value)}
+            className="h-9 min-w-0 flex-1 bg-transparent text-sm text-foreground outline-none placeholder:text-muted-foreground/75"
+          />
+          {filter && (
+            <button
+              type="button"
+              aria-label="清除搜索"
+              onClick={() => setFilter('')}
+              className="grid size-6 place-items-center rounded-full hover:bg-muted"
+            >
+              <X size={13} />
+            </button>
+          )}
+        </div>
+        <div className="flex flex-col gap-2 rounded-2xl border border-border/70 bg-muted/35 p-2.5">
+          <Input
+            aria-label="转发附言"
+            maxLength={500}
+            placeholder="附带一条说明消息（可选）…"
+            value={comment}
+            onChange={(e) => setComment(e.target.value)}
+            className="h-8.5 rounded-xl bg-card text-xs"
+          />
+          <label className="flex cursor-pointer items-center gap-2 px-0.5 text-xs text-muted-foreground">
+            <input
+              type="checkbox"
+              checked={hideSender}
+              onChange={(e) => setHideSender(e.target.checked)}
+              className="size-3.5 accent-primary"
+            />
+            <span>隐藏原发送者名称（不显示「转发自」）</span>
+          </label>
+        </div>
       </div>
       {error && (
         <p role="alert" className="rounded-xl bg-destructive/10 p-3 text-sm text-destructive">
@@ -597,6 +685,94 @@ export function RepliesModal({
             关闭
           </Button>
         </div>
+      </div>
+    </Panel>
+  );
+}
+
+/**
+ * 全部置顶消息列表弹窗：一览所有置顶摘要、一键定位上下文或单条取消置顶
+ */
+export function PinnedMessagesModal({
+  pins,
+  messages,
+  resolvedPayloads,
+  nameOf,
+  onJump,
+  onUnpin,
+  close,
+}: {
+  pins: PinnedMessageInfo[];
+  messages: Message[];
+  resolvedPayloads: Map<string, Payload>;
+  nameOf: (userId: string) => string;
+  onJump: (id: string) => void;
+  onUnpin: (messageId: string) => void;
+  close: () => void;
+}) {
+  const msgMap = new Map(messages.map((m) => [m.id, m]));
+  return (
+    <Panel title={`置顶消息（${pins.length}）`} hint="点击任意置顶消息可自动定位到原上下文" close={close}>
+      <div className="max-h-[55dvh] space-y-2 overflow-y-auto overscroll-contain">
+        {pins.length === 0 ? (
+          <p className="py-8 text-center text-sm text-muted-foreground">当前没有置顶消息</p>
+        ) : (
+          pins.map((pin) => {
+            const msg = msgMap.get(pin.messageId);
+            const preview = payloadPreview(resolvedPayloads.get(pin.messageId));
+            return (
+              <div
+                key={pin.messageId}
+                className="flex items-start gap-2 rounded-2xl border border-border/75 bg-surface/75 p-3 transition-colors hover:bg-muted/60"
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    close();
+                    onJump(pin.messageId);
+                  }}
+                  className="min-w-0 flex-1 text-left"
+                >
+                  <div className="flex items-center gap-1.5 text-xs">
+                    <Pin size={12} className="shrink-0 text-primary" />
+                    <span className="truncate font-semibold text-foreground">
+                      {msg ? nameOf(msg.senderId) : '历史消息'}
+                    </span>
+                    <span className="ml-auto shrink-0 text-[11px] tabular-nums text-muted-foreground">
+                      置顶于 {formatDateTime(pin.pinnedAt)}
+                    </span>
+                  </div>
+                  <p className="mt-1 line-clamp-2 text-[13px] text-muted-foreground">{preview}</p>
+                </button>
+                <div className="flex shrink-0 items-center gap-0.5">
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    aria-label="定位到原消息"
+                    title="定位到原消息"
+                    className="size-7.5 min-h-0 min-w-0 rounded-full p-0 text-muted-foreground hover:text-primary"
+                    onClick={() => {
+                      close();
+                      onJump(pin.messageId);
+                    }}
+                  >
+                    <CornerUpRight size={14.5} />
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    aria-label="取消置顶"
+                    title="取消置顶"
+                    className="size-7.5 min-h-0 min-w-0 rounded-full p-0 text-muted-foreground hover:text-destructive"
+                    onClick={() => onUnpin(pin.messageId)}
+                  >
+                    <PinOff size={14.5} />
+                  </Button>
+                </div>
+              </div>
+            );
+          })
+        )}
       </div>
     </Panel>
   );
@@ -746,6 +922,7 @@ export function UserProfileModal({
   profile,
   isSelf,
   online,
+  trustState = 'unverified',
   canDirect,
   onStartDirect,
   onVerify,
@@ -761,6 +938,7 @@ export function UserProfileModal({
   };
   isSelf: boolean;
   online: boolean;
+  trustState?: UserTrustState;
   canDirect: boolean;
   onStartDirect: () => void;
   onVerify: () => void;
@@ -779,11 +957,22 @@ export function UserProfileModal({
             />
           )}
         </div>
-        <div className="mt-3 flex items-center gap-1.5">
+        <div className="mt-3 flex flex-wrap items-center justify-center gap-1.5">
           <h4 className="text-base font-semibold">{label}</h4>
           {profile.role === 'admin' && (
             <span className="rounded bg-accent px-1.5 py-0.5 text-[10px] font-medium text-accent-foreground">
               管理员
+            </span>
+          )}
+          {!isSelf && trustState === 'verified' && (
+            <span className="inline-flex items-center gap-0.5 rounded bg-emerald-500/14 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
+              <ShieldCheck size={11} />
+              已核验
+            </span>
+          )}
+          {!isSelf && trustState === 'changed' && (
+            <span className="rounded bg-amber-500/16 px-1.5 py-0.5 text-[10px] font-semibold text-amber-700 dark:text-amber-300">
+              公钥已变更
             </span>
           )}
         </div>

@@ -76,21 +76,30 @@ export function useLocalRoomMeta(): number {
 export type WallpaperId = 'linen' | 'mint' | 'ocean' | 'lavender' | 'sunset' | 'minimal' | 'custom';
 export type AccentId = 'cobalt' | 'telegram' | 'emerald' | 'violet' | 'rose';
 export type FontSizeId = 'sm' | 'md' | 'lg';
+export type SendKeyId = 'enter' | 'ctrl_enter';
 
 export interface AppearancePrefs {
   wallpaper: WallpaperId;
   accent: AccentId;
   fontSize: FontSizeId;
+  sendKey: SendKeyId;
   customWallpaper: string;
   soundEnabled: boolean;
   desktopNotify: boolean;
 }
 
 const APPEARANCE_KEY = 'seplex_appearance';
+const WALLPAPER_DATA_URL_RE = /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/;
+
+export function isSafeWallpaperDataUrl(value: string): boolean {
+  return value.length <= 2_500_000 && WALLPAPER_DATA_URL_RE.test(value);
+}
+
 const DEFAULT_APPEARANCE: AppearancePrefs = {
   wallpaper: 'linen',
   accent: 'cobalt',
   fontSize: 'md',
+  sendKey: 'enter',
   customWallpaper: '',
   soundEnabled: true,
   desktopNotify: true,
@@ -178,7 +187,7 @@ export function applyAppearance(prefs: AppearancePrefs) {
   root.style.setProperty('--accent-dark-hover', preset.darkHover);
   const fsPreset = FONT_SIZE_PRESETS[prefs.fontSize] ?? FONT_SIZE_PRESETS.md;
   root.style.setProperty('--chat-font-size', fsPreset.px);
-  if (prefs.wallpaper === 'custom' && prefs.customWallpaper) {
+  if (prefs.wallpaper === 'custom' && isSafeWallpaperDataUrl(prefs.customWallpaper)) {
     root.style.setProperty('--custom-wallpaper', `url("${prefs.customWallpaper}")`);
   } else {
     root.style.removeProperty('--custom-wallpaper');
@@ -446,4 +455,88 @@ export function searchLocalMessages(query: string, limit = 25): LocalSearchEntry
   }
   hits.sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
   return hits.slice(0, limit);
+}
+
+// ---------- 7. 已核验设备身份公钥信任记录（纯本地存储，公钥变更自动失效） ----------
+const VERIFIED_DEVICES_KEY = 'seplex_verified_devices_v1';
+
+interface VerifiedDeviceRecord {
+  identityKey: string;
+  verifiedAt: string;
+}
+
+type VerifiedDeviceMap = Record<string, VerifiedDeviceRecord>;
+
+function verifiedEntryKey(userId: string, deviceId: string): string {
+  return `${userId}:${deviceId}`;
+}
+
+function readVerifiedMap(): VerifiedDeviceMap {
+  try {
+    const raw = localStorage.getItem(VERIFIED_DEVICES_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed && typeof parsed === 'object' ? (parsed as VerifiedDeviceMap) : {};
+  } catch {
+    return {};
+  }
+}
+
+export function getVerifiedDeviceRecord(
+  userId: string,
+  deviceId: string,
+): VerifiedDeviceRecord | null {
+  const rec = readVerifiedMap()[verifiedEntryKey(userId, deviceId)];
+  return rec && typeof rec.identityKey === 'string' ? rec : null;
+}
+
+export function setVerifiedDevice(userId: string, deviceId: string, identityKey: string) {
+  const map = readVerifiedMap();
+  map[verifiedEntryKey(userId, deviceId)] = {
+    identityKey,
+    verifiedAt: new Date().toISOString(),
+  };
+  try {
+    localStorage.setItem(VERIFIED_DEVICES_KEY, JSON.stringify(map));
+    notifyLocalChange();
+  } catch {
+    // ignore
+  }
+}
+
+export function clearVerifiedDevice(userId: string, deviceId: string) {
+  const map = readVerifiedMap();
+  const k = verifiedEntryKey(userId, deviceId);
+  if (!(k in map)) return;
+  delete map[k];
+  try {
+    localStorage.setItem(VERIFIED_DEVICES_KEY, JSON.stringify(map));
+    notifyLocalChange();
+  } catch {
+    // ignore
+  }
+}
+
+export type UserTrustState = 'verified' | 'changed' | 'unverified';
+
+/**
+ * 评估目标用户当前活跃设备的本地核验信任状态：
+ * - 若有任意曾经核验过的设备公钥已变化 -> 'changed'
+ * - 若存在活跃设备且至少一台当前活跃设备已通过本地核验匹配 -> 'verified'
+ * - 否则 -> 'unverified'
+ */
+export function getUserTrustState(
+  userId: string,
+  devices: ReadonlyArray<{ id: string; identityKey: string }>,
+): UserTrustState {
+  if (devices.length === 0) return 'unverified';
+  const map = readVerifiedMap();
+  let matched = 0;
+  for (const d of devices) {
+    const rec = map[verifiedEntryKey(userId, d.id)];
+    if (!rec) continue;
+    if (rec.identityKey !== d.identityKey) return 'changed';
+    matched++;
+  }
+  return matched > 0 ? 'verified' : 'unverified';
 }

@@ -39,6 +39,7 @@ export const WS_EVENTS = {
   USER_UPDATED: 'user.updated',
   SYSTEM_PERMISSIONS: 'system.permissions',
   PRESENCE: 'presence',
+  PONG: 'pong',
   TYPING: 'typing',
   GROUP_TYPING: 'group.typing',
   PIN_UPDATED: 'pin.updated',
@@ -149,10 +150,18 @@ export const updateRoomPreferenceRequestSchema = z
     pinned: z.boolean().optional(),
     muted: z.boolean().optional(),
     manualUnread: z.boolean().optional(),
+    archived: z.boolean().optional(),
   })
-  .refine((v) => v.pinned !== undefined || v.muted !== undefined || v.manualUnread !== undefined, {
-    message: '请至少指定一项会话偏好',
-  });
+  .refine(
+    (v) =>
+      v.pinned !== undefined ||
+      v.muted !== undefined ||
+      v.manualUnread !== undefined ||
+      v.archived !== undefined,
+    {
+      message: '请至少指定一项会话偏好',
+    },
+  );
 export type UpdateRoomPreferenceRequest = z.infer<typeof updateRoomPreferenceRequestSchema>;
 
 export const saveChatFolderRequestSchema = z.object({
@@ -250,6 +259,11 @@ export const createDeviceRequestSchema = z.object({
 });
 export type CreateDeviceRequest = z.infer<typeof createDeviceRequestSchema>;
 
+export const renameDeviceRequestSchema = z.object({
+  name: z.string().trim().min(1).max(64),
+});
+export type RenameDeviceRequest = z.infer<typeof renameDeviceRequestSchema>;
+
 export const replenishOneTimeKeysRequestSchema = z.object({
   oneTimeKeys: keyPoolSchema,
 });
@@ -278,6 +292,7 @@ export const createMessageRequestSchema = z.object({
   envelopes: z.array(messageEnvelopeInputSchema).max(200),
   attachmentIds: z.array(z.string().min(1)).max(50).optional(),
   replyToId: z.string().min(1).nullable().optional(),
+  silent: z.boolean().optional(),
 });
 export type CreateMessageRequest = z.infer<typeof createMessageRequestSchema>;
 
@@ -331,14 +346,34 @@ export const updateGroupRequestSchema = z
     description: z.string().trim().max(300).nullable().optional(),
     autoClearDays: groupAutoClearDaysSchema.optional(),
     applyToExisting: z.boolean().optional(),
+    muteAll: z.boolean().optional(),
   })
   .refine(
-    (v) => v.name !== undefined || v.description !== undefined || v.autoClearDays !== undefined,
+    (v) =>
+      v.name !== undefined ||
+      v.description !== undefined ||
+      v.autoClearDays !== undefined ||
+      v.muteAll !== undefined,
     {
       message: '请至少指定一项群设置',
     },
   );
 export type UpdateGroupRequest = z.infer<typeof updateGroupRequestSchema>;
+
+export const updateGroupMemberRoleRequestSchema = z.object({
+  role: z.enum(['admin', 'member']),
+});
+export type UpdateGroupMemberRoleRequest = z.infer<typeof updateGroupMemberRoleRequestSchema>;
+
+export const transferGroupOwnerRequestSchema = z.object({
+  targetUserId: z.string().min(1),
+});
+export type TransferGroupOwnerRequest = z.infer<typeof transferGroupOwnerRequestSchema>;
+
+export const joinGroupByInviteRequestSchema = z.object({
+  code: z.string().trim().min(6).max(64),
+});
+export type JoinGroupByInviteRequest = z.infer<typeof joinGroupByInviteRequestSchema>;
 
 export const updateAdminUserRoleRequestSchema = z.object({
   role: userRoleSchema,
@@ -381,8 +416,11 @@ export type GroupSystemEventType =
   | 'members_added'
   | 'member_removed'
   | 'member_left'
+  | 'member_role_updated'
+  | 'owner_transferred'
   | 'group_renamed'
   | 'group_avatar_updated'
+  | 'group_mute_updated'
   | 'message_pinned'
   | 'message_unpinned';
 
@@ -424,6 +462,7 @@ export const createGroupMessageRequestSchema = z.object({
   retention: retentionPolicySchema,
   attachmentIds: z.array(z.string().min(1)).max(50).optional(),
   replyToId: z.string().min(1).nullable().optional(),
+  silent: z.boolean().optional(),
 });
 export type CreateGroupMessageRequest = z.infer<typeof createGroupMessageRequestSchema>;
 
@@ -435,6 +474,10 @@ export const editGroupMessageRequestSchema = z.object({
 export type EditGroupMessageRequest = z.infer<typeof editGroupMessageRequestSchema>;
 
 export const wsClientFrameSchema = z.discriminatedUnion('type', [
+  z.object({
+    type: z.literal('ping'),
+    data: z.record(z.string(), z.unknown()).optional(),
+  }),
   z.object({
     type: z.literal(WS_EVENTS.TYPING),
     data: typingRequestSchema,
@@ -528,6 +571,7 @@ export interface ConversationSummary {
   pinnedAt: string | null;
   muted: boolean;
   manualUnread: boolean;
+  archived: boolean;
 }
 
 export interface ApiErrorBody {
@@ -668,6 +712,7 @@ export interface GroupSummary {
   ownerId: string;
   avatarId: string | null;
   autoClearDays: number | null;
+  muteAll: boolean;
   createdAt: string;
   memberCount: number;
   lastMessageAt: string | null;
@@ -675,6 +720,7 @@ export interface GroupSummary {
   pinnedAt: string | null;
   muted: boolean;
   manualUnread: boolean;
+  archived: boolean;
 }
 
 export interface GroupMemberInfo {
@@ -683,7 +729,7 @@ export interface GroupMemberInfo {
   displayName: string | null;
   bio: string | null;
   avatarId: string | null;
-  role: 'owner' | 'member';
+  role: 'owner' | 'admin' | 'member';
   joinedAt: string;
   devices: Array<Omit<DeviceInfo, 'lastSeenAt'>>;
 }
@@ -695,6 +741,8 @@ export interface GroupDetail {
   ownerId: string;
   avatarId: string | null;
   autoClearDays: number | null;
+  muteAll: boolean;
+  inviteCode?: string | null;
   createdAt: string;
   members: GroupMemberInfo[];
 }
@@ -750,7 +798,7 @@ export type GroupsResponse = { groups: GroupSummary[] };
 export type GroupResponse = { group: GroupDetail };
 export type GroupMessagesResponse = { messages: GroupMessageListItem[] };
 export interface WsEventData {
-  'message.new': MessageMeta & { recipientDeviceIds: string[] };
+  'message.new': MessageMeta & { recipientDeviceIds: string[]; silent?: boolean };
   'message.read': {
     peerId: string;
     readerId: string;
@@ -790,6 +838,7 @@ export interface WsEventData {
   };
   'system.permissions': MemberPermissions;
   presence: { userId: string; online: boolean };
+  pong: Record<string, unknown>;
   typing: { fromUserId: string; toUserId: string };
   'group.typing': { groupId: string; fromUserId: string };
   'pin.updated': {
@@ -806,11 +855,12 @@ export interface WsEventData {
     description: string | null;
     ownerId: string;
     avatarId: string | null;
+    muteAll: boolean;
     memberIds: string[];
   };
   'group.deleted': { groupId: string; id: string };
   'group.event': GroupSystemEvent;
-  'group.message.new': GroupMessageMeta;
+  'group.message.new': GroupMessageMeta & { silent?: boolean };
   'group.message.read': {
     groupId: string;
     readerId: string;

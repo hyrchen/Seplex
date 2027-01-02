@@ -144,6 +144,8 @@ const groupDetail = z.object({
   ownerId: id,
   avatarId: id.nullable(),
   autoClearDays: shared.groupAutoClearDaysSchema,
+  muteAll: z.boolean(),
+  inviteCode: z.string().nullable().optional(),
   createdAt: date,
   members: z
     .object({
@@ -152,7 +154,7 @@ const groupDetail = z.object({
       displayName: z.string().nullable(),
       bio: z.string().nullable(),
       avatarId: id.nullable(),
-      role: z.enum(['owner', 'member']),
+      role: z.enum(['owner', 'admin', 'member']),
       joinedAt: date,
       devices: device.array(),
     })
@@ -175,6 +177,7 @@ const roomPreference = z.object({
   pinnedAt: nullable,
   muted: z.boolean(),
   manualUnread: z.boolean(),
+  archived: z.boolean(),
 });
 const messageReader = z.object({
   userId: id,
@@ -204,6 +207,9 @@ const groupSystemEvent = z.object({
     'member_left',
     'group_renamed',
     'group_avatar_updated',
+    'member_role_updated',
+    'owner_transferred',
+    'group_mute_updated',
     'message_pinned',
     'message_unpinned',
   ]),
@@ -465,6 +471,21 @@ export class ApiClient {
   revokeDevice(key: string) {
     return this.empty('/api/devices/' + segment(key), 'DELETE');
   }
+  renameDevice(key: string, name: string) {
+    return this.json(
+      z.object({ device: device.extend({ lastSeenAt: date }) }),
+      '/api/devices/' + segment(key),
+      'PATCH',
+      shared.renameDeviceRequestSchema.parse({ name }),
+    );
+  }
+  revokeOtherDevices() {
+    return this.json(
+      z.object({ removedCount: z.number().int().nonnegative() }),
+      '/api/devices/others',
+      'DELETE',
+    );
+  }
   group(key: string) {
     return this.json(z.object({ group: groupDetail }), groupPath(key));
   }
@@ -633,8 +654,18 @@ export class ApiClient {
             pinnedAt: nullable,
             muted: z.boolean(),
             manualUnread: z.boolean(),
+            archived: z.boolean(),
           })
           .array(),
+        selfPreference: z
+          .object({
+            pinnedAt: nullable,
+            muted: z.boolean(),
+            manualUnread: z.boolean(),
+            archived: z.boolean(),
+          })
+          .nullable()
+          .optional(),
       }),
       '/api/conversations',
     );
@@ -833,13 +864,14 @@ const events = z.discriminatedUnion('type', [
       description: z.string().nullable(),
       ownerId: id,
       avatarId: id.nullable(),
+      muteAll: z.boolean(),
       memberIds: id.array(),
     }),
   ),
   frame('group.deleted', z.object({ groupId: id, id })),
   frame('group.event', groupSystemEvent),
   frame('group.session_key', z.object({ groupId: id, sessionId: id, senderDeviceId: id })),
-  frame('group.message.new', groupMeta),
+  frame('group.message.new', groupMeta.extend({ silent: z.boolean().optional() })),
   frame(
     'group.message.read',
     z.object({ groupId: id, readerId: id, items: readItem.array() }),
@@ -861,7 +893,10 @@ const events = z.discriminatedUnion('type', [
   frame('group.message.destroyed', groupEvent.extend({ destroyedAt: date })),
   frame('group.message.recalled', groupEvent.extend({ recalledAt: date })),
   frame('group.message.expired', groupEvent),
-  frame('message.new', meta.extend({ recipientDeviceIds: id.array() })),
+  frame(
+    'message.new',
+    meta.extend({ recipientDeviceIds: id.array(), silent: z.boolean().optional() }),
+  ),
   frame('message.read', z.object({ peerId: id, readerId: id, items: readItem.array() })),
   frame(
     'message.edited',
@@ -908,6 +943,7 @@ const events = z.discriminatedUnion('type', [
       pinnedAt: nullable,
     }),
   ),
+  frame('pong', z.record(z.string(), z.never())),
 ]);
 export type WsEvent = shared.WsServerFrame;
 export function parseWsEvent(text: string): WsEvent | null {
@@ -979,7 +1015,7 @@ export function connectWebSocket(
       last = Date.now();
       retries = 0;
       const event = parseWsEvent(e.data);
-      if (event) onEvent(event);
+      if (event && event.type !== 'pong') onEvent(event);
     };
     ws.onclose = () => {
       clearInterval(pulse);

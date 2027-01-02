@@ -456,4 +456,117 @@ describe('群聊服务端', () => {
     wsA.close();
     wsB.close();
   });
+
+  it('群管理员任命、全员禁言拦截普通成员与群动态事件', async () => {
+    // 开启全员禁言 -> 普通成员 b 发言返回 403
+    const muted = await call(a, 'PATCH', url, 200, { muteAll: true });
+    expect(muted).toMatchObject({ group: { muteAll: true } });
+
+    const blocked = await b.request('POST', url + '/messages', {
+      senderDeviceId: b.deviceId,
+      sessionId: 's',
+      ciphertext: randomKeyB64(64),
+      burn: { mode: 'off' },
+      retention: { mode: 'forever' },
+    });
+    expect(blocked.status).toBe(403);
+
+    // 群主将 b 设为群管理员 -> b 获得发言与关闭禁言权限
+    const promoted = await call(a, 'PATCH', `${url}/members/${b.id}/role`, 200, { role: 'admin' });
+    expect(promoted).toMatchObject({
+      group: {
+        members: expect.arrayContaining([
+          expect.objectContaining({ userId: b.id, role: 'admin' }),
+        ]),
+      },
+    });
+
+    const allowed = await b.request('POST', url + '/messages', {
+      senderDeviceId: b.deviceId,
+      sessionId: 's',
+      ciphertext: randomKeyB64(64),
+      burn: { mode: 'off' },
+      retention: { mode: 'forever' },
+    });
+    expect(allowed.status).toBe(201);
+
+    // 群管理员 b 可关闭全员禁言
+    const unmuted = await call(b, 'PATCH', url, 200, { muteAll: false });
+    expect(unmuted).toMatchObject({ group: { muteAll: false } });
+
+    // 群主取消 b 的群管理员身份
+    const demoted = await call(a, 'PATCH', `${url}/members/${b.id}/role`, 200, { role: 'member' });
+    expect(demoted).toMatchObject({
+      group: {
+        members: expect.arrayContaining([
+          expect.objectContaining({ userId: b.id, role: 'member' }),
+        ]),
+      },
+    });
+
+    const timelineRes = await call(a, 'GET', url + '/events', 200);
+    const eventTypes = (timelineRes.events as Array<{ eventType: string }>).map((e) => e.eventType);
+    expect(eventTypes).toEqual(
+      expect.arrayContaining(['group_mute_updated', 'member_role_updated']),
+    );
+  });
+
+  it('群主主动转让、群邀请链接生成/加入/停用与静音发送标记', async () => {
+    // 1. 生成群邀请链接，仅群主/群管可见 inviteCode，普通成员不可见
+    const gen = await call(a, 'POST', url + '/invite-link', 200);
+    const inviteCode = (gen as { inviteCode: string }).inviteCode;
+    expect(inviteCode.length).toBeGreaterThanOrEqual(10);
+    expect(await call(a, 'GET', url, 200)).toMatchObject({ group: { inviteCode } });
+    expect(await call(b, 'GET', url, 200)).toMatchObject({ group: { inviteCode: null } });
+
+    // 新成员通过邀请码自助加群
+    const joined = await call(c, 'POST', '/api/groups/join-by-invite', 200, { code: inviteCode });
+    expect(joined).toMatchObject({
+      group: {
+        members: expect.arrayContaining([expect.objectContaining({ userId: c.id, role: 'member' })]),
+      },
+    });
+
+    // 停用邀请链接后不可再加入
+    await call(a, 'DELETE', url + '/invite-link', 200);
+    const invalidJoin = await c.request('POST', '/api/groups/join-by-invite', { code: inviteCode });
+    expect(invalidJoin.status).toBe(404);
+
+    // 2. 群主主动转让给 b -> b 成为 owner，原群主 a 降为 admin
+    const transferred = await call(a, 'POST', url + '/transfer-owner', 200, { targetUserId: b.id });
+    expect(transferred).toMatchObject({
+      group: {
+        ownerId: b.id,
+        members: expect.arrayContaining([
+          expect.objectContaining({ userId: b.id, role: 'owner' }),
+          expect.objectContaining({ userId: a.id, role: 'admin' }),
+        ]),
+      },
+    });
+
+    // 3. 静音发送在 group.message.new 推送中携带 silent: true
+    const wsC = new WebSocket(s.wsUrl + '/ws', { headers: { cookie: c.cookie! } });
+    const eventsC: Array<{ type: string; data: Record<string, unknown> }> = [];
+    wsC.on('message', (raw) => eventsC.push(JSON.parse(String(raw))));
+    await once(wsC, 'open');
+
+    await call(b, 'POST', url + '/messages', 201, {
+      senderDeviceId: b.deviceId,
+      sessionId: 's',
+      ciphertext: randomKeyB64(64),
+      burn: { mode: 'off' },
+      retention: { mode: 'forever' },
+      silent: true,
+    });
+    await vi.waitFor(() => {
+      expect(eventsC.some((e) => e.type === 'group.message.new' && e.data.silent === true)).toBe(
+        true,
+      );
+    });
+    wsC.close();
+
+    const timelineRes = await call(b, 'GET', url + '/events', 200);
+    const eventTypes = (timelineRes.events as Array<{ eventType: string }>).map((e) => e.eventType);
+    expect(eventTypes).toContain('owner_transferred');
+  });
 });

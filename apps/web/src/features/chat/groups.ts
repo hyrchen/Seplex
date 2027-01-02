@@ -21,12 +21,14 @@ const summary = z.object({
   description: z.string().nullable(),
   avatarId: z.string().nullable(),
   autoClearDays: groupAutoClearDaysSchema,
+  muteAll: z.boolean(),
   memberCount: z.number().int(),
   lastMessageAt: z.string().datetime({ offset: true }).nullable(),
   unreadCount: z.number().int().nonnegative(),
   pinnedAt: z.string().datetime({ offset: true }).nullable(),
   muted: z.boolean(),
   manualUnread: z.boolean(),
+  archived: z.boolean(),
 });
 async function request(path: string, method = 'GET', body?: unknown) {
   const headers = new Headers({ [CLIENT_HEADER]: CLIENT_HEADER_VALUE });
@@ -75,3 +77,20 @@ export const add = (id: string, userIds: string[]) =>
   request(`/${segment(id)}/members`, 'POST', { userIds });
 export const remove = (id: string, user: string) =>
   request(`/${segment(id)}/members/${segment(user)}`, 'DELETE');
+export const setMemberRole = (id: string, user: string, role: 'admin' | 'member') =>
+  request(`/${segment(id)}/members/${segment(user)}/role`, 'PATCH', { role });
+export const transferOwner = (id: string, targetUserId: string) =>
+  request(`/${segment(id)}/transfer-owner`, 'POST', { targetUserId });
+export async function rotateInviteLink(id: string): Promise<string> {
+  return z
+    .object({ inviteCode: z.string().min(1) })
+    .parse(await request(`/${segment(id)}/invite-link`, 'POST')).inviteCode;
+}
+export async function revokeInviteLink(id: string): Promise<void> {
+  await request(`/${segment(id)}/invite-link`, 'DELETE');
+}
+export async function joinByInvite(code: string) {
+  return z
+    .object({ group: z.object({ id: key, name: z.string().min(1).max(64) }) })
+    .parse(await request('/join-by-invite', 'POST', { code })).group;
+}
