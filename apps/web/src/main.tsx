@@ -158,7 +158,8 @@ function Shell({
             aria-label={`${selfName} 的用户设置`}
             aria-current={effectiveView === 'profile' ? 'page' : undefined}
             className={cn(
-              'rounded-full ring-2 transition-all',
+              // 使用 block 容器，避免 inline 元素行盒基线留白把圆形 ring 撑成椭圆
+              'block rounded-full ring-2 transition-all',
               effectiveView === 'profile'
                 ? 'ring-primary'
                 : 'ring-transparent hover:ring-primary/40',
