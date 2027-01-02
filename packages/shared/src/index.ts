@@ -330,6 +330,7 @@ export type MarkReadRequest = z.infer<typeof markReadRequestSchema>;
 // 群聊请求 schema
 export const GROUP_AUTO_CLEAR_DAYS_MIN = 1;
 export const GROUP_AUTO_CLEAR_DAYS_MAX = 3650;
+export const GROUP_ANNOUNCEMENT_MAX = 2000;
 export const groupAutoClearDaysSchema = z
   .number()
   .int()
@@ -348,16 +349,24 @@ export const updateGroupRequestSchema = z
   .object({
     name: z.string().trim().min(1).max(64).optional(),
     description: z.string().trim().max(300).nullable().optional(),
+    announcement: z.string().trim().max(GROUP_ANNOUNCEMENT_MAX).nullable().optional(),
     autoClearDays: groupAutoClearDaysSchema.optional(),
     applyToExisting: z.boolean().optional(),
     muteAll: z.boolean().optional(),
+    allowMemberMentionAll: z.boolean().optional(),
+    allowMemberEditName: z.boolean().optional(),
+    allowMemberEditDescription: z.boolean().optional(),
   })
   .refine(
     (v) =>
       v.name !== undefined ||
       v.description !== undefined ||
+      v.announcement !== undefined ||
       v.autoClearDays !== undefined ||
-      v.muteAll !== undefined,
+      v.muteAll !== undefined ||
+      v.allowMemberMentionAll !== undefined ||
+      v.allowMemberEditName !== undefined ||
+      v.allowMemberEditDescription !== undefined,
     {
       message: '请至少指定一项群设置',
     },
@@ -459,8 +468,11 @@ export type GroupSystemEventType =
   | 'member_muted'
   | 'owner_transferred'
   | 'group_renamed'
+  | 'group_description_updated'
+  | 'group_announcement_updated'
   | 'group_avatar_updated'
   | 'group_mute_updated'
+  | 'group_permissions_updated'
   | 'group_history_cleared'
   | 'message_pinned'
   | 'message_unpinned';
@@ -750,10 +762,16 @@ export interface GroupSummary {
   id: string;
   name: string;
   description: string | null;
+  announcement: string | null;
+  announcementUpdatedAt: string | null;
+  announcementUpdatedBy: string | null;
   ownerId: string;
   avatarId: string | null;
   autoClearDays: number | null;
   muteAll: boolean;
+  allowMemberMentionAll: boolean;
+  allowMemberEditName: boolean;
+  allowMemberEditDescription: boolean;
   createdAt: string;
   memberCount: number;
   lastMessageAt: string | null;
@@ -780,10 +798,16 @@ export interface GroupDetail {
   id: string;
   name: string;
   description: string | null;
+  announcement: string | null;
+  announcementUpdatedAt: string | null;
+  announcementUpdatedBy: string | null;
   ownerId: string;
   avatarId: string | null;
   autoClearDays: number | null;
   muteAll: boolean;
+  allowMemberMentionAll: boolean;
+  allowMemberEditName: boolean;
+  allowMemberEditDescription: boolean;
   inviteCode?: string | null;
   createdAt: string;
   members: GroupMemberInfo[];
@@ -896,9 +920,15 @@ export interface WsEventData {
     id: string;
     name: string;
     description: string | null;
+    announcement: string | null;
+    announcementUpdatedAt: string | null;
+    announcementUpdatedBy: string | null;
     ownerId: string;
     avatarId: string | null;
     muteAll: boolean;
+    allowMemberMentionAll: boolean;
+    allowMemberEditName: boolean;
+    allowMemberEditDescription: boolean;
     memberIds: string[];
   };
   'group.deleted': { groupId: string; id: string };

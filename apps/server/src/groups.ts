@@ -124,10 +124,20 @@ export function registerGroups<User extends { id: string; role: 'admin' | 'user'
   function detail(id: string, includeInviteCode = false): GroupDetail {
     const raw = db
       .prepare(
-        'SELECT id,name,description,owner_id AS ownerId,avatar_id AS avatarId,auto_clear_days AS autoClearDays,mute_all AS muteAll,invite_code AS inviteCode,created_at AS createdAt FROM groups WHERE id=?',
+        `SELECT id,name,description,announcement,announcement_updated_at AS announcementUpdatedAt,announcement_updated_by AS announcementUpdatedBy,owner_id AS ownerId,avatar_id AS avatarId,auto_clear_days AS autoClearDays,mute_all AS muteAll,allow_member_mention_all AS allowMemberMentionAll,allow_member_edit_name AS allowMemberEditName,allow_member_edit_description AS allowMemberEditDescription,invite_code AS inviteCode,created_at AS createdAt FROM groups WHERE id=?`,
       )
-      .get(id) as Omit<GroupDetail, 'members' | 'muteAll'> & {
+      .get(id) as Omit<
+      GroupDetail,
+      | 'members'
+      | 'muteAll'
+      | 'allowMemberMentionAll'
+      | 'allowMemberEditName'
+      | 'allowMemberEditDescription'
+    > & {
       muteAll: number;
+      allowMemberMentionAll: number;
+      allowMemberEditName: number;
+      allowMemberEditDescription: number;
       inviteCode: string | null;
     };
     const rows = db
@@ -139,6 +149,9 @@ export function registerGroups<User extends { id: string; role: 'admin' | 'user'
     return {
       ...raw,
       muteAll: raw.muteAll === 1,
+      allowMemberMentionAll: raw.allowMemberMentionAll === 1,
+      allowMemberEditName: raw.allowMemberEditName === 1,
+      allowMemberEditDescription: raw.allowMemberEditDescription === 1,
       inviteCode: includeInviteCode ? raw.inviteCode : null,
       members: rows.map((m) => ({
         ...m,
@@ -154,9 +167,15 @@ export function registerGroups<User extends { id: string; role: 'admin' | 'user'
       id,
       name: group.name,
       description: group.description,
+      announcement: group.announcement,
+      announcementUpdatedAt: group.announcementUpdatedAt,
+      announcementUpdatedBy: group.announcementUpdatedBy,
       ownerId: group.ownerId,
       avatarId: group.avatarId,
       muteAll: group.muteAll,
+      allowMemberMentionAll: group.allowMemberMentionAll,
+      allowMemberEditName: group.allowMemberEditName,
+      allowMemberEditDescription: group.allowMemberEditDescription,
       memberIds: ids,
     });
     return { group };
@@ -225,7 +244,7 @@ export function registerGroups<User extends { id: string; role: 'admin' | 'user'
     sweepExpired();
     const rows = db
       .prepare(
-        `SELECT g.id,g.name,g.description,g.owner_id AS ownerId,g.avatar_id AS avatarId,g.auto_clear_days AS autoClearDays,g.mute_all AS muteAll,g.created_at AS createdAt,
+        `SELECT g.id,g.name,g.description,g.announcement,g.announcement_updated_at AS announcementUpdatedAt,g.announcement_updated_by AS announcementUpdatedBy,g.owner_id AS ownerId,g.avatar_id AS avatarId,g.auto_clear_days AS autoClearDays,g.mute_all AS muteAll,g.allow_member_mention_all AS allowMemberMentionAll,g.allow_member_edit_name AS allowMemberEditName,g.allow_member_edit_description AS allowMemberEditDescription,g.created_at AS createdAt,
       (SELECT count(*) FROM group_members WHERE group_id=g.id) AS memberCount,
       (SELECT max(created_at) FROM group_messages WHERE group_id=g.id) AS lastMessageAt,
       (SELECT count(*) FROM group_messages m
@@ -246,10 +265,16 @@ export function registerGroups<User extends { id: string; role: 'admin' | 'user'
       id: string;
       name: string;
       description: string | null;
+      announcement: string | null;
+      announcementUpdatedAt: string | null;
+      announcementUpdatedBy: string | null;
       ownerId: string;
       avatarId: string | null;
       autoClearDays: number | null;
       muteAll: number;
+      allowMemberMentionAll: number;
+      allowMemberEditName: number;
+      allowMemberEditDescription: number;
       createdAt: string;
       memberCount: number;
       lastMessageAt: string | null;
@@ -263,6 +288,9 @@ export function registerGroups<User extends { id: string; role: 'admin' | 'user'
       groups: rows.map((r) => ({
         ...r,
         muteAll: r.muteAll === 1,
+        allowMemberMentionAll: r.allowMemberMentionAll === 1,
+        allowMemberEditName: r.allowMemberEditName === 1,
+        allowMemberEditDescription: r.allowMemberEditDescription === 1,
         unreadCount: Number(r.unreadCount),
         muted: r.muted === 1,
         manualUnread: r.manualUnread === 1,
@@ -337,19 +365,68 @@ export function registerGroups<User extends { id: string; role: 'admin' | 'user'
     return { group: detail(row.id, role === 'owner' || role === 'admin') };
   });
   app.patch<GroupRoute>(groupPath, async (req) => {
-    const actor = member(req, 'manager');
+    const actor = member(req);
     const actorRole = memberRole(req.params.id, actor.id);
-    const { name, description, autoClearDays, applyToExisting, muteAll } = parseBody(
-      updateGroupRequestSchema,
-      req.body,
-    );
+    const isManager = actorRole === 'owner' || actorRole === 'admin';
+    const {
+      name,
+      description,
+      announcement,
+      autoClearDays,
+      applyToExisting,
+      muteAll,
+      allowMemberMentionAll,
+      allowMemberEditName,
+      allowMemberEditDescription,
+    } = parseBody(updateGroupRequestSchema, req.body);
     if (autoClearDays !== undefined && actorRole !== 'owner') {
       throw new AppError(403, 'FORBIDDEN', '仅群主可修改定时清空策略');
     }
+    if (
+      !isManager &&
+      (muteAll !== undefined ||
+        allowMemberMentionAll !== undefined ||
+        allowMemberEditName !== undefined ||
+        allowMemberEditDescription !== undefined ||
+        announcement !== undefined)
+    ) {
+      throw new AppError(403, 'FORBIDDEN', '仅群主或群管理员可管理群设置与群公告');
+    }
     const prev = db
-      .prepare('SELECT name, mute_all FROM groups WHERE id=?')
-      .get(req.params.id) as { name: string; mute_all: number } | undefined;
+      .prepare(
+        'SELECT name, description, announcement, mute_all, allow_member_mention_all, allow_member_edit_name, allow_member_edit_description FROM groups WHERE id=?',
+      )
+      .get(req.params.id) as
+      | {
+          name: string;
+          description: string | null;
+          announcement: string | null;
+          mute_all: number;
+          allow_member_mention_all: number;
+          allow_member_edit_name: number;
+          allow_member_edit_description: number;
+        }
+      | undefined;
+    if (!prev) throw missing();
+    if (name !== undefined && !isManager && prev.allow_member_edit_name !== 1) {
+      throw new AppError(403, 'FORBIDDEN', '仅群主或群管理员可修改群名称');
+    }
+    if (description !== undefined && !isManager && prev.allow_member_edit_description !== 1) {
+      throw new AppError(403, 'FORBIDDEN', '仅群主或群管理员可修改群简介');
+    }
     const time = iso(nowMs());
+    const cleanDesc =
+      description !== undefined
+        ? description && description.trim()
+          ? description.trim()
+          : null
+        : undefined;
+    const cleanAnn =
+      announcement !== undefined
+        ? announcement && announcement.trim()
+          ? announcement.trim()
+          : null
+        : undefined;
     db.transaction(() => {
       if (name !== undefined) {
         db.prepare('UPDATE groups SET name=?,updated_at=? WHERE id=?').run(
@@ -358,17 +435,48 @@ export function registerGroups<User extends { id: string; role: 'admin' | 'user'
           req.params.id,
         );
       }
-      if (description !== undefined) {
-        const cleanDesc = description && description.trim() ? description.trim() : null;
+      if (cleanDesc !== undefined) {
         db.prepare('UPDATE groups SET description=?,updated_at=? WHERE id=?').run(
           cleanDesc,
           time,
           req.params.id,
         );
       }
+      if (cleanAnn !== undefined) {
+        if (cleanAnn !== null) {
+          db.prepare(
+            'UPDATE groups SET announcement=?,announcement_updated_at=?,announcement_updated_by=?,updated_at=? WHERE id=?',
+          ).run(cleanAnn, time, actor.id, time, req.params.id);
+        } else {
+          db.prepare(
+            'UPDATE groups SET announcement=NULL,announcement_updated_at=NULL,announcement_updated_by=NULL,updated_at=? WHERE id=?',
+          ).run(time, req.params.id);
+        }
+      }
       if (muteAll !== undefined) {
         db.prepare('UPDATE groups SET mute_all=?,updated_at=? WHERE id=?').run(
           muteAll ? 1 : 0,
+          time,
+          req.params.id,
+        );
+      }
+      if (allowMemberMentionAll !== undefined) {
+        db.prepare('UPDATE groups SET allow_member_mention_all=?,updated_at=? WHERE id=?').run(
+          allowMemberMentionAll ? 1 : 0,
+          time,
+          req.params.id,
+        );
+      }
+      if (allowMemberEditName !== undefined) {
+        db.prepare('UPDATE groups SET allow_member_edit_name=?,updated_at=? WHERE id=?').run(
+          allowMemberEditName ? 1 : 0,
+          time,
+          req.params.id,
+        );
+      }
+      if (allowMemberEditDescription !== undefined) {
+        db.prepare('UPDATE groups SET allow_member_edit_description=?,updated_at=? WHERE id=?').run(
+          allowMemberEditDescription ? 1 : 0,
           time,
           req.params.id,
         );
@@ -399,11 +507,51 @@ export function registerGroups<User extends { id: string; role: 'admin' | 'user'
         }
       }
     })();
-    if (name !== undefined && name !== prev?.name) {
+    if (name !== undefined && name !== prev.name) {
       recordEvent(req.params.id, actor.id, 'group_renamed', { name }, time);
     }
-    if (muteAll !== undefined && (muteAll ? 1 : 0) !== (prev?.mute_all ?? 0)) {
+    if (cleanDesc !== undefined && cleanDesc !== prev.description) {
+      recordEvent(
+        req.params.id,
+        actor.id,
+        'group_description_updated',
+        { removed: cleanDesc === null },
+        time,
+      );
+    }
+    if (cleanAnn !== undefined && cleanAnn !== prev.announcement) {
+      recordEvent(
+        req.params.id,
+        actor.id,
+        'group_announcement_updated',
+        { announcement: cleanAnn },
+        time,
+      );
+    }
+    if (muteAll !== undefined && (muteAll ? 1 : 0) !== prev.mute_all) {
       recordEvent(req.params.id, actor.id, 'group_mute_updated', { muteAll }, time);
+    }
+    const permChanges: Record<string, boolean> = {};
+    if (
+      allowMemberMentionAll !== undefined &&
+      (allowMemberMentionAll ? 1 : 0) !== prev.allow_member_mention_all
+    ) {
+      permChanges.allowMemberMentionAll = allowMemberMentionAll;
+    }
+    if (
+      allowMemberEditName !== undefined &&
+      (allowMemberEditName ? 1 : 0) !== prev.allow_member_edit_name
+    ) {
+      permChanges.allowMemberEditName = allowMemberEditName;
+    }
+    if (
+      allowMemberEditDescription !== undefined &&
+      (allowMemberEditDescription ? 1 : 0) !== prev.allow_member_edit_description
+    ) {
+      permChanges.allowMemberEditDescription = allowMemberEditDescription;
+    }
+    if (Object.keys(permChanges).length > 0) {
+      recordEvent(req.params.id, actor.id, 'group_permissions_updated', permChanges, time);
     }
     if (applyToExisting && autoClearDays !== null && autoClearDays !== undefined) {
       sweepExpired();

@@ -581,4 +581,105 @@ describe('群聊服务端', () => {
     const eventTypes = (timelineRes.events as Array<{ eventType: string }>).map((e) => e.eventType);
     expect(eventTypes).toEqual(expect.arrayContaining(['member_muted', 'group_history_cleared']));
   });
+
+  it('群权限开关（@所有人限制、普通成员改群名/群简介）与群公告发布清空', async () => {
+    // 默认状态：允许普通成员 @所有人（allowMemberMentionAll=true），普通成员不可修改群名称和群简介，无群公告
+    const initial = (await call(a, 'GET', url, 200)) as {
+      group: {
+        allowMemberMentionAll: boolean;
+        allowMemberEditName: boolean;
+        allowMemberEditDescription: boolean;
+        announcement: string | null;
+      };
+    };
+    expect(initial.group).toMatchObject({
+      allowMemberMentionAll: true,
+      allowMemberEditName: false,
+      allowMemberEditDescription: false,
+      announcement: null,
+    });
+
+    // 默认下普通成员 b 不能改群名、群简介、群公告或群权限开关
+    expect((await b.request('PATCH', url, { name: '偷改群名' })).status).toBe(403);
+    expect((await b.request('PATCH', url, { description: '偷改简介' })).status).toBe(403);
+    expect((await b.request('PATCH', url, { announcement: '偷发公告' })).status).toBe(403);
+    expect((await b.request('PATCH', url, { allowMemberMentionAll: false })).status).toBe(403);
+
+    // 群主调整权限：关闭普通成员 @所有人、允许普通成员改群名称与群简介
+    const opened = await call(a, 'PATCH', url, 200, {
+      allowMemberMentionAll: false,
+      allowMemberEditName: true,
+      allowMemberEditDescription: true,
+    });
+    expect(opened).toMatchObject({
+      group: {
+        allowMemberMentionAll: false,
+        allowMemberEditName: true,
+        allowMemberEditDescription: true,
+      },
+    });
+
+    // 开启后普通成员 b 可改群名与群简介，但仍不能改公告或群权限开关
+    const renamedByMember = await call(b, 'PATCH', url, 200, { name: '成员改的新群名' });
+    expect(renamedByMember).toMatchObject({ group: { name: '成员改的新群名' } });
+    const descByMember = await call(b, 'PATCH', url, 200, { description: '成员补充的群简介' });
+    expect(descByMember).toMatchObject({ group: { description: '成员补充的群简介' } });
+    expect(
+      (await b.request('PATCH', url, { name: '合法', allowMemberMentionAll: true })).status,
+    ).toBe(403);
+    expect((await b.request('PATCH', url, { announcement: '仍不可发公告' })).status).toBe(403);
+
+    // 群主发布群公告，校验内容、更新人与更新时间，再清空群公告
+    const announced = (await call(a, 'PATCH', url, 200, {
+      announcement: '今晚八点开会，请准时参加',
+    })) as {
+      group: {
+        announcement: string | null;
+        announcementUpdatedAt: string | null;
+        announcementUpdatedBy: string | null;
+      };
+    };
+    expect(announced.group.announcement).toBe('今晚八点开会，请准时参加');
+    expect(announced.group.announcementUpdatedBy).toBe(a.id);
+    expect(announced.group.announcementUpdatedAt).toBeTruthy();
+
+    // 群列表接口同样返回最新群公告与群权限字段
+    const listRes = (await call(b, 'GET', '/api/groups', 200)) as {
+      groups: Array<Record<string, unknown>>;
+    };
+    expect(listRes.groups[0]).toMatchObject({
+      announcement: '今晚八点开会，请准时参加',
+      allowMemberMentionAll: false,
+      allowMemberEditName: true,
+      allowMemberEditDescription: true,
+    });
+
+    const clearedAnn = await call(a, 'PATCH', url, 200, { announcement: null });
+    expect(clearedAnn).toMatchObject({
+      group: {
+        announcement: null,
+        announcementUpdatedAt: null,
+        announcementUpdatedBy: null,
+      },
+    });
+
+    // 关闭普通成员改名/改简介开关后，b 再次尝试返回 403
+    await call(a, 'PATCH', url, 200, {
+      allowMemberEditName: false,
+      allowMemberEditDescription: false,
+    });
+    expect((await b.request('PATCH', url, { name: '关了之后再改' })).status).toBe(403);
+    expect((await b.request('PATCH', url, { description: '关了之后再改简介' })).status).toBe(403);
+
+    const timelineRes = await call(a, 'GET', url + '/events', 200);
+    const eventTypes = (timelineRes.events as Array<{ eventType: string }>).map((e) => e.eventType);
+    expect(eventTypes).toEqual(
+      expect.arrayContaining([
+        'group_permissions_updated',
+        'group_renamed',
+        'group_description_updated',
+        'group_announcement_updated',
+      ]),
+    );
+  });
 });

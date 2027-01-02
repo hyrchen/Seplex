@@ -1257,21 +1257,35 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       id: string;
       name: string;
       description: string | null;
+      announcement: string | null;
+      announcementUpdatedAt: string | null;
+      announcementUpdatedBy: string | null;
       ownerId: string;
       avatarId: string | null;
       muteAll: boolean;
+      allowMemberMentionAll: boolean;
+      allowMemberEditName: boolean;
+      allowMemberEditDescription: boolean;
       memberIds: string[];
     }> = [];
     db.transaction(() => {
       // 处理该用户创建的群聊：有其他成员则移交群主，否则随账号删除并清理附件
       const ownedGroups = db
-        .prepare('SELECT id, name, description, avatar_id, mute_all FROM groups WHERE owner_id = ?')
+        .prepare(
+          'SELECT id, name, description, announcement, announcement_updated_at, announcement_updated_by, avatar_id, mute_all, allow_member_mention_all, allow_member_edit_name, allow_member_edit_description FROM groups WHERE owner_id = ?',
+        )
         .all(target.id) as Array<{
         id: string;
         name: string;
         description: string | null;
+        announcement: string | null;
+        announcement_updated_at: string | null;
+        announcement_updated_by: string | null;
         avatar_id: string | null;
         mute_all: number;
+        allow_member_mention_all: number;
+        allow_member_edit_name: number;
+        allow_member_edit_description: number;
       }>;
       for (const g of ownedGroups) {
         const others = db
@@ -1308,9 +1322,16 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
             id: g.id,
             name: g.name,
             description: g.description ?? null,
+            announcement: g.announcement ?? null,
+            announcementUpdatedAt: g.announcement_updated_at ?? null,
+            announcementUpdatedBy:
+              g.announcement_updated_by === target.id ? null : (g.announcement_updated_by ?? null),
             ownerId: nextOwner,
             avatarId: g.avatar_id ?? null,
             muteAll: g.mute_all === 1,
+            allowMemberMentionAll: g.allow_member_mention_all === 1,
+            allowMemberEditName: g.allow_member_edit_name === 1,
+            allowMemberEditDescription: g.allow_member_edit_description === 1,
             memberIds: others,
           });
         }
@@ -1391,15 +1412,23 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     requireAdmin(req);
     const { autoClearDays, applyToExisting } = parseBody(updateAdminGroupRequestSchema, req.body);
     const existing = db
-      .prepare('SELECT id, name, description, owner_id, avatar_id, mute_all FROM groups WHERE id = ?')
+      .prepare(
+        'SELECT id, name, description, announcement, announcement_updated_at, announcement_updated_by, owner_id, avatar_id, mute_all, allow_member_mention_all, allow_member_edit_name, allow_member_edit_description FROM groups WHERE id = ?',
+      )
       .get(req.params.id) as
       | {
           id: string;
           name: string;
           description: string | null;
+          announcement: string | null;
+          announcement_updated_at: string | null;
+          announcement_updated_by: string | null;
           owner_id: string;
           avatar_id: string | null;
           mute_all: number;
+          allow_member_mention_all: number;
+          allow_member_edit_name: number;
+          allow_member_edit_description: number;
         }
       | undefined;
     if (!existing) throw new AppError(404, API_ERROR_CODES.NOT_FOUND, '群聊不存在');
@@ -1438,9 +1467,15 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         id: existing.id,
         name: existing.name,
         description: existing.description ?? null,
+        announcement: existing.announcement ?? null,
+        announcementUpdatedAt: existing.announcement_updated_at ?? null,
+        announcementUpdatedBy: existing.announcement_updated_by ?? null,
         ownerId: existing.owner_id,
         avatarId: existing.avatar_id ?? null,
         muteAll: existing.mute_all === 1,
+        allowMemberMentionAll: existing.allow_member_mention_all === 1,
+        allowMemberEditName: existing.allow_member_edit_name === 1,
+        allowMemberEditDescription: existing.allow_member_edit_description === 1,
         memberIds,
       });
     }

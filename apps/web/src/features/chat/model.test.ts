@@ -12,12 +12,31 @@ import {
   terminalEvent,
   applyReactionEvent,
   payloadPreview,
+  hasMentionAllText,
+  canUseMentionAll,
+  stripMarkdownPreview,
 } from './model';
 
 it('筛选忽略大小写和首尾空格，不改变会话次序', () => {
   const rooms = [{ name: 'Dev 讨论' }, { name: '同事' }, { name: 'device' }];
   expect(filterRooms(rooms, ' DEv ')).toEqual([rooms[0], rooms[2]]);
   expect(filterRooms(rooms, ' ')).toEqual(rooms);
+});
+
+it('@所有人 文本匹配与群角色权限判定', () => {
+  expect(hasMentionAllText('@所有人 今晚开会')).toBe(true);
+  expect(hasMentionAllText('通知：@ALL，请查收')).toBe(true);
+  expect(hasMentionAllText('请发给 test@all.com')).toBe(false);
+  expect(hasMentionAllText('@allen 你好')).toBe(false);
+
+  expect(canUseMentionAll(true, 'member')).toBe(true);
+  expect(canUseMentionAll(undefined, 'member')).toBe(true);
+  expect(canUseMentionAll(false, 'member')).toBe(false);
+  expect(canUseMentionAll(false, 'admin')).toBe(true);
+  expect(canUseMentionAll(false, 'owner')).toBe(true);
+  expect(stripMarkdownPreview('## **版本更新**\n- 查看 [文档](https://example.com)')).toBe(
+    '版本更新 查看 文档',
+  );
 });
 
 it('其他设备的撤回和销毁通知也留下原位置状态', () => {

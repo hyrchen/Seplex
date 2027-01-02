@@ -48,6 +48,7 @@ const commonMeta = {
   replyTo: replyQuoteSchema.optional(),
   forwardedFrom: forwardedFromSchema.optional(),
   mentions: z.array(z.string().min(1)).max(50).optional(),
+  mentionAll: z.boolean().optional(),
 };
 
 export const payloadSchema = z.discriminatedUnion('type', [

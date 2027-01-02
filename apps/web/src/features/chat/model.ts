@@ -17,6 +17,9 @@ export type Room = {
   displayName?: string | null;
   bio?: string | null;
   description?: string | null;
+  announcement?: string | null;
+  announcementUpdatedAt?: string | null;
+  announcementUpdatedBy?: string | null;
   avatarId?: string | null;
   peerRole?: UserRole;
   saved?: boolean;
@@ -26,6 +29,9 @@ export type Room = {
   manualUnread?: boolean;
   archived?: boolean;
   muteAll?: boolean;
+  allowMemberMentionAll?: boolean;
+  allowMemberEditName?: boolean;
+  allowMemberEditDescription?: boolean;
 };
 export type Message = GroupMessageListItem | MessageListItem;
 export type Signal =
@@ -44,6 +50,44 @@ export type Hub = {
 };
 export const roomKey = (room: Pick<Room, 'group' | 'id'>) =>
   room.group ? 'group:' + room.id : room.id;
+
+const MENTION_ALL_TEXT_RE =
+  /(?:^|[^a-zA-Z0-9._+-])@(?:所有人|all)(?=$|[^a-zA-Z0-9_\u4e00-\u9fa5.-])/i;
+const MENTION_ALL_ZH_RE =
+  /(?:^|[^a-zA-Z0-9._+-])@所有人(?=$|[^a-zA-Z0-9_\u4e00-\u9fa5.-])/;
+
+/** 检测消息正文是否包含独立的 @所有人 或 @all 提及 */
+export function hasMentionAllText(text: string): boolean {
+  return MENTION_ALL_TEXT_RE.test(text);
+}
+
+/** 检测消息正文是否包含显式的中文 @所有人 提及 */
+export function hasMentionAllChineseText(text: string): boolean {
+  return MENTION_ALL_ZH_RE.test(text);
+}
+
+/** 判定给定群角色在当前群设置下是否允许触发 @所有人 */
+export function canUseMentionAll(
+  allowMemberMentionAll: boolean | undefined,
+  role: 'owner' | 'admin' | 'member' | undefined,
+): boolean {
+  if (allowMemberMentionAll !== false) return true;
+  return role === 'owner' || role === 'admin';
+}
+
+/** 将 Markdown 文本压缩为适合横幅与摘要展示的单行纯文本 */
+export function stripMarkdownPreview(text: string): string {
+  return text
+    .replace(/```[\s\S]*?```/g, ' [代码] ')
+    .replace(/!\[([^\]]*)\]\([^)]+\)/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/`([^`\n]+)`/g, '$1')
+    .replace(/(^|\n)\s{0,3}(?:#{1,6}\s+|>\s*|[-*+]\s+(?:\[[ xX]\]\s+)?|\d+\.\s+)/g, '$1')
+    .replace(/(\*\*|__|~~|\|\|)(.*?)\1/g, '$2')
+    .replace(/\*([^*\n]+)\*/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
 export function stamp(value: string | null, now = new Date()) {
   if (!value) return '暂无消息';
   const d = new Date(value),

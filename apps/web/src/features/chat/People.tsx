@@ -1,6 +1,7 @@
 import { useState, useEffect, useMemo, useRef } from 'react';
 import { Dialog as DialogPrimitive } from 'radix-ui';
 import {
+  GROUP_ANNOUNCEMENT_MAX,
   GROUP_AUTO_CLEAR_DAYS_MAX,
   GROUP_AUTO_CLEAR_DAYS_MIN,
   type GroupDetail,
@@ -9,6 +10,7 @@ import {
 } from '@seplex/shared';
 import {
   ArrowLeft,
+  AtSign,
   Bookmark,
   Camera,
   Check,
@@ -26,6 +28,7 @@ import {
   Image as ImageIcon,
   Link2,
   LogOut,
+  Megaphone,
   Mic,
   MicOff,
   Pencil,
@@ -81,7 +84,8 @@ import {
   type VoicePayload,
 } from './Media';
 import type { Hub, Room, Person, Message } from './model';
-import { roomKey } from './model';
+import { roomKey, stripMarkdownPreview } from './model';
+import { Markdown } from './Markdown';
 import { Panel } from './Panel';
 import { Verify } from './Verify';
 
@@ -565,6 +569,7 @@ export function RoomInfoPanel({
   const [panel, show] = useState<
       | 'rename'
       | 'desc'
+      | 'announcement'
       | 'add'
       | 'remove'
       | 'transfer'
@@ -576,6 +581,8 @@ export function RoomInfoPanel({
     >(),
     [name, change] = useState(''),
     [descDraft, setDescDraft] = useState(''),
+    [announcementDraft, setAnnouncementDraft] = useState(''),
+    [announcementPreview, setAnnouncementPreview] = useState(false),
     [target, choose] = useState(''),
     [memberFilter, setMemberFilter] = useState(''),
     [mutePreset, setMutePreset] = useState<string>('60'),
@@ -583,6 +590,7 @@ export function RoomInfoPanel({
     [copiedUrl, setCopiedUrl] = useState(''),
     [avatarBusy, setAvatarBusy] = useState(false),
     [muteBusy, setMuteBusy] = useState(false),
+    [permBusy, setPermBusy] = useState(false),
     [inviteBusy, setInviteBusy] = useState(false),
     [roleBusyId, setRoleBusyId] = useState('');
   const avatarPicker = useRef<HTMLInputElement>(null);
@@ -598,6 +606,8 @@ export function RoomInfoPanel({
   const myGroupRole = group?.members.find((m) => m.userId === self)?.role;
   const isManager = !!group && (owner || myGroupRole === 'admin');
   const canEditAvatar = !!group && (isManager || selfRole === 'admin');
+  const canEditName = !!group && (isManager || group.allowMemberEditName);
+  const canEditDescription = !!group && (isManager || group.allowMemberEditDescription);
   const member = group?.members.find((m) => m.userId === target);
   const closeModal = () => show(undefined);
 
@@ -612,6 +622,27 @@ export function RoomInfoPanel({
       hub.notify(explain(e));
     } finally {
       setMuteBusy(false);
+    }
+  }
+
+  async function toggleGroupPermission(
+    patch: {
+      allowMemberMentionAll?: boolean;
+      allowMemberEditName?: boolean;
+      allowMemberEditDescription?: boolean;
+    },
+    successText: string,
+  ) {
+    if (!group || permBusy) return;
+    setPermBusy(true);
+    try {
+      await updateGroup(group.id, patch);
+      hub.notify(successText);
+      updated();
+    } catch (e) {
+      hub.notify(explain(e));
+    } finally {
+      setPermBusy(false);
     }
   }
 
@@ -1208,12 +1239,12 @@ export function RoomInfoPanel({
                 <h4 className="truncate text-lg font-bold" title={group?.name ?? room.name}>
                   {group?.name ?? room.name}
                 </h4>
-                {isManager && (
+                {canEditName && (
                   <button
                     type="button"
                     onClick={editName}
-                    title="修改群名"
-                    aria-label="修改群名"
+                    title="修改群名称"
+                    aria-label="修改群名称"
                     className="absolute top-1/2 left-full ml-1 grid size-7 -translate-y-1/2 shrink-0 place-items-center rounded-full text-muted-foreground opacity-0 transition-opacity group-hover/name:opacity-100 hover:bg-muted hover:text-foreground focus-visible:opacity-100 [@media(hover:none)]:opacity-100"
                   >
                     <Pencil size={14} />
@@ -1233,17 +1264,19 @@ export function RoomInfoPanel({
                 {room.group ? group?.description : room.bio}
               </p>
             )}
-            {canEditAvatar && (
+            {(canEditDescription || (canEditAvatar && group?.avatarId)) && (
               <div className="mt-2 flex items-center gap-3">
-                <button
-                  type="button"
-                  onClick={editDesc}
-                  className="inline-flex items-center gap-1 text-xs text-primary hover:underline"
-                >
-                  <Pencil size={11.5} />
-                  {group?.description ? '编辑群简介' : '添加群简介'}
-                </button>
-                {group?.avatarId && (
+                {canEditDescription && (
+                  <button
+                    type="button"
+                    onClick={editDesc}
+                    className="inline-flex items-center gap-1 text-xs text-primary hover:underline"
+                  >
+                    <Pencil size={11.5} />
+                    {group?.description ? '编辑群简介' : '添加群简介'}
+                  </button>
+                )}
+                {canEditAvatar && group?.avatarId && (
                   <button
                     type="button"
                     disabled={avatarBusy}
@@ -1296,9 +1329,40 @@ export function RoomInfoPanel({
             )}
           </div>
 
-          {/* 群定时清空与全员禁言设置 */}
+          {/* 群公告、定时清空与群权限设置 */}
           {room.group && group && (
             <div className="space-y-0.5 border-b border-border/70 px-3 py-2.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setAnnouncementDraft(group.announcement ?? '');
+                  setAnnouncementPreview(false);
+                  show('announcement');
+                }}
+                className="flex w-full items-start gap-3 rounded-xl px-2.5 py-2.5 text-left text-sm transition-colors hover:bg-muted/80"
+              >
+                <Megaphone
+                  size={18}
+                  className={cn(
+                    'mt-0.5 shrink-0',
+                    group.announcement
+                      ? 'text-amber-600 dark:text-amber-400'
+                      : 'text-muted-foreground',
+                  )}
+                />
+                <span className="min-w-0 flex-1">
+                  <span className="block font-medium text-foreground">群公告</span>
+                  <span className="mt-0.5 line-clamp-2 block text-xs leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">
+                    {group.announcement
+                      ? stripMarkdownPreview(group.announcement) || group.announcement
+                      : isManager
+                        ? '暂未发布，点击发布群公告'
+                        : '暂无群公告'}
+                  </span>
+                </span>
+                <ChevronRight size={16} className="mt-0.5 shrink-0 text-muted-foreground" />
+              </button>
+
               <button
                 type="button"
                 disabled={!owner}
@@ -1356,6 +1420,108 @@ export function RoomInfoPanel({
                 ) : (
                   <span className="shrink-0 text-xs text-muted-foreground">
                     {group.muteAll ? '已开启' : '未开启'}
+                  </span>
+                )}
+              </div>
+
+              <div className="flex items-center gap-3 rounded-xl px-2.5 py-2.5 text-sm">
+                <AtSign size={18} className="shrink-0 text-muted-foreground" />
+                <span className="min-w-0 flex-1">
+                  <span className="block font-medium text-foreground">允许普通成员 @所有人</span>
+                  <span className="block text-xs text-muted-foreground">
+                    {group.allowMemberMentionAll
+                      ? '所有群成员均可使用 @所有人'
+                      : '仅群主与群管理员可使用 @所有人'}
+                  </span>
+                </span>
+                {isManager ? (
+                  <input
+                    type="checkbox"
+                    role="switch"
+                    aria-label="允许普通成员 @所有人"
+                    disabled={permBusy}
+                    checked={group.allowMemberMentionAll}
+                    onChange={(e) =>
+                      void toggleGroupPermission(
+                        { allowMemberMentionAll: e.target.checked },
+                        e.target.checked
+                          ? '已允许普通成员使用 @所有人'
+                          : '已限制仅群主和管理员可 @所有人',
+                      )
+                    }
+                    className="h-5.5 w-10 shrink-0 cursor-pointer appearance-none rounded-full bg-input p-0.5 transition-colors before:block before:size-4.5 before:rounded-full before:bg-white before:shadow-sm before:transition-transform checked:bg-primary checked:before:translate-x-4.5 disabled:opacity-50"
+                  />
+                ) : (
+                  <span className="shrink-0 text-xs text-muted-foreground">
+                    {group.allowMemberMentionAll ? '已开启' : '未开启'}
+                  </span>
+                )}
+              </div>
+
+              <div className="flex items-center gap-3 rounded-xl px-2.5 py-2.5 text-sm">
+                <Pencil size={18} className="shrink-0 text-muted-foreground" />
+                <span className="min-w-0 flex-1">
+                  <span className="block font-medium text-foreground">允许普通成员修改群名称</span>
+                  <span className="block text-xs text-muted-foreground">
+                    {group.allowMemberEditName
+                      ? '所有群成员均可修改群名称'
+                      : '仅群主与群管理员可修改群名称'}
+                  </span>
+                </span>
+                {isManager ? (
+                  <input
+                    type="checkbox"
+                    role="switch"
+                    aria-label="允许普通成员修改群名称"
+                    disabled={permBusy}
+                    checked={group.allowMemberEditName}
+                    onChange={(e) =>
+                      void toggleGroupPermission(
+                        { allowMemberEditName: e.target.checked },
+                        e.target.checked
+                          ? '已允许普通成员修改群名称'
+                          : '已关闭普通成员修改群名称权限',
+                      )
+                    }
+                    className="h-5.5 w-10 shrink-0 cursor-pointer appearance-none rounded-full bg-input p-0.5 transition-colors before:block before:size-4.5 before:rounded-full before:bg-white before:shadow-sm before:transition-transform checked:bg-primary checked:before:translate-x-4.5 disabled:opacity-50"
+                  />
+                ) : (
+                  <span className="shrink-0 text-xs text-muted-foreground">
+                    {group.allowMemberEditName ? '已开启' : '未开启'}
+                  </span>
+                )}
+              </div>
+
+              <div className="flex items-center gap-3 rounded-xl px-2.5 py-2.5 text-sm">
+                <FileText size={18} className="shrink-0 text-muted-foreground" />
+                <span className="min-w-0 flex-1">
+                  <span className="block font-medium text-foreground">允许普通成员修改群简介</span>
+                  <span className="block text-xs text-muted-foreground">
+                    {group.allowMemberEditDescription
+                      ? '所有群成员均可修改群简介'
+                      : '仅群主与群管理员可修改群简介'}
+                  </span>
+                </span>
+                {isManager ? (
+                  <input
+                    type="checkbox"
+                    role="switch"
+                    aria-label="允许普通成员修改群简介"
+                    disabled={permBusy}
+                    checked={group.allowMemberEditDescription}
+                    onChange={(e) =>
+                      void toggleGroupPermission(
+                        { allowMemberEditDescription: e.target.checked },
+                        e.target.checked
+                          ? '已允许普通成员修改群简介'
+                          : '已关闭普通成员修改群简介权限',
+                      )
+                    }
+                    className="h-5.5 w-10 shrink-0 cursor-pointer appearance-none rounded-full bg-input p-0.5 transition-colors before:block before:size-4.5 before:rounded-full before:bg-white before:shadow-sm before:transition-transform checked:bg-primary checked:before:translate-x-4.5 disabled:opacity-50"
+                  />
+                ) : (
+                  <span className="shrink-0 text-xs text-muted-foreground">
+                    {group.allowMemberEditDescription ? '已开启' : '未开启'}
                   </span>
                 )}
               </div>
@@ -1646,9 +1812,9 @@ export function RoomInfoPanel({
           close={closeModal}
         />
       )}
-      {isManager && group && panel === 'rename' && (
+      {canEditName && group && panel === 'rename' && (
         <Panel
-          title="修改群名"
+          title="修改群名称"
           label="保存"
           close={closeModal}
           disabled={!name.trim()}
@@ -1658,7 +1824,7 @@ export function RoomInfoPanel({
           }}
         >
           <Input
-            aria-label="群名"
+            aria-label="群名称"
             required
             maxLength={64}
             value={name}
@@ -1666,7 +1832,7 @@ export function RoomInfoPanel({
           />
         </Panel>
       )}
-      {canEditAvatar && group && panel === 'desc' && (
+      {canEditDescription && group && panel === 'desc' && (
         <Panel
           title="群聊简介"
           label="保存"
@@ -1679,12 +1845,107 @@ export function RoomInfoPanel({
           <Textarea
             aria-label="群简介"
             rows={3}
-            maxLength={500}
-            placeholder="介绍一下这个群的主题或公告…"
+            maxLength={300}
+            placeholder="介绍一下这个群的主题或说明…"
             value={descDraft}
             onChange={(e) => setDescDraft(e.target.value)}
           />
         </Panel>
+      )}
+      {group && panel === 'announcement' && (
+        isManager ? (
+          <Panel
+            title="群公告"
+            hint={
+              group.announcementUpdatedAt
+                ? `${group.announcementUpdatedBy ? `${memberNames.get(group.announcementUpdatedBy) ?? '成员'} ` : ''}更新于 ${formatDateTime(group.announcementUpdatedAt)}；支持 Markdown 语法，留空保存即清空。`
+                : '支持 Markdown 语法；发布后将在群聊顶部横幅与时间线提示全体成员，留空保存即清空。'
+            }
+            label="保存公告"
+            close={closeModal}
+            submit={async () => {
+              const next = announcementDraft.trim() || null;
+              await updateGroup(group.id, { announcement: next });
+              hub.notify(next ? '群公告已更新' : '群公告已清空');
+              updated();
+            }}
+          >
+            <div className="grid gap-2">
+              <div className="flex items-center justify-between gap-2">
+                <div className="inline-flex rounded-lg bg-muted p-0.5 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setAnnouncementPreview(false)}
+                    className={cn(
+                      'rounded-md px-2.5 py-1 font-medium transition-colors',
+                      !announcementPreview
+                        ? 'bg-card text-foreground shadow-xs'
+                        : 'text-muted-foreground hover:text-foreground',
+                    )}
+                  >
+                    编辑
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAnnouncementPreview(true)}
+                    className={cn(
+                      'rounded-md px-2.5 py-1 font-medium transition-colors',
+                      announcementPreview
+                        ? 'bg-card text-foreground shadow-xs'
+                        : 'text-muted-foreground hover:text-foreground',
+                    )}
+                  >
+                    预览
+                  </button>
+                </div>
+                <span className="text-[11px] text-muted-foreground">
+                  {announcementDraft.length}/{GROUP_ANNOUNCEMENT_MAX}
+                </span>
+              </div>
+              {announcementPreview ? (
+                <div className="max-h-60 min-h-[7.5rem] overflow-y-auto rounded-xl border border-border/75 bg-muted/40 px-3.5 py-2.5 text-sm leading-6 text-foreground">
+                  {announcementDraft.trim() ? (
+                    <Markdown text={announcementDraft} />
+                  ) : (
+                    <p className="text-muted-foreground">暂无公告内容（保存将清空群公告）</p>
+                  )}
+                </div>
+              ) : (
+                <Textarea
+                  aria-label="群公告"
+                  rows={5}
+                  maxLength={GROUP_ANNOUNCEMENT_MAX}
+                  placeholder="输入群公告内容（支持 Markdown：标题、列表、粗体、链接、代码块等）…"
+                  value={announcementDraft}
+                  onChange={(e) => setAnnouncementDraft(e.target.value)}
+                />
+              )}
+            </div>
+          </Panel>
+        ) : (
+          <Panel
+            title="群公告"
+            hint={
+              group.announcementUpdatedAt
+                ? `${group.announcementUpdatedBy ? `${memberNames.get(group.announcementUpdatedBy) ?? '成员'} ` : ''}更新于 ${formatDateTime(group.announcementUpdatedAt)}`
+                : undefined
+            }
+            close={closeModal}
+          >
+            <div className="max-h-72 overflow-y-auto rounded-2xl bg-muted/50 px-3.5 py-3 text-sm leading-6 text-foreground">
+              {group.announcement ? (
+                <Markdown text={group.announcement} />
+              ) : (
+                <p className="text-muted-foreground">暂无群公告</p>
+              )}
+            </div>
+            <div className="flex justify-end pt-1">
+              <Button type="button" onClick={closeModal}>
+                知道了
+              </Button>
+            </div>
+          </Panel>
+        )
       )}
       {owner && group && panel === 'clear' && (
         <GroupAutoClearPanel

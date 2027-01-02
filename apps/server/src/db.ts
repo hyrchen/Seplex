@@ -120,10 +120,16 @@ const SCHEMA_SQL = `
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
     description TEXT NULL,
+    announcement TEXT NULL,
+    announcement_updated_at TEXT NULL,
+    announcement_updated_by TEXT NULL REFERENCES users(id) ON DELETE SET NULL,
     owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     avatar_id TEXT NULL,
     auto_clear_days INTEGER NULL CHECK(auto_clear_days IS NULL OR auto_clear_days BETWEEN 1 AND 3650),
     mute_all INTEGER NOT NULL DEFAULT 0,
+    allow_member_mention_all INTEGER NOT NULL DEFAULT 1,
+    allow_member_edit_name INTEGER NOT NULL DEFAULT 0,
+    allow_member_edit_description INTEGER NOT NULL DEFAULT 0,
     invite_code TEXT NULL UNIQUE,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -284,15 +290,33 @@ export function openDatabase(dataDir: string): Db {
   fs.mkdirSync(path.join(dataDir, 'avatars'), { recursive: true, mode: 0o700 });
   const db = new Database(path.join(dataDir, 'seplex.db'));
   try {
-    // 只在空库中原子建表；已有库必须由本版初始化，不能在启动时补表或改写旧库。
+    // 空库原子建表；已有 v1 库按版本顺序平滑补齐新列，未标记的旧库一律拒绝。
     db.transaction(() => {
       const version = db.pragma('user_version', { simple: true });
-      if (version === 1) return;
+      if (version === 2) return;
+      if (version === 1) {
+        const cols = new Set(
+          (db.prepare('PRAGMA table_info(groups)').all() as Array<{ name: string }>).map(
+            (c) => c.name,
+          ),
+        );
+        const addColumn = (name: string, ddl: string) => {
+          if (!cols.has(name)) db.exec(`ALTER TABLE groups ADD COLUMN ${name} ${ddl}`);
+        };
+        addColumn('announcement', 'TEXT NULL');
+        addColumn('announcement_updated_at', 'TEXT NULL');
+        addColumn('announcement_updated_by', 'TEXT NULL REFERENCES users(id) ON DELETE SET NULL');
+        addColumn('allow_member_mention_all', 'INTEGER NOT NULL DEFAULT 1');
+        addColumn('allow_member_edit_name', 'INTEGER NOT NULL DEFAULT 0');
+        addColumn('allow_member_edit_description', 'INTEGER NOT NULL DEFAULT 0');
+        db.pragma('user_version = 2');
+        return;
+      }
       if (version !== 0 || db.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get()) {
         throw new Error('不支持此数据库格式，请备份后使用空数据目录部署');
       }
       db.exec(SCHEMA_SQL);
-      db.pragma('user_version = 1');
+      db.pragma('user_version = 2');
     }).immediate();
     db.pragma('journal_mode = WAL');
     db.pragma('foreign_keys = ON');

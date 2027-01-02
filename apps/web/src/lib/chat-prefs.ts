@@ -385,6 +385,24 @@ export function clearRoomMentions(roomKey: string) {
   }
 }
 
+// ---------- 5b. 已关闭的群公告版本记录（公告更新后自动重新展示） ----------
+const DISMISSED_ANNOUNCEMENT_PREFIX = 'seplex_announcement_dismissed:';
+export function getDismissedAnnouncement(roomKey: string): string | null {
+  try {
+    return localStorage.getItem(DISMISSED_ANNOUNCEMENT_PREFIX + roomKey);
+  } catch {
+    return null;
+  }
+}
+
+export function dismissAnnouncement(roomKey: string, version: string) {
+  try {
+    localStorage.setItem(DISMISSED_ANNOUNCEMENT_PREFIX + roomKey, version);
+  } catch {
+    // ignore
+  }
+}
+
 // ---------- 6. 跨会话本地已解密消息索引（纯本地存储，零服务端明文） ----------
 export interface LocalSearchEntry {
   id: string;

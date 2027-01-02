@@ -61,6 +61,7 @@ type ChatProps = {
   targetRoom?: string;
   targetMessageId?: string;
   joinGroupCode?: string;
+  onJoinHandled?: () => void;
   onPermissionsChange?: (perms: MemberPermissions) => void;
   onSelfChange?: (user: PublicUser) => void;
   onUnreadTotalChange?: (count: number) => void;
@@ -77,6 +78,7 @@ function SessionChat({
   targetRoom,
   targetMessageId,
   joinGroupCode,
+  onJoinHandled,
   onPermissionsChange,
   onSelfChange,
   onUnreadTotalChange,
@@ -344,6 +346,7 @@ function SessionChat({
         targetRoom={targetRoom}
         targetMessageId={targetMessageId}
         joinGroupCode={joinGroupCode}
+        onJoinHandled={onJoinHandled}
         onUnreadTotalChange={onUnreadTotalChange}
       />
       {notice && <Toast key={notice} message={notice} onClose={() => notify('')} />}
@@ -363,6 +366,7 @@ function Directory({
   targetRoom,
   targetMessageId,
   joinGroupCode,
+  onJoinHandled,
   onUnreadTotalChange,
 }: {
   hub: Hub;
@@ -373,6 +377,7 @@ function Directory({
   targetRoom?: string;
   targetMessageId?: string;
   joinGroupCode?: string;
+  onJoinHandled?: () => void;
   onUnreadTotalChange?: (count: number) => void;
 }) {
   const self = selfUser.id;
@@ -413,6 +418,8 @@ function Directory({
     [joinInput, setJoinInput] = useState(''),
     [error, setError] = useState('');
   const handledJoinRef = useRef('');
+  const onJoinHandledRef = useRef(onJoinHandled);
+  onJoinHandledRef.current = onJoinHandled;
 
   function extractJoinCode(raw: string): string {
     const trimmed = raw.trim();
@@ -424,16 +431,20 @@ function Directory({
   useEffect(() => {
     if (!joinGroupCode || handledJoinRef.current === joinGroupCode) return;
     handledJoinRef.current = joinGroupCode;
+    const clearJoin = () => {
+      if (onJoinHandledRef.current) onJoinHandledRef.current();
+      else history.replaceState(null, '', location.pathname + '#/chat');
+    };
     void joinByInvite(joinGroupCode)
       .then((group) => {
         hub.notify(`已加入群聊「${group.name}」`);
-        history.replaceState(null, '', location.pathname + '#/chat');
+        clearJoin();
         select({ id: group.id, name: group.name, group: true });
         hub.refresh();
       })
       .catch((e) => {
         hub.notify(explain(e));
-        history.replaceState(null, '', location.pathname + '#/chat');
+        clearJoin();
       });
   }, [joinGroupCode, hub]);
   const [globalHits, setGlobalHits] = useState<LocalSearchEntry[]>([]);
@@ -536,10 +547,16 @@ function Directory({
             id: g.id,
             name: g.name,
             description: g.description,
+            announcement: g.announcement,
+            announcementUpdatedAt: g.announcementUpdatedAt,
+            announcementUpdatedBy: g.announcementUpdatedBy,
             avatarId: g.avatarId,
             count: g.memberCount,
             autoClearDays: g.autoClearDays,
             muteAll: g.muteAll,
+            allowMemberMentionAll: g.allowMemberMentionAll,
+            allowMemberEditName: g.allowMemberEditName,
+            allowMemberEditDescription: g.allowMemberEditDescription,
             time: g.lastMessageAt,
             unreadCount: g.unreadCount,
             pinnedAt: g.pinnedAt,
@@ -588,6 +605,9 @@ function Directory({
                 displayName: found.displayName,
                 bio: found.bio,
                 description: found.description,
+                announcement: found.announcement,
+                announcementUpdatedAt: found.announcementUpdatedAt,
+                announcementUpdatedBy: found.announcementUpdatedBy,
                 avatarId: found.avatarId,
                 peerRole: found.peerRole,
                 saved: found.saved,
@@ -596,6 +616,9 @@ function Directory({
                 manualUnread: found.manualUnread,
                 archived: found.archived,
                 muteAll: found.muteAll,
+                allowMemberMentionAll: found.allowMemberMentionAll,
+                allowMemberEditName: found.allowMemberEditName,
+                allowMemberEditDescription: found.allowMemberEditDescription,
                 unreadCount: found.unreadCount,
               }
             : prev;

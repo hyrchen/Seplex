@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type {
-  GroupDetail,
-  GroupSystemEvent,
-  MemberPermissions,
-  PinnedMessageInfo,
-  PublicUser,
-  UserRole,
+import {
+  GROUP_ANNOUNCEMENT_MAX,
+  type GroupDetail,
+  type GroupSystemEvent,
+  type MemberPermissions,
+  type PinnedMessageInfo,
+  type PublicUser,
+  type UserRole,
 } from '@seplex/shared';
 import {
   AlertCircle,
@@ -23,8 +24,10 @@ import {
   Info,
   List,
   Loader2,
+  Megaphone,
   MessageSquare,
   PanelRight,
+  Pencil,
   Pin,
   RotateCcw,
   Search,
@@ -36,11 +39,14 @@ import {
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { EntityAvatar } from '@/components/ui/entity-avatar';
+import { Textarea } from '@/components/ui/textarea';
 import { api } from '@/lib/device';
 import { explain, formatDateTime, userDisplayName } from '@/lib/account';
 import {
   addRoomMention,
   clearRoomPreview,
+  dismissAnnouncement,
+  getDismissedAnnouncement,
   getRoomMentions,
   getUserTrustState,
   indexLocalMessage,
@@ -52,12 +58,16 @@ import {
 import { ApiError } from '@/core/api';
 import type { Payload, ReplyQuote } from '@/core/messaging';
 import { cn } from '@/lib/utils';
+import { updateGroup as patchGroup } from './groups';
 import {
   HistoryRequests,
   applyReactionEvent,
+  canUseMentionAll,
+  hasMentionAllText,
   merge,
   payloadPreview,
   roomKey,
+  stripMarkdownPreview,
   tombstone,
   terminalEvent,
   type Terminal,
@@ -67,6 +77,7 @@ import {
   type Hub,
   type Signal,
 } from './model';
+import { Markdown } from './Markdown';
 import { RoomInfoPanel } from './People';
 import { Verify } from './Verify';
 import { MessageBubble } from './MessageBubble';
@@ -200,6 +211,13 @@ export function Conversation({
     [verifyTarget, setVerifyTarget] = useState<{ id: string; name: string }>(),
     [pinIdx, setPinIdx] = useState(0),
     [pinsModalOpen, setPinsModalOpen] = useState(false),
+    [announcementModalOpen, setAnnouncementModalOpen] = useState(false),
+    [announcementEditing, setAnnouncementEditing] = useState(false),
+    [announcementPreview, setAnnouncementPreview] = useState(false),
+    [announcementDraft, setAnnouncementDraft] = useState(''),
+    [dismissedAnnouncement, setDismissedAnnouncement] = useState<string | null>(() =>
+      getDismissedAnnouncement(roomKey(room)),
+    ),
     [searchOpen, setSearchOpen] = useState(false),
     [searchTerm, setSearchTerm] = useState(''),
     [searchSender, setSearchSender] = useState(''),
@@ -839,9 +857,16 @@ export function Conversation({
         });
       }
       if (room.group && m.senderId !== self && !seenMentionIds.current.has(m.id)) {
+        // 等待群成员与群权限加载完成后再判定 @所有人，避免误判后被 seenMentionIds 跳过
+        if (!group) continue;
         seenMentionIds.current.add(m.id);
         const lower = searchable.toLowerCase();
+        const senderRole = groupMemberMap.get(m.senderId)?.role;
+        const isMentionAll =
+          canUseMentionAll(group.allowMemberMentionAll, senderRole) &&
+          (p.mentionAll === true || hasMentionAllText(searchable));
         const isMentioned =
+          isMentionAll ||
           p.mentions?.includes(self) ||
           lower.includes(`@${selfUserLower}`) ||
           (selfLabel && lower.includes(`@${selfLabel}`));
@@ -864,7 +889,7 @@ export function Conversation({
       });
       break;
     }
-  }, [messages, resolvedPayloads, room, self, selfUser, nameOf]);
+  }, [messages, resolvedPayloads, room, self, selfUser, nameOf, group, groupMemberMap]);
 
   // 会话内关键词 + 发送者组合筛选（仅在本地已解密消息中匹配）
   const searchMatches = useMemo(() => {
@@ -1150,12 +1175,24 @@ export function Conversation({
     };
   }, [messages, resolvedPayloads]);
 
+  const myMember = room.group && group ? groupMemberMap.get(self) : undefined;
+  const myGroupRole = myMember?.role;
+  const isGroupManager = myGroupRole === 'owner' || myGroupRole === 'admin';
+  const canMentionAll = Boolean(
+    room.group && group && canUseMentionAll(group.allowMemberMentionAll, myGroupRole),
+  );
+  const announcementText = room.group ? (group?.announcement ?? room.announcement ?? null) : null;
+  const announcementVersion = announcementText
+    ? (group?.announcementUpdatedAt ?? room.announcementUpdatedAt ?? announcementText)
+    : '';
+  const showAnnouncementBanner = Boolean(
+    room.group && announcementText && dismissedAnnouncement !== announcementVersion && !searchOpen,
+  );
+
   // 计算当前私聊或群聊是否受权限开关、全员禁言或个人禁言限制
   let disabledReason: string | undefined;
   if (room.group && group && !isAdmin) {
-    const myMember = groupMemberMap.get(self);
-    const myGroupRole = myMember?.role;
-    if (group.muteAll && myGroupRole !== 'owner' && myGroupRole !== 'admin') {
+    if (group.muteAll && !isGroupManager) {
       disabledReason = '群主或管理员已开启全员禁言';
     } else if (myMember?.mutedUntil && Date.parse(myMember.mutedUntil) > Date.now()) {
       disabledReason = myMember.mutedUntil.startsWith('9999-')
@@ -1268,6 +1305,15 @@ export function Conversation({
       }
       case 'group_renamed':
         return `${actor} 将群名修改为「${String(ev.detail.name ?? '')}」`;
+      case 'group_description_updated':
+        return ev.detail.removed ? `${actor} 清空了群简介` : `${actor} 更新了群简介`;
+      case 'group_announcement_updated': {
+        const raw = typeof ev.detail.announcement === 'string' ? ev.detail.announcement.trim() : '';
+        const text = stripMarkdownPreview(raw);
+        if (!text) return `${actor} 清空了群公告`;
+        const brief = text.length > 48 ? `${text.slice(0, 48)}…` : text;
+        return `${actor} 发布了新群公告：${brief}`;
+      }
       case 'group_avatar_updated':
         return ev.detail.removed ? `${actor} 移除了群头像` : `${actor} 更新了群头像`;
       case 'member_role_updated': {
@@ -1293,6 +1339,31 @@ export function Conversation({
       }
       case 'group_mute_updated':
         return ev.detail.muteAll ? `${actor} 开启了全员禁言` : `${actor} 关闭了全员禁言`;
+      case 'group_permissions_updated': {
+        const parts: string[] = [];
+        if (typeof ev.detail.allowMemberMentionAll === 'boolean') {
+          parts.push(
+            ev.detail.allowMemberMentionAll
+              ? '允许普通成员 @所有人'
+              : '仅群主和管理员可 @所有人',
+          );
+        }
+        if (typeof ev.detail.allowMemberEditName === 'boolean') {
+          parts.push(
+            ev.detail.allowMemberEditName
+              ? '允许普通成员修改群名称'
+              : '仅群主和管理员可修改群名称',
+          );
+        }
+        if (typeof ev.detail.allowMemberEditDescription === 'boolean') {
+          parts.push(
+            ev.detail.allowMemberEditDescription
+              ? '允许普通成员修改群简介'
+              : '仅群主和管理员可修改群简介',
+          );
+        }
+        return parts.length > 0 ? `${actor} 调整了群权限：${parts.join('，')}` : `${actor} 更新了群权限`;
+      }
       case 'group_history_cleared': {
         const cnt = Number(ev.detail.clearedCount ?? 0);
         const days = typeof ev.detail.beforeDays === 'number' ? ev.detail.beforeDays : null;
@@ -1545,6 +1616,44 @@ export function Conversation({
           </div>
         )}
 
+        {/* 群公告横幅（公告更新时自动重新展示，关闭仅隐藏当前版本） */}
+        {showAnnouncementBanner && announcementText && (
+          <div className="z-10 flex items-center gap-2.5 border-b border-border/75 bg-amber-500/8 px-3 py-1.5 backdrop-blur-md md:px-4">
+            <Megaphone size={14} className="shrink-0 text-amber-600 dark:text-amber-400" />
+            <button
+              type="button"
+              className="flex min-w-0 flex-1 flex-col text-left"
+              onClick={() => {
+                setAnnouncementDraft(announcementText);
+                setAnnouncementEditing(false);
+                setAnnouncementPreview(false);
+                setAnnouncementModalOpen(true);
+              }}
+            >
+              <span className="text-[11.5px] font-semibold text-amber-700 dark:text-amber-300">
+                群公告
+              </span>
+              <span className="truncate text-xs text-foreground/85">
+                {stripMarkdownPreview(announcementText) || announcementText}
+              </span>
+            </button>
+            <Button
+              type="button"
+              variant="ghost"
+              aria-label="暂时收起群公告"
+              title="暂时收起（公告更新后会再次提示）"
+              className="size-7 min-h-0 min-w-0 shrink-0 rounded-full p-0 text-muted-foreground hover:text-foreground"
+              onClick={() => {
+                const rk = roomKey(room);
+                dismissAnnouncement(rk, announcementVersion);
+                setDismissedAnnouncement(announcementVersion);
+              }}
+            >
+              <X size={14} />
+            </Button>
+          </div>
+        )}
+
         {/* Telegram 风格置顶消息常驻横幅 */}
         {activePin && !searchOpen && (
           <div className="z-10 flex items-center gap-2.5 border-b border-border/75 bg-card/94 px-3 py-1.5 backdrop-blur-md md:px-4">
@@ -1754,6 +1863,7 @@ export function Conversation({
           hub={hub}
           room={room}
           groupMembers={group?.members}
+          canMentionAll={canMentionAll}
           replyTo={replyTo}
           onCancelReply={() => setReplyTo(undefined)}
           editing={editing}
@@ -2342,6 +2452,120 @@ export function Conversation({
           items={forwardItems}
           close={() => setForwardItems(undefined)}
         />
+      )}
+
+      {/* 群公告详情 / 编辑弹窗（支持 Markdown 渲染与预览） */}
+      {room.group && group && announcementModalOpen && (
+        announcementEditing && isGroupManager ? (
+          <Panel
+            title="编辑群公告"
+            hint="支持 Markdown 语法；保存后将在群内顶部横幅与时间线提示全体成员，留空保存即清空。"
+            label="发布公告"
+            close={() => {
+              setAnnouncementEditing(false);
+              setAnnouncementPreview(false);
+              setAnnouncementModalOpen(false);
+            }}
+            submit={async () => {
+              const next = announcementDraft.trim() || null;
+              await patchGroup(group.id, { announcement: next });
+              hub.notify(next ? '群公告已更新' : '群公告已清空');
+              updateGroup();
+              hub.refresh();
+              setAnnouncementEditing(false);
+              setAnnouncementPreview(false);
+            }}
+          >
+            <div className="grid gap-2">
+              <div className="flex items-center justify-between gap-2">
+                <div className="inline-flex rounded-lg bg-muted p-0.5 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setAnnouncementPreview(false)}
+                    className={cn(
+                      'rounded-md px-2.5 py-1 font-medium transition-colors',
+                      !announcementPreview
+                        ? 'bg-card text-foreground shadow-xs'
+                        : 'text-muted-foreground hover:text-foreground',
+                    )}
+                  >
+                    编辑
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAnnouncementPreview(true)}
+                    className={cn(
+                      'rounded-md px-2.5 py-1 font-medium transition-colors',
+                      announcementPreview
+                        ? 'bg-card text-foreground shadow-xs'
+                        : 'text-muted-foreground hover:text-foreground',
+                    )}
+                  >
+                    预览
+                  </button>
+                </div>
+                <span className="text-[11px] text-muted-foreground">
+                  {announcementDraft.length}/{GROUP_ANNOUNCEMENT_MAX}
+                </span>
+              </div>
+              {announcementPreview ? (
+                <div className="max-h-60 min-h-[7.5rem] overflow-y-auto rounded-xl border border-border/75 bg-muted/40 px-3.5 py-2.5 text-sm leading-6 text-foreground">
+                  {announcementDraft.trim() ? (
+                    <Markdown text={announcementDraft} />
+                  ) : (
+                    <p className="text-muted-foreground">暂无公告内容（保存将清空群公告）</p>
+                  )}
+                </div>
+              ) : (
+                <Textarea
+                  aria-label="群公告内容"
+                  rows={5}
+                  maxLength={GROUP_ANNOUNCEMENT_MAX}
+                  placeholder="输入群公告内容（支持 Markdown：标题、列表、粗体、链接、代码块等）…"
+                  value={announcementDraft}
+                  onChange={(e) => setAnnouncementDraft(e.target.value)}
+                />
+              )}
+            </div>
+          </Panel>
+        ) : (
+          <Panel
+            title="群公告"
+            hint={
+              group.announcementUpdatedAt
+                ? `${group.announcementUpdatedBy ? `${nameOf(group.announcementUpdatedBy)} ` : ''}更新于 ${formatDateTime(group.announcementUpdatedAt)}`
+                : undefined
+            }
+            close={() => setAnnouncementModalOpen(false)}
+          >
+            <div className="max-h-72 overflow-y-auto rounded-2xl bg-muted/50 px-3.5 py-3 text-sm leading-6 text-foreground">
+              {announcementText ? (
+                <Markdown text={announcementText} />
+              ) : (
+                <p className="text-muted-foreground">暂无群公告</p>
+              )}
+            </div>
+            <div className="flex items-center justify-end gap-2 pt-1">
+              {isGroupManager && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => {
+                    setAnnouncementDraft(announcementText ?? '');
+                    setAnnouncementPreview(false);
+                    setAnnouncementEditing(true);
+                  }}
+                >
+                  <Pencil size={14} />
+                  编辑公告
+                </Button>
+              )}
+              <Button type="button" onClick={() => setAnnouncementModalOpen(false)}>
+                知道了
+              </Button>
+            </div>
+          </Panel>
+        )
       )}
 
       {/* 全部置顶消息列表弹窗 */}

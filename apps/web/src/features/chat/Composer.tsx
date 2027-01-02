@@ -22,6 +22,7 @@ import {
   Timer,
   Trash2,
   UploadCloud,
+  Users,
   X,
 } from 'lucide-react';
 import { Popover } from 'radix-ui';
@@ -40,6 +41,8 @@ import {
 } from '@/lib/chat-prefs';
 import { cn } from '@/lib/utils';
 import {
+  hasMentionAllChineseText,
+  hasMentionAllText,
   payloadPreview,
   type Hub,
   type Room,
@@ -170,6 +173,8 @@ export interface MentionMember {
   avatarId?: string | null;
 }
 
+type MentionCandidate = { kind: 'all' } | { kind: 'member'; member: MentionMember };
+
 function formatFileSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1048576) return `${(bytes / 1024).toFixed(1)} KB`;
@@ -185,6 +190,7 @@ export function Composer({
   hub,
   room,
   groupMembers,
+  canMentionAll = false,
   replyTo,
   onCancelReply,
   editing,
@@ -198,6 +204,7 @@ export function Composer({
   hub: Hub;
   room: Room;
   groupMembers?: MentionMember[];
+  canMentionAll?: boolean;
   replyTo?: ReplyQuote;
   onCancelReply?: () => void;
   editing?: { message: Message; payload: Payload };
@@ -231,6 +238,7 @@ export function Composer({
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
   const [mentionIdx, setMentionIdx] = useState(0);
   const mentionedIds = useRef(new Set<string>());
+  const mentionAllSelected = useRef(false);
 
   // 语音录制状态
   const [recording, setRecording] = useState(false);
@@ -256,6 +264,7 @@ export function Composer({
     edit(saved);
     setDraftFiles([]);
     mentionedIds.current.clear();
+    mentionAllSelected.current = false;
     setMentionQuery(null);
     requestAnimationFrame(() => {
       const field = input.current;
@@ -304,6 +313,7 @@ export function Composer({
       prevEditingId.current = curId;
       setDraftFiles([]);
       setMentionQuery(null);
+      mentionAllSelected.current = Boolean(editing.payload.mentionAll);
       const nextText = 'text' in editing.payload ? (editing.payload.text ?? '') : '';
       edit(nextText);
       requestAnimationFrame(() => {
@@ -317,6 +327,7 @@ export function Composer({
       });
     } else if (!curId && prevEditingId.current) {
       prevEditingId.current = undefined;
+      mentionAllSelected.current = false;
       edit(getDraft(key));
     }
   }, [editing?.message.id, key]);
@@ -325,20 +336,35 @@ export function Composer({
     if (replyTo) input.current?.focus();
   }, [replyTo?.id]);
 
-  // 过滤 @提及候选成员
-  const mentionCandidates = useMemo(() => {
-    if (mentionQuery === null || !room.group || !groupMembers?.length) return [];
+  // 过滤 @提及候选成员（有权时置顶 @所有人）
+  const mentionCandidates = useMemo<MentionCandidate[]>(() => {
+    if (mentionQuery === null || !room.group) return [];
     const q = mentionQuery.trim().toLowerCase();
-    return groupMembers
-      .filter((m) => {
-        if (!q) return true;
-        return (
+    const list: MentionCandidate[] = [];
+    if (
+      canMentionAll &&
+      (!q ||
+        '所有人'.includes(q) ||
+        '全体'.includes(q) ||
+        'all'.includes(q) ||
+        'everyone'.includes(q))
+    ) {
+      list.push({ kind: 'all' });
+    }
+    if (groupMembers?.length) {
+      for (const m of groupMembers) {
+        if (list.length >= 9) break;
+        if (
+          !q ||
           m.username.toLowerCase().includes(q) ||
           (m.displayName ?? '').toLowerCase().includes(q)
-        );
-      })
-      .slice(0, 8);
-  }, [mentionQuery, room.group, groupMembers]);
+        ) {
+          list.push({ kind: 'member', member: m });
+        }
+      }
+    }
+    return list;
+  }, [mentionQuery, room.group, groupMembers, canMentionAll]);
 
   useEffect(() => {
     setMentionIdx(0);
@@ -576,7 +602,7 @@ export function Composer({
     if (silent) hub.notify('已静音发送（对方不会响铃提醒）');
   }
 
-  function applyMention(member: MentionMember) {
+  function applyMention(candidate: MentionCandidate) {
     const field = input.current;
     if (!field) return;
     const pos = field.selectionStart ?? text.length;
@@ -587,11 +613,15 @@ export function Composer({
       setMentionQuery(null);
       return;
     }
-    const label = userDisplayName(member);
+    const label = candidate.kind === 'all' ? '所有人' : userDisplayName(candidate.member);
     const replaceStart = before.length - match[0].length + match[1]!.length;
     const nextText = `${before.slice(0, replaceStart)}@${label} ${after}`;
     const cursor = replaceStart + label.length + 2;
-    mentionedIds.current.add(member.userId);
+    if (candidate.kind === 'all') {
+      mentionAllSelected.current = true;
+    } else {
+      mentionedIds.current.add(candidate.member.userId);
+    }
     edit(nextText);
     if (!editing) setDraft(key, nextText);
     setMentionQuery(null);
@@ -609,6 +639,17 @@ export function Composer({
     const trimmed = text.trim();
     const mentions =
       room.group && mentionedIds.current.size > 0 ? [...mentionedIds.current] : undefined;
+    // 若群内恰好有名为 all 的成员被显式选中且正文不含 @所有人，则不误判为全体提及
+    const explicitAllMember =
+      !mentionAllSelected.current &&
+      !hasMentionAllChineseText(trimmed) &&
+      (groupMembers ?? []).some(
+        (m) => mentionedIds.current.has(m.userId) && m.username.toLowerCase() === 'all',
+      );
+    const mentionAll =
+      room.group && canMentionAll && !explicitAllMember && hasMentionAllText(trimmed)
+        ? true
+        : undefined;
 
     if (editing) {
       if (busy) return;
@@ -627,6 +668,7 @@ export function Composer({
             text: trimmed,
             ...(prev.replyTo ? { replyTo: prev.replyTo } : {}),
             ...(mentions ? { mentions } : prev.mentions ? { mentions: prev.mentions } : {}),
+            ...(mentionAll ? { mentionAll: true } : {}),
           };
         } else if (prev.type === 'image' || prev.type === 'video') {
           nextPayload = {
@@ -634,6 +676,7 @@ export function Composer({
             attachment: prev.attachment,
             ...(trimmed ? { text: trimmed } : {}),
             ...(prev.replyTo ? { replyTo: prev.replyTo } : {}),
+            ...(mentionAll ? { mentionAll: true } : {}),
           } as Payload;
         } else if (prev.type === 'album') {
           nextPayload = {
@@ -641,6 +684,7 @@ export function Composer({
             attachments: prev.attachments,
             ...(trimmed ? { text: trimmed } : {}),
             ...(prev.replyTo ? { replyTo: prev.replyTo } : {}),
+            ...(mentionAll ? { mentionAll: true } : {}),
           };
         } else if (prev.type === 'file') {
           nextPayload = {
@@ -648,6 +692,7 @@ export function Composer({
             attachment: prev.attachment,
             ...(trimmed ? { text: trimmed } : {}),
             ...(prev.replyTo ? { replyTo: prev.replyTo } : {}),
+            ...(mentionAll ? { mentionAll: true } : {}),
           };
         } else {
           nextPayload = prev;
@@ -667,6 +712,7 @@ export function Composer({
         onEdited?.(updated, nextPayload);
         onCancelEdit?.();
         mentionedIds.current.clear();
+        mentionAllSelected.current = false;
         edit(getDraft(key));
         if (input.current) input.current.style.height = 'auto';
       } catch (e) {
@@ -693,7 +739,11 @@ export function Composer({
                 signal,
               })
             : { type: 'text', text: trimmed };
-          return mentions ? { ...base, mentions } : base;
+          return {
+            ...base,
+            ...(mentions ? { mentions } : {}),
+            ...(mentionAll ? { mentionAll: true } : {}),
+          };
         },
         silent,
       );
@@ -703,6 +753,7 @@ export function Composer({
     }
     setDraftFiles([]);
     mentionedIds.current.clear();
+    mentionAllSelected.current = false;
     setMentionQuery(null);
     edit('');
     setDraft(key, '');
@@ -719,7 +770,7 @@ export function Composer({
 
     if (val.trim()) emitTypingSignal();
 
-    if (room.group && groupMembers?.length) {
+    if (room.group && (groupMembers?.length || canMentionAll)) {
       const pos = field.selectionStart ?? val.length;
       const before = val.slice(0, pos);
       const match = /(?:^|\s)@([^\s@]{0,24})$/.exec(before);
@@ -857,9 +908,48 @@ export function Composer({
               aria-label="提及群成员"
               className="tg-animate-pop tg-menu-shadow absolute right-0 bottom-full left-0 z-30 mb-2 max-h-56 overflow-y-auto rounded-2xl border border-border/75 bg-popover/96 p-1.5 backdrop-blur-xl"
             >
-              {mentionCandidates.map((m, idx) => {
-                const name = userDisplayName(m);
+              {mentionCandidates.map((item, idx) => {
                 const selected = idx === mentionIdx;
+                if (item.kind === 'all') {
+                  return (
+                    <button
+                      key="__all__"
+                      type="button"
+                      role="option"
+                      aria-selected={selected}
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        applyMention(item);
+                      }}
+                      className={cn(
+                        'flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-sm transition-colors',
+                        selected
+                          ? 'bg-[var(--chat-active)] text-[var(--chat-active-fg)]'
+                          : 'hover:bg-muted',
+                      )}
+                    >
+                      <span
+                        className={cn(
+                          'grid size-7 shrink-0 place-items-center rounded-full',
+                          selected ? 'bg-white/20 text-current' : 'bg-primary/14 text-primary',
+                        )}
+                      >
+                        <Users size={14} />
+                      </span>
+                      <span className="truncate font-medium">所有人</span>
+                      <span
+                        className={cn(
+                          'truncate text-xs',
+                          selected ? 'opacity-80' : 'text-muted-foreground',
+                        )}
+                      >
+                        提醒全部群成员
+                      </span>
+                    </button>
+                  );
+                }
+                const m = item.member;
+                const name = userDisplayName(m);
                 return (
                   <button
                     key={m.userId}
@@ -868,7 +958,7 @@ export function Composer({
                     aria-selected={selected}
                     onMouseDown={(e) => {
                       e.preventDefault();
-                      applyMention(m);
+                      applyMention(item);
                     }}
                     className={cn(
                       'flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-sm transition-colors',
@@ -878,7 +968,14 @@ export function Composer({
                     <EntityAvatar seed={m.userId} name={name} avatarId={m.avatarId} size="xs" />
                     <span className="truncate font-medium">{name}</span>
                     {m.displayName && (
-                      <span className="truncate text-xs text-muted-foreground">@{m.username}</span>
+                      <span
+                        className={cn(
+                          'truncate text-xs',
+                          selected ? 'opacity-80' : 'text-muted-foreground',
+                        )}
+                      >
+                        @{m.username}
+                      </span>
                     )}
                   </button>
                 );
