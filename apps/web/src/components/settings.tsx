@@ -6,6 +6,7 @@ import {
   Check,
   HardDrive,
   Image as ImageIcon,
+  Info,
   Keyboard,
   Laptop,
   LayoutDashboard,
@@ -54,6 +55,7 @@ import {
 import { cn } from '@/lib/utils';
 import { Input } from './ui/input';
 import {
+  AdminAbout,
   AdminFiles,
   AdminGroups,
   AdminOverview,
@@ -1171,6 +1173,7 @@ export function AdminConsolePage({
     { id: 'invites', label: '注册与邀请', Icon: Ticket },
     { id: 'system', label: '系统设置', Icon: SlidersHorizontal },
     { id: 'files', label: '服务器文件', Icon: HardDrive },
+    { id: 'about', label: '关于', Icon: Info },
   ];
 
   return (
@@ -1241,6 +1244,7 @@ export function AdminConsolePage({
           {section === 'invites' && <Invites />}
           {section === 'system' && <AdminSystemSettings onTitleChange={onTitleChange} />}
           {section === 'files' && <AdminFiles />}
+          {section === 'about' && <AdminAbout />}
         </div>
       </div>
     </div>

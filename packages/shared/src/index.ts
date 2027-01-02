@@ -1039,3 +1039,33 @@ export interface WsEventData {
 }
 export type WsServerFrame = { [K in WsEventName]: { type: K; data: WsEventData[K] } }[WsEventName];
 
+// 平台关于与更新检查
+export const REPOSITORY_URL = 'https://github.com/hyrchen/Seplex';
+
+export const updateCheckStatusSchema = z.enum([
+  'up_to_date',
+  'update_available',
+  'ahead',
+  'unknown',
+]);
+export type UpdateCheckStatus = z.infer<typeof updateCheckStatusSchema>;
+
+export const adminUpdateCheckSchema = z.object({
+  checkedAt: z.string().datetime({ offset: true }),
+  currentVersion: z.string().min(1),
+  latestVersion: z.string().min(1).nullable(),
+  status: updateCheckStatusSchema,
+  releaseName: z.string().min(1).nullable(),
+  releaseUrl: z.string().url().nullable(),
+  publishedAt: z.string().datetime({ offset: true }).nullable(),
+  releaseNotes: z.string().nullable(),
+  cached: z.boolean(),
+});
+export type AdminUpdateCheckResult = z.infer<typeof adminUpdateCheckSchema>;
+
+export const adminAboutSchema = z.object({
+  version: z.string().min(1),
+  repositoryUrl: z.string().url(),
+  lastUpdateCheck: adminUpdateCheckSchema.nullable(),
+});
+export type AdminAboutInfo = z.infer<typeof adminAboutSchema>;

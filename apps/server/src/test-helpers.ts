@@ -22,6 +22,8 @@ export async function startTestServer(
     overrides?: BuildAppOptions['config'];
     clock?: () => number;
     enableSweep?: boolean;
+    appVersion?: string;
+    updateFetch?: typeof fetch;
   } = {},
 ): Promise<TestServer> {
   const ownDir = !opts.dataDir;
@@ -32,6 +34,8 @@ export async function startTestServer(
     logStream: { write: (c) => logs.push(String(c)) },
     clock: opts.clock,
     enableSweep: opts.enableSweep,
+    appVersion: opts.appVersion,
+    updateFetch: opts.updateFetch,
   });
   await app.listen({ host: '127.0.0.1', port: 0 });
   const addr = app.server.address() as AddressInfo;

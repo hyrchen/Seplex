@@ -7,20 +7,28 @@ import {
   SESSION_DAYS_MAX,
   SESSION_DAYS_MIN,
   usernameSchema,
+  type AdminAboutInfo,
   type AdminFileScope,
   type AdminFileStatus,
   type AdminGroupInfo,
   type AdminSettings,
+  type AdminUpdateCheckResult,
   type AdminUserInfo,
   type MemberPermissions,
 } from '@seplex/shared';
 import {
+  ArrowUpCircle,
+  Check,
+  CheckCircle2,
   ChevronLeft,
   ChevronRight,
   CircleAlert,
   Clock,
+  Copy,
   Database,
   Eraser,
+  ExternalLink,
+  Info,
   KeyRound,
   Pencil,
   RefreshCw,
@@ -33,6 +41,7 @@ import { api } from '@/lib/device';
 import { explain, formatDateTime } from '@/lib/account';
 import { cn } from '@/lib/utils';
 import { ClearGroupHistoryPanel, GroupAutoClearPanel, autoClearLabel } from '@/features/chat/People';
+import { Markdown } from '@/features/chat/Markdown';
 import { Button } from './ui/button';
 import { EntityAvatar } from './ui/entity-avatar';
 import { Input } from './ui/input';
@@ -1776,6 +1785,296 @@ export function AdminPermissions({
           </div>
         ))}
       </div>
+      <Toast message={notice} onClose={() => setNotice('')} />
+    </div>
+  );
+}
+
+const TECH_STACK_BADGES = [
+  { label: 'React', value: '19', color: '#087EA4' },
+  { label: 'Tailwind CSS', value: '4', color: '#06B6D4' },
+  { label: 'TypeScript', value: '5', color: '#3178C6' },
+  { label: 'Node.js', value: '22+', color: '#339933' },
+  { label: 'Fastify', value: '5', color: '#1F2328' },
+  { label: 'SQLite', value: '3', color: '#003B57' },
+] as const;
+
+const DOCKER_PULL_COMMAND = 'docker pull ghcr.io/hyrchen/seplex:latest';
+
+function ShieldBadge({
+  label,
+  value,
+  color,
+}: {
+  label: string;
+  value: string;
+  color: string;
+}) {
+  return (
+    <span className="inline-flex overflow-hidden rounded-[3px] text-[11.5px] leading-none font-medium tracking-[0.01em] select-none shadow-2xs">
+      <span className="bg-[#555555] px-2 py-1.5 text-white">{label}</span>
+      <span className="px-2 py-1.5 text-white" style={{ backgroundColor: color }}>
+        {value}
+      </span>
+    </span>
+  );
+}
+
+export function AdminAbout() {
+  const [data, setData] = useState<AdminAboutInfo>();
+  const [updateResult, setUpdateResult] = useState<AdminUpdateCheckResult | null>(null);
+  const [reload, setReload] = useState(0);
+  const [error, setError] = useState('');
+  const [checking, setChecking] = useState(false);
+  const [checkError, setCheckError] = useState('');
+  const [copiedCmd, setCopiedCmd] = useState(false);
+  const [notice, setNotice] = useState('');
+
+  useEffect(() => {
+    let active = true;
+    setError('');
+    api
+      .adminAbout()
+      .then((res) => {
+        if (!active) return;
+        setData(res);
+        setUpdateResult(res.lastUpdateCheck);
+      })
+      .catch((e) => {
+        if (active) setError(explain(e));
+      });
+    return () => {
+      active = false;
+    };
+  }, [reload]);
+
+  async function handleCheckUpdate() {
+    if (checking) return;
+    setChecking(true);
+    setCheckError('');
+    try {
+      const result = await api.checkAdminUpdate();
+      setUpdateResult(result);
+      if (result.status === 'update_available' && result.latestVersion) {
+        setNotice(`发现新版本 ${result.latestVersion}`);
+      } else if (result.status === 'up_to_date') {
+        setNotice('当前已是最新版本');
+      }
+    } catch (e) {
+      setCheckError(explain(e));
+    } finally {
+      setChecking(false);
+    }
+  }
+
+  async function copyUpdateCommand() {
+    try {
+      await navigator.clipboard.writeText(DOCKER_PULL_COMMAND);
+      setCopiedCmd(true);
+      setNotice('已复制 Docker 拉取命令');
+      setTimeout(() => setCopiedCmd(false), 2000);
+    } catch {
+      setNotice('复制失败，请手动选中命令复制');
+    }
+  }
+
+  if (!data) {
+    return (
+      <div className="grid max-w-3xl min-w-0 gap-6">
+        {error ? (
+          <p role="alert" className="rounded-xl bg-destructive/10 p-3 text-sm text-destructive">
+            {error}
+            <Button variant="link" onClick={() => setReload((n) => n + 1)}>
+              重试
+            </Button>
+          </p>
+        ) : (
+          <>
+            <Skeleton className="h-64 rounded-2xl" />
+            <Skeleton className="h-44 rounded-2xl" />
+          </>
+        )}
+      </div>
+    );
+  }
+
+  const repoPath = data.repositoryUrl.replace(/^https?:\/\/github\.com\//i, '');
+
+  return (
+    <div className="grid max-w-3xl min-w-0 gap-7">
+      {/* GitHub 首图展示卡（纯本地资源与样式，兼容严格 CSP 与深浅色主题） */}
+      <section className="overflow-hidden rounded-2xl border border-border/80 bg-card px-6 py-8 text-center sm:px-10 sm:py-10">
+        <img
+          src="/icon-512.png"
+          alt="Seplex Logo"
+          width={108}
+          height={108}
+          className="mx-auto size-[104px] rounded-[24px] shadow-md select-none sm:size-[112px]"
+        />
+        <h3 className="mt-4 text-[30px] font-semibold tracking-[-0.03em] text-foreground">
+          Seplex
+        </h3>
+        <div className="mx-auto mt-4 max-w-2xl border-t border-border/75 pt-4">
+          <p className="text-sm leading-7 text-balance text-foreground/90 sm:text-[15px]">
+            安全（<strong className="font-semibold text-foreground">Se</strong>cure）、私密（
+            <strong className="font-semibold text-foreground">P</strong>rivate）、轻量（
+            <strong className="font-semibold text-foreground">L</strong>ight）、可扩展（
+            <strong className="font-semibold text-foreground">Ex</strong>
+            tensible）的自托管即时通讯平台
+          </p>
+        </div>
+
+        <div className="mt-5 flex flex-wrap items-center justify-center gap-1.5">
+          {TECH_STACK_BADGES.map((badge) => (
+            <ShieldBadge
+              key={badge.label}
+              label={badge.label}
+              value={badge.value}
+              color={badge.color}
+            />
+          ))}
+        </div>
+      </section>
+
+      {/* 平台版本与仓库信息 */}
+      <section className="space-y-4">
+        <div className="flex flex-wrap items-end justify-between gap-3">
+          <div>
+            <h3 className="text-base font-semibold tracking-[-0.015em]">平台信息与更新</h3>
+            <p className="mt-0.5 text-xs text-muted-foreground">
+              检查更新时由服务器按需访问 GitHub Releases，默认不主动发起外部请求。
+            </p>
+          </div>
+          <Button
+            type="button"
+            variant="outline"
+            disabled={checking}
+            className="h-9 min-h-0 rounded-xl px-3.5 text-xs"
+            onClick={() => void handleCheckUpdate()}
+          >
+            <RefreshCw size={14} className={checking ? 'animate-spin' : undefined} />
+            {checking ? '正在检查…' : updateResult ? '重新检查' : '检查更新'}
+          </Button>
+        </div>
+
+        <dl className="grid grid-cols-1 gap-px overflow-hidden rounded-2xl border border-border/80 bg-border/75 sm:grid-cols-2">
+          <div className="bg-background px-5 py-4">
+            <dt className="text-xs font-medium text-muted-foreground">当前版本</dt>
+            <dd className="mt-1.5 font-mono text-lg font-semibold tracking-[-0.02em] tabular-nums">
+              {data.version}
+            </dd>
+          </div>
+          <div className="bg-background px-5 py-4">
+            <dt className="text-xs font-medium text-muted-foreground">GitHub 仓库</dt>
+            <dd className="mt-1.5 text-base font-medium">
+              <a
+                href={data.repositoryUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 text-primary hover:underline"
+              >
+                {repoPath}
+                <ExternalLink size={14} />
+              </a>
+            </dd>
+          </div>
+        </dl>
+
+        {checkError && (
+          <div
+            role="alert"
+            className="flex items-start gap-2.5 rounded-2xl bg-destructive/10 px-4 py-3 text-sm text-destructive"
+          >
+            <CircleAlert size={16} className="mt-0.5 shrink-0" />
+            <div className="min-w-0 flex-1">
+              <p className="font-medium">检查更新失败</p>
+              <p className="mt-0.5 text-xs leading-5 text-destructive/90">{checkError}</p>
+            </div>
+          </div>
+        )}
+
+        {updateResult && (
+          <div
+            role="status"
+            className={cn(
+              'space-y-3 rounded-2xl border px-4.5 py-4 text-sm',
+              updateResult.status === 'update_available'
+                ? 'border-primary/35 bg-accent/60'
+                : 'border-border/80 bg-surface/80',
+            )}
+          >
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="flex min-w-0 items-start gap-2.5">
+                {updateResult.status === 'update_available' ? (
+                  <ArrowUpCircle size={18} className="mt-0.5 shrink-0 text-primary" />
+                ) : updateResult.status === 'up_to_date' ? (
+                  <CheckCircle2 size={18} className="mt-0.5 shrink-0 text-success" />
+                ) : (
+                  <Info size={18} className="mt-0.5 shrink-0 text-muted-foreground" />
+                )}
+                <div className="min-w-0">
+                  <p className="font-medium text-foreground">
+                    {updateResult.status === 'update_available' && updateResult.latestVersion
+                      ? `发现新版本 ${updateResult.latestVersion}`
+                      : updateResult.status === 'up_to_date'
+                        ? `当前已是最新版本（${updateResult.currentVersion}）`
+                        : updateResult.status === 'ahead' && updateResult.latestVersion
+                          ? `当前版本（${updateResult.currentVersion}）高于最新正式版（${updateResult.latestVersion}）`
+                          : updateResult.latestVersion
+                            ? `最新正式版为 ${updateResult.latestVersion}（当前版本 ${updateResult.currentVersion} 无法自动对比）`
+                            : '仓库暂未发布正式版本'}
+                  </p>
+                  <p className="mt-0.5 text-xs text-muted-foreground">
+                    检查于 {formatDateTime(updateResult.checkedAt)}
+                    {updateResult.cached ? '（缓存）' : ''}
+                    {updateResult.publishedAt
+                      ? ` · 发布于 ${formatDateTime(updateResult.publishedAt)}`
+                      : ''}
+                  </p>
+                </div>
+              </div>
+              {updateResult.releaseUrl && (
+                <a
+                  href={updateResult.releaseUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex h-8 items-center gap-1 rounded-xl border border-border/80 bg-background px-3 text-xs font-medium text-foreground transition-colors hover:bg-muted"
+                >
+                  查看 Release
+                  <ExternalLink size={12.5} />
+                </a>
+              )}
+            </div>
+
+            {updateResult.status === 'update_available' && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-background/85 px-3 py-2 text-xs">
+                <code className="truncate font-mono text-foreground/90">{DOCKER_PULL_COMMAND}</code>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  className="h-7 min-h-0 rounded-lg px-2 text-xs text-muted-foreground hover:text-foreground"
+                  onClick={() => void copyUpdateCommand()}
+                >
+                  {copiedCmd ? <Check size={13} className="text-success" /> : <Copy size={13} />}
+                  {copiedCmd ? '已复制' : '复制命令'}
+                </Button>
+              </div>
+            )}
+
+            {updateResult.releaseNotes && (
+              <details className="group">
+                <summary className="cursor-pointer text-xs font-medium text-muted-foreground transition-colors hover:text-foreground">
+                  查看更新说明
+                </summary>
+                <div className="mt-2 max-h-72 overflow-auto rounded-xl border border-border/70 bg-background/80 p-4 text-[13px] leading-6 text-foreground/90">
+                  <Markdown text={updateResult.releaseNotes} />
+                </div>
+              </details>
+            )}
+          </div>
+        )}
+      </section>
+
       <Toast message={notice} onClose={() => setNotice('')} />
     </div>
   );

@@ -431,6 +431,12 @@ export class ApiClient {
   adminOverview() {
     return this.json(adminOverview, '/api/admin/overview');
   }
+  adminAbout() {
+    return this.json(shared.adminAboutSchema, '/api/admin/about');
+  }
+  checkAdminUpdate() {
+    return this.json(shared.adminUpdateCheckSchema, '/api/admin/about/check-update', 'POST');
+  }
   adminFiles(limit = 50, offset = 0) {
     return this.json(adminFiles, `/api/admin/files?limit=${limit}&offset=${offset}`);
   }

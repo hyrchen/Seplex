@@ -12,6 +12,11 @@ COPY packages/shared packages/shared
 COPY apps/server apps/server
 COPY apps/web apps/web
 RUN npm run build && test -s apps/web/dist/index.html
+# 发版构建时按需将 tag 写入服务端 package.json，运行时零环境变量读取。
+ARG APP_VERSION=""
+RUN if [ -n "$APP_VERSION" ]; then \
+      node -e 'const fs=require("node:fs");const p="apps/server/package.json";const pkg=JSON.parse(fs.readFileSync(p,"utf8"));const v=process.argv[1].replace(/^v/i,"").trim();if(v){pkg.version=v;fs.writeFileSync(p,JSON.stringify(pkg,null,2)+"\n");}' "$APP_VERSION"; \
+    fi
 
 FROM node:22-bookworm-slim AS production-deps
 ARG TARGETARCH

@@ -21,6 +21,7 @@ import {
   MAX_UPLOAD_MB_MAX,
   MAX_UPLOAD_MB_MIN,
   ONE_TIME_KEYS_POOL_MAX,
+  REPOSITORY_URL,
   RETENTION_MAX_DURATION_SECONDS,
   SESSION_COOKIE_NAME,
   SESSION_DAYS_MAX,
@@ -61,6 +62,7 @@ import {
   type AdminGroupInfo,
   type AdminSettings,
   type AdminStorageFile,
+  type AdminUpdateCheckResult,
   type AdminUserInfo,
   type BurnPolicy,
   type ChatFolder,
@@ -76,6 +78,11 @@ import {
   type RetentionPolicy,
 } from '@seplex/shared';
 import { defaultConfig, type ServerConfig } from './config.js';
+import {
+  fetchLatestGitHubRelease,
+  normalizeDisplayVersion,
+  readServerVersion,
+} from './about.js';
 import { registerGroups } from './groups.js';
 import { createPushDispatcher } from './push.js';
 import { messageIdForSend } from './message-id.js';
@@ -88,12 +95,15 @@ const INVITE_DEFAULT = INVITE_DEFAULT_EXPIRES_SECONDS;
 const INVITE_MAX = INVITE_MAX_EXPIRES_SECONDS;
 const VIEW_ONCE_FALLBACK_MS = 1800_000;
 const ORPHAN_ATTACHMENT_MS = 24 * 3600 * 1000;
+const UPDATE_CHECK_CACHE_MS = 5 * 60 * 1000;
 
 export interface BuildAppOptions {
   config?: Partial<ServerConfig>;
   logStream?: LogSink;
   clock?: () => number;
   enableSweep?: boolean;
+  appVersion?: string;
+  updateFetch?: typeof fetch;
 }
 
 interface UserRow {
@@ -1290,6 +1300,38 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       storage,
     };
   });
+  const appVersion = options.appVersion
+    ? normalizeDisplayVersion(options.appVersion)
+    : readServerVersion();
+  let cachedUpdateCheck: { atMs: number; result: AdminUpdateCheckResult } | null = null;
+  app.get('/api/admin/about', async (req) => {
+    requireAdmin(req);
+    return {
+      version: appVersion,
+      repositoryUrl: REPOSITORY_URL,
+      lastUpdateCheck: cachedUpdateCheck?.result ?? null,
+    };
+  });
+  app.post(
+    '/api/admin/about/check-update',
+    {
+      config: { rateLimit: { max: config.rateLimitStrict, timeWindow: config.rateLimitWindowMs } },
+    },
+    async (req) => {
+      requireAdmin(req);
+      const now = nowMs();
+      if (cachedUpdateCheck && now - cachedUpdateCheck.atMs < UPDATE_CHECK_CACHE_MS) {
+        return { ...cachedUpdateCheck.result, cached: true };
+      }
+      const result = await fetchLatestGitHubRelease({
+        currentVersion: appVersion,
+        nowIso: toIso(now),
+        fetchImpl: options.updateFetch,
+      });
+      cachedUpdateCheck = { atMs: now, result };
+      return result;
+    },
+  );
   app.get('/api/admin/files', async (req) => {
     requireAdmin(req);
     sweepExpired();

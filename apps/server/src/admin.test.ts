@@ -5,6 +5,7 @@ import {
   ADMIN, BOB, addDevice, createApiClient, directMessage, envelope, groupMessage,
   makeUser, setupAdmin, startTestServer, type TestServer,
 } from './test-helpers.js';
+import { compareSemver, determineUpdateStatus, normalizeDisplayVersion } from './about.js';
 
 describe('管理员概览与服务器文件', () => {
   let s: TestServer;
@@ -659,5 +660,121 @@ describe('管理员概览与服务器文件', () => {
         })
       ).status,
     ).toBe(200);
+  });
+
+  it('关于接口仅管理员可访问，更新检查支持 SemVer 比对、缓存与异常兜底', async () => {
+    expect(normalizeDisplayVersion('0.1.0')).toBe('v0.1.0');
+    expect(normalizeDisplayVersion('V1.2.3')).toBe('v1.2.3');
+    expect(normalizeDisplayVersion('dev')).toBe('dev');
+    expect(compareSemver('v0.1.0', 'v0.2.0')).toBe(-1);
+    expect(compareSemver('v0.1.0', 'v0.1.0')).toBe(0);
+    expect(compareSemver('v0.2.0', 'v0.1.0')).toBe(1);
+    expect(compareSemver('v1.0.0-beta.1', 'v1.0.0')).toBe(-1);
+    expect(compareSemver('v1.0.0-beta.2', 'v1.0.0-beta.10')).toBe(-1);
+    expect(compareSemver('dev', 'v0.1.0')).toBeNull();
+    expect(determineUpdateStatus('v0.1.0', 'v0.2.0')).toBe('update_available');
+    expect(determineUpdateStatus('v0.1.0', 'v0.1.0')).toBe('up_to_date');
+    expect(determineUpdateStatus('v0.2.0', 'v0.1.0')).toBe('ahead');
+    expect(determineUpdateStatus('dev', 'v0.1.0')).toBe('unknown');
+
+    let now = Date.parse('2027-01-03T00:00:00.000Z');
+    let fetchCalls = 0;
+    let mockResponse: () => Promise<Response> = async () =>
+      new Response(
+        JSON.stringify({
+          tag_name: 'v0.2.0',
+          name: 'Seplex v0.2.0',
+          html_url: 'https://github.com/hyrchen/Seplex/releases/tag/v0.2.0',
+          published_at: '2027-01-02T12:00:00Z',
+          body: '新增后台关于页面与更新检查',
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+
+    s = await startTestServer({
+      clock: () => now,
+      appVersion: '0.1.0',
+      updateFetch: async () => {
+        fetchCalls += 1;
+        return mockResponse();
+      },
+    });
+    const { client: admin } = await setupAdmin(s);
+    const { client: bob } = await makeUser(s, admin, BOB);
+    const guest = createApiClient(s.baseUrl);
+
+    // 权限边界
+    expect((await guest.request('GET', '/api/admin/about')).status).toBe(401);
+    expect((await guest.request('POST', '/api/admin/about/check-update')).status).toBe(401);
+    expect((await bob.request('GET', '/api/admin/about')).status).toBe(403);
+    expect((await bob.request('POST', '/api/admin/about/check-update')).status).toBe(403);
+
+    // 初始加载不触发外部请求
+    const initial = await admin.request('GET', '/api/admin/about');
+    expect(initial.status).toBe(200);
+    expect(fetchCalls).toBe(0);
+    expect(initial.data).toEqual({
+      version: 'v0.1.0',
+      repositoryUrl: 'https://github.com/hyrchen/Seplex',
+      lastUpdateCheck: null,
+    });
+
+    // 首次检查：命中新版本
+    const first = await admin.request('POST', '/api/admin/about/check-update');
+    expect(first.status).toBe(200);
+    expect(fetchCalls).toBe(1);
+    expect(first.data).toEqual({
+      checkedAt: '2027-01-03T00:00:00.000Z',
+      currentVersion: 'v0.1.0',
+      latestVersion: 'v0.2.0',
+      status: 'update_available',
+      releaseName: 'Seplex v0.2.0',
+      releaseUrl: 'https://github.com/hyrchen/Seplex/releases/tag/v0.2.0',
+      publishedAt: '2027-01-02T12:00:00.000Z',
+      releaseNotes: '新增后台关于页面与更新检查',
+      cached: false,
+    });
+
+    // 5 分钟内重复检查命中缓存
+    now += 60_000;
+    const cached = await admin.request('POST', '/api/admin/about/check-update');
+    expect(cached.status).toBe(200);
+    expect(fetchCalls).toBe(1);
+    expect(cached.data).toMatchObject({
+      latestVersion: 'v0.2.0',
+      status: 'update_available',
+      cached: true,
+    });
+
+    // GET /api/admin/about 同步返回最近一次检查结果
+    const afterAbout = await admin.request('GET', '/api/admin/about');
+    expect(afterAbout.status).toBe(200);
+    expect(afterAbout.data).toMatchObject({
+      lastUpdateCheck: expect.objectContaining({
+        latestVersion: 'v0.2.0',
+        status: 'update_available',
+      }),
+    });
+
+    // 超过 5 分钟缓存过期：限流返回 502 友好提示
+    now += 5 * 60_000;
+    mockResponse = async () => new Response('rate limited', { status: 403 });
+    const limited = await admin.request('POST', '/api/admin/about/check-update');
+    expect(limited.status).toBe(502);
+    expect(fetchCalls).toBe(2);
+    expect(limited.data).toMatchObject({
+      error: { message: 'GitHub API 请求受限，请稍后再试' },
+    });
+
+    // 网络失败返回 502 友好提示
+    mockResponse = async () => {
+      throw new Error('network down');
+    };
+    const netErr = await admin.request('POST', '/api/admin/about/check-update');
+    expect(netErr.status).toBe(502);
+    expect(fetchCalls).toBe(3);
+    expect(netErr.data).toMatchObject({
+      error: { message: '无法连接 GitHub，请检查服务器网络后重试' },
+    });
   });
 });
