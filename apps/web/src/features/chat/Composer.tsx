@@ -9,6 +9,7 @@ import {
   Paperclip,
   Pencil,
   Reply,
+  Search,
   Send,
   Smile,
   Timer,
@@ -23,11 +24,98 @@ import { Textarea } from '@/components/ui/textarea';
 import { resolveRetention } from '@/core/policy';
 import type { Payload, ReplyQuote } from '@/core/messaging';
 import { explain, userDisplayName } from '@/lib/account';
-import { getDraft, setDraft } from '@/lib/chat-prefs';
+import {
+  getDraft,
+  getRecentEmojis,
+  recordRecentEmoji,
+  setDraft,
+} from '@/lib/chat-prefs';
 import { cn } from '@/lib/utils';
-import { payloadPreview, type Hub, type Room, type Message, roomKey } from './model';
+import {
+  payloadPreview,
+  type Hub,
+  type Room,
+  type Message,
+  type PendingMessage,
+  roomKey,
+} from './model';
 import { OptionsPanel, type Options, burnLabel, retentionLabel } from './Options';
 import { isRasterImage, uploadFiles, uploadVoice } from './Media';
+
+const EMOJI_KEYWORDS: Record<string, string> = {
+  '😀': '笑 开心 smile happy grin',
+  '😂': '笑哭 哈哈 lol laugh joy',
+  '🥹': '感动 含泪 tear',
+  '🥰': '爱 喜欢 love heart',
+  '😍': '花痴 喜欢 love',
+  '😎': '酷 墨镜 cool',
+  '🤔': '思考 疑问 think',
+  '😅': '尴尬 汗 sweat',
+  '😭': '大哭 难过 cry sad',
+  '😮': '惊讶 wow',
+  '😴': '困 睡觉 sleep',
+  '🤗': '拥抱 hug',
+  '👍': '赞 好的 ok good like thumb',
+  '👏': '鼓掌 棒 clap',
+  '🙏': '感谢 拜托 thanks pray',
+  '👌': '可以 ok',
+  '❤️': '红心 爱 heart love',
+  '🔥': '火 热 fire hot',
+  '😊': '微笑 blush smile',
+  '😉': '眨眼 wink',
+  '😋': '好吃 yum',
+  '😜': '调皮 wink',
+  '🤪': '搞怪 crazy',
+  '🤩': '星星眼 star',
+  '🥳': '庆祝 派对 party',
+  '😏': '坏笑 smirk',
+  '😒': '无语 unamused',
+  '🙄': '白眼 roll',
+  '😬': '尴尬 grimace',
+  '😌': '安心 relieved',
+  '😔': '失落 sad',
+  '😢': '哭泣 cry',
+  '😡': '生气 angry',
+  '🤯': '震惊 mindblown',
+  '😱': '尖叫 scream',
+  '🫡': '敬礼 salute',
+  '👋': '挥手 再见 你好 wave hi bye',
+  '🤚': '举手 hand',
+  '✌️': '耶 胜利 victory',
+  '🤞': '祈祷 luck',
+  '🤟': '爱你 rock',
+  '🤙': '打电话 call',
+  '💪': '加油 肌肉 strong',
+  '🤝': '合作 握手 handshake',
+  '🙌': '欢呼 hooray',
+  '🫶': '比心 heart',
+  '👀': '看 围观 eyes look',
+  '🧠': '大脑 brain',
+  '🎉': '撒花 庆祝 party tada',
+  '✨': '闪亮 星星 sparkle',
+  '💯': '满分 100',
+  '⚡': '闪电 快 zap',
+  '🎯': '目标 精准 target',
+  '🚀': '火箭 发布 rocket launch',
+  '☕': '咖啡 coffee',
+  '🍵': '茶 tea',
+  '🍺': '啤酒 beer',
+  '🎂': '生日 蛋糕 cake',
+  '🍕': '披萨 pizza',
+  '🍜': '面条 拉面 noodle',
+  '💻': '电脑 代码 laptop code',
+  '📱': '手机 phone',
+  '🔒': '锁 加密 lock',
+  '🔑': '钥匙 密钥 key',
+  '📌': '置顶 图钉 pin',
+  '📝': '笔记 文档 note',
+  '🌙': '月亮 晚安 moon',
+  '☀️': '太阳 晴天 sun',
+  '🌈': '彩虹 rainbow',
+  '⭐': '星星 star',
+  '✅': '完成 对勾 check done ok',
+  '❌': '错误 叉 cross no',
+};
 
 const EMOJI_GROUPS = [
   {
@@ -96,6 +184,9 @@ export function Composer({
   onCancelEdit,
   onEdited,
   onEditLastOwn,
+  onPending,
+  onPendingResolve,
+  onPendingFail,
   disabledReason,
   sent,
   children,
@@ -109,6 +200,9 @@ export function Composer({
   onCancelEdit?: () => void;
   onEdited?: (m: Message, p: Payload) => void;
   onEditLastOwn?: () => void;
+  onPending?: (item: PendingMessage) => void;
+  onPendingResolve?: (tempId: string, m: Message, p: Payload) => void;
+  onPendingFail?: (tempId: string, error: string, retry: () => void) => void;
   disabledReason?: string;
   sent: (m: Message, p: Payload) => void;
   children: ReactNode;
@@ -118,13 +212,18 @@ export function Composer({
   const [options, set] = useState<Options>(),
     [panel, show] = useState(false),
     [busy, progress] = useState(''),
+    [uploadPct, setUploadPct] = useState<number | null>(null),
+    [originalImage, setOriginalImage] = useState(false),
     [text, edit] = useState(() => getDraft(key)),
     [draftFiles, setDraftFiles] = useState<File[]>([]),
     [draftPreviews, setDraftPreviews] = useState<string[]>([]),
     [error, fail] = useState(''),
     [attempt, retry] = useState(0),
     [dragging, setDragging] = useState(false),
-    [emojiTab, setEmojiTab] = useState<(typeof EMOJI_GROUPS)[number]['id']>('common');
+    [emojiTab, setEmojiTab] = useState<'recent' | (typeof EMOJI_GROUPS)[number]['id']>('common'),
+    [emojiQuery, setEmojiQuery] = useState(''),
+    [recentEmojis, setRecentEmojis] = useState<string[]>(() => getRecentEmojis());
+  const uploadAbortRef = useRef<AbortController | null>(null);
 
   // @提及自动补全状态
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
@@ -417,11 +516,17 @@ export function Composer({
     }
 
     progress('上传语音中…');
+    setUploadPct(0);
     fail('');
+    const controller = new AbortController();
+    uploadAbortRef.current = controller;
     try {
       const { global, pref, single, burn } = options;
       resolveRetention(global, pref, single);
-      const basePayload = await uploadVoice(blob, duration, waveform);
+      const basePayload = await uploadVoice(blob, duration, waveform, {
+        onProgress: setUploadPct,
+        signal: controller.signal,
+      });
       const payload: Payload = replyTo ? { ...basePayload, replyTo } : basePayload;
       if (!live.current) return;
       const m: Message = room.group
@@ -448,6 +553,8 @@ export function Composer({
     } catch (e) {
       fail(explain(e));
     } finally {
+      uploadAbortRef.current = null;
+      setUploadPct(null);
       progress('');
     }
   }
@@ -554,7 +661,70 @@ export function Composer({
     }
 
     if (!options || busy || (draftFiles.length === 0 && !trimmed)) return;
+    const { global, pref, single, burn } = options;
+    resolveRetention(global, pref, single);
+
+    // 纯文本普通消息走乐观上屏（立刻展示发送中气泡，失败可在气泡旁一键重试）
+    if (draftFiles.length === 0 && burn.mode === 'off' && onPending && onPendingResolve && onPendingFail) {
+      const payload: Payload = {
+        type: 'text',
+        text: trimmed,
+        ...(replyTo ? { replyTo } : {}),
+        ...(mentions ? { mentions } : {}),
+      };
+      const snapReplyId = replyTo?.id ?? null;
+      const tempId = 'pending-' + crypto.randomUUID();
+      fail('');
+      onCancelReply?.();
+      set({ global, pref, burn: { mode: 'off' } });
+      mentionedIds.current.clear();
+      setMentionQuery(null);
+      edit('');
+      setDraft(key, '');
+      if (input.current) input.current.style.height = 'auto';
+
+      const dispatch = async () => {
+        onPending({
+          tempId,
+          payload,
+          createdAt: new Date().toISOString(),
+          status: 'sending',
+          cancel: () => onPendingResolve(tempId, undefined as unknown as Message, payload),
+        });
+        try {
+          const m: Message = room.group
+            ? {
+                ...(await chat.groups.sendGroupMessage({
+                  groupId: room.id,
+                  senderDeviceId: chat.deviceId,
+                  payload,
+                  retention: single,
+                  burn,
+                  replyToId: snapReplyId,
+                })),
+                ciphertext: null,
+              }
+            : {
+                ...(await chat.send(room.id, payload, single, burn, snapReplyId)),
+                direction: 'out',
+                envelope: null,
+              };
+          if (!live.current) return;
+          onPendingResolve(tempId, m, payload);
+        } catch (e) {
+          if (!live.current) return;
+          onPendingFail(tempId, explain(e), () => void dispatch());
+        }
+      };
+      void dispatch();
+      input.current?.focus();
+      return;
+    }
+
     const totalSize = draftFiles.reduce((acc, f) => acc + f.size, 0);
+    const controller = new AbortController();
+    uploadAbortRef.current = controller;
+    if (draftFiles.length > 0) setUploadPct(0);
     progress(
       draftFiles.length > 0
         ? `加密上传中… (${draftFiles.length} 个 · ${formatFileSize(totalSize)})`
@@ -562,11 +732,13 @@ export function Composer({
     );
     fail('');
     try {
-      const { global, pref, single, burn } = options;
-      resolveRetention(global, pref, single);
       const basePayload: Payload =
         draftFiles.length > 0
-          ? await uploadFiles(draftFiles, trimmed || undefined)
+          ? await uploadFiles(draftFiles, trimmed || undefined, {
+              originalImage,
+              onProgress: setUploadPct,
+              signal: controller.signal,
+            })
           : { type: 'text', text: trimmed };
       const payload: Payload = {
         ...basePayload,
@@ -604,6 +776,8 @@ export function Composer({
     } catch (e) {
       fail(explain(e));
     } finally {
+      uploadAbortRef.current = null;
+      setUploadPct(null);
       progress('');
       if (live.current) input.current?.focus();
     }
@@ -628,6 +802,22 @@ export function Composer({
     }
   }
 
+  function wrapSelection(prefix: string, suffix = prefix) {
+    const field = input.current;
+    if (!field) return;
+    const start = field.selectionStart ?? text.length;
+    const end = field.selectionEnd ?? text.length;
+    const selected = text.slice(start, end);
+    const wrapped = `${prefix}${selected}${suffix}`;
+    field.setRangeText(wrapped, start, end, 'select');
+    if (!selected) {
+      field.setSelectionRange(start + prefix.length, start + prefix.length);
+    } else {
+      field.setSelectionRange(start + prefix.length, start + prefix.length + selected.length);
+    }
+    updateDraft(field);
+  }
+
   const inserted = useRef(false);
   const disabled = !!busy || !options || !!disabledReason;
   const canSend = editing
@@ -637,7 +827,16 @@ export function Composer({
   const effectiveRetention = options ? (options.single ?? options.pref ?? options.global) : undefined;
   const hasSpecialPolicy =
     options && (options.burn.mode !== 'off' || effectiveRetention?.mode !== 'forever');
-  const activeEmojiGroup = EMOJI_GROUPS.find((g) => g.id === emojiTab) ?? EMOJI_GROUPS[0];
+  const allDraftImages = draftFiles.length > 0 && draftFiles.every(isRasterImage);
+  const visibleEmojis = useMemo(() => {
+    const q = emojiQuery.trim().toLowerCase();
+    if (q) {
+      const all = EMOJI_GROUPS.flatMap((g) => [...g.items]);
+      return all.filter((e) => (EMOJI_KEYWORDS[e] ?? '').toLowerCase().includes(q));
+    }
+    if (emojiTab === 'recent') return recentEmojis;
+    return [...(EMOJI_GROUPS.find((g) => g.id === emojiTab) ?? EMOJI_GROUPS[0]).items];
+  }, [emojiQuery, emojiTab, recentEmojis]);
 
   return (
     <div
@@ -747,10 +946,30 @@ export function Composer({
               {busy && (
                 <span
                   role="status"
-                  className="inline-flex items-center gap-1.5 rounded-full bg-card/90 px-3 py-1 text-xs font-medium text-primary shadow-xs backdrop-blur-sm"
+                  className="inline-flex items-center gap-2 rounded-full bg-card/95 px-3 py-1 text-xs font-medium text-primary shadow-xs backdrop-blur-sm"
                 >
                   <span className="size-2 animate-pulse rounded-full bg-primary" />
-                  {busy}
+                  <span>{busy}</span>
+                  {uploadPct !== null && (
+                    <>
+                      <span className="h-1.5 w-16 overflow-hidden rounded-full bg-primary/18">
+                        <span
+                          className="block h-full rounded-full bg-primary transition-all duration-150"
+                          style={{ width: `${uploadPct}%` }}
+                        />
+                      </span>
+                      <span className="tabular-nums">{uploadPct}%</span>
+                      <button
+                        type="button"
+                        aria-label="取消上传"
+                        title="取消上传"
+                        onClick={() => uploadAbortRef.current?.abort()}
+                        className="rounded-full p-0.5 text-muted-foreground hover:bg-muted hover:text-destructive"
+                      >
+                        <X size={12} />
+                      </button>
+                    </>
+                  )}
                 </span>
               )}
               {error && (
@@ -856,9 +1075,20 @@ export function Composer({
                     <p className="truncate text-sm font-medium">
                       {draftFiles[0]!.name || '已选择附件'}
                     </p>
-                    <p className="text-xs text-muted-foreground">
-                      {formatFileSize(draftFiles[0]!.size)} · 可继续输入文字作为配文
-                    </p>
+                    <div className="mt-0.5 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                      <span>{formatFileSize(draftFiles[0]!.size)} · 可继续输入配文</span>
+                      {allDraftImages && (
+                        <label className="inline-flex cursor-pointer items-center gap-1 font-medium text-foreground/85">
+                          <input
+                            type="checkbox"
+                            checked={originalImage}
+                            onChange={(e) => setOriginalImage(e.target.checked)}
+                            className="size-3.5 accent-primary"
+                          />
+                          原图发送
+                        </label>
+                      )}
+                    </div>
                   </div>
                   <Button
                     type="button"
@@ -874,15 +1104,26 @@ export function Composer({
                 </div>
               ) : (
                 <div className="space-y-1.5">
-                  <div className="flex items-center justify-between text-xs text-muted-foreground">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
                     <span>多图相册 · 已选 {draftFiles.length} / 10 张图片</span>
-                    <button
-                      type="button"
-                      className="text-destructive hover:underline"
-                      onClick={() => setDraftFiles([])}
-                    >
-                      清空全部
-                    </button>
+                    <div className="flex items-center gap-3">
+                      <label className="inline-flex cursor-pointer items-center gap-1 font-medium text-foreground/85">
+                        <input
+                          type="checkbox"
+                          checked={originalImage}
+                          onChange={(e) => setOriginalImage(e.target.checked)}
+                          className="size-3.5 accent-primary"
+                        />
+                        原图发送
+                      </label>
+                      <button
+                        type="button"
+                        className="text-destructive hover:underline"
+                        onClick={() => setDraftFiles([])}
+                      >
+                        清空全部
+                      </button>
+                    </div>
                   </div>
                   <div className="no-scrollbar flex gap-2 overflow-x-auto py-0.5">
                     {draftFiles.map((f, idx) => (
@@ -990,40 +1231,82 @@ export function Composer({
                         input.current?.focus();
                       }}
                     >
-                      <div className="flex border-b border-border/70 px-1.5 pt-1.5">
-                        {EMOJI_GROUPS.map((g) => (
-                          <button
-                            key={g.id}
-                            type="button"
-                            onClick={() => setEmojiTab(g.id)}
-                            className={cn(
-                              'flex-1 rounded-t-xl px-2 py-2 text-xs font-medium transition-colors',
-                              emojiTab === g.id
-                                ? 'border-b-2 border-primary text-primary'
-                                : 'text-muted-foreground hover:text-foreground',
-                            )}
-                          >
-                            {g.label}
-                          </button>
-                        ))}
+                      <div className="border-b border-border/70 px-2 pt-2 pb-1.5">
+                        <div className="flex items-center gap-1.5 rounded-xl bg-muted/80 px-2.5 text-muted-foreground">
+                          <Search size={13.5} />
+                          <input
+                            type="text"
+                            aria-label="搜索表情"
+                            placeholder="搜索表情（如：赞、笑、火）…"
+                            value={emojiQuery}
+                            onChange={(e) => setEmojiQuery(e.target.value)}
+                            className="h-7.5 min-w-0 flex-1 bg-transparent text-xs text-foreground outline-none placeholder:text-muted-foreground/75"
+                          />
+                          {emojiQuery && (
+                            <button
+                              type="button"
+                              aria-label="清除表情搜索"
+                              onClick={() => setEmojiQuery('')}
+                              className="rounded-full p-0.5 hover:bg-muted"
+                            >
+                              <X size={12} />
+                            </button>
+                          )}
+                        </div>
                       </div>
+                      {!emojiQuery.trim() && (
+                        <div className="flex border-b border-border/70 px-1.5 pt-1">
+                          {[
+                            ...(recentEmojis.length > 0
+                              ? [{ id: 'recent' as const, label: '最近' }]
+                              : []),
+                            ...EMOJI_GROUPS.map((g) => ({ id: g.id, label: g.label })),
+                          ].map((g) => (
+                            <button
+                              key={g.id}
+                              type="button"
+                              onClick={() => setEmojiTab(g.id)}
+                              className={cn(
+                                'flex-1 rounded-t-xl px-1.5 py-1.5 text-xs font-medium transition-colors',
+                                emojiTab === g.id
+                                  ? 'border-b-2 border-primary text-primary'
+                                  : 'text-muted-foreground hover:text-foreground',
+                              )}
+                            >
+                              {g.label}
+                            </button>
+                          ))}
+                        </div>
+                      )}
                       <div className="grid max-h-52 grid-cols-6 gap-0.5 overflow-y-auto p-2">
-                        {activeEmojiGroup.items.map((emoji) => (
-                          <Popover.Close
-                            key={emoji}
-                            className="grid h-10 place-items-center rounded-xl text-xl transition-transform hover:scale-110 hover:bg-muted"
-                            disabled={!!busy}
-                            onClick={() => {
-                              const field = input.current;
-                              if (!field) return;
-                              field.setRangeText(emoji, field.selectionStart, field.selectionEnd, 'end');
-                              updateDraft(field);
-                              inserted.current = true;
-                            }}
-                          >
-                            {emoji}
-                          </Popover.Close>
-                        ))}
+                        {visibleEmojis.length === 0 ? (
+                          <p className="col-span-6 py-6 text-center text-xs text-muted-foreground">
+                            没有匹配的表情
+                          </p>
+                        ) : (
+                          visibleEmojis.map((emoji) => (
+                            <Popover.Close
+                              key={emoji}
+                              className="grid h-10 place-items-center rounded-xl text-xl transition-transform hover:scale-110 hover:bg-muted"
+                              disabled={!!busy}
+                              onClick={() => {
+                                const field = input.current;
+                                if (!field) return;
+                                field.setRangeText(
+                                  emoji,
+                                  field.selectionStart,
+                                  field.selectionEnd,
+                                  'end',
+                                );
+                                updateDraft(field);
+                                setRecentEmojis(recordRecentEmoji(emoji));
+                                inserted.current = true;
+                              }}
+                            >
+                              {emoji}
+                            </Popover.Close>
+                          ))
+                        )}
                       </div>
                     </Popover.Content>
                   </Popover.Portal>
@@ -1063,9 +1346,58 @@ export function Composer({
                     if (files.length > 0) {
                       e.preventDefault();
                       attachFiles(files);
+                      return;
+                    }
+                    // 选中文字时粘贴链接自动转为 Markdown 链接 [文本](url)
+                    const field = input.current;
+                    const pastedText = e.clipboardData.getData('text/plain').trim();
+                    if (
+                      field &&
+                      field.selectionStart !== field.selectionEnd &&
+                      /^https?:\/\/\S+$/i.test(pastedText)
+                    ) {
+                      e.preventDefault();
+                      const selected = text.slice(field.selectionStart, field.selectionEnd);
+                      field.setRangeText(
+                        `[${selected}](${pastedText})`,
+                        field.selectionStart,
+                        field.selectionEnd,
+                        'end',
+                      );
+                      updateDraft(field);
                     }
                   }}
                   onKeyDown={(e) => {
+                    // Markdown 格式快捷键（Ctrl/Cmd + B / I / E / Shift+X / Shift+P）
+                    if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+                      const k = e.key.toLowerCase();
+                      if (k === 'b' && !e.shiftKey) {
+                        e.preventDefault();
+                        wrapSelection('**');
+                        return;
+                      }
+                      if (k === 'i' && !e.shiftKey) {
+                        e.preventDefault();
+                        wrapSelection('*');
+                        return;
+                      }
+                      if (k === 'e' && !e.shiftKey) {
+                        e.preventDefault();
+                        wrapSelection('`');
+                        return;
+                      }
+                      if (k === 'x' && e.shiftKey) {
+                        e.preventDefault();
+                        wrapSelection('~~');
+                        return;
+                      }
+                      if (k === 'p' && e.shiftKey) {
+                        e.preventDefault();
+                        wrapSelection('||');
+                        return;
+                      }
+                    }
+
                     // @提及菜单键盘导航
                     if (mentionCandidates.length > 0) {
                       if (e.key === 'ArrowDown') {

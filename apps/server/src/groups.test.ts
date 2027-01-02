@@ -431,7 +431,27 @@ describe('群聊服务端', () => {
         ),
       ).toBe(true);
       expect(eventsB.some((e) => e.type === 'pin.updated')).toBe(true);
+      expect(eventsB.some((e) => e.type === 'group.event')).toBe(true);
     });
+
+    // 群已读成员名单、回应详情与群动态时间线
+    await call(b, 'POST', url + '/read', 200, { messageIds: [msgId] });
+    const readersRes = await call(a, 'GET', msgUrl + '/readers', 200);
+    expect(readersRes).toMatchObject({
+      readers: [{ userId: b.id, username: 'bob', readAt: expect.any(String) }],
+    });
+
+    await call(b, 'POST', msgUrl + '/reactions', 200, { emoji: '👍' });
+    const reactDetailRes = await call(a, 'GET', msgUrl + '/reactions', 200);
+    expect(reactDetailRes).toMatchObject({
+      reactions: [{ emoji: '👍', users: [{ userId: b.id, username: 'bob' }] }],
+    });
+
+    const timelineRes = await call(a, 'GET', url + '/events', 200);
+    const eventTypes = (timelineRes.events as Array<{ eventType: string }>).map((e) => e.eventType);
+    expect(eventTypes).toEqual(
+      expect.arrayContaining(['group_created', 'message_pinned', 'message_unpinned']),
+    );
 
     wsA.close();
     wsB.close();

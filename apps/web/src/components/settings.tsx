@@ -34,10 +34,12 @@ import {
 import { useTheme, type ThemeMode } from '@/lib/theme';
 import {
   ACCENT_PRESETS,
+  FONT_SIZE_PRESETS,
   WALLPAPER_PRESETS,
   prepareWallpaperDataUrl,
   useAppearance,
   type AccentId,
+  type FontSizeId,
 } from '@/lib/chat-prefs';
 import { cn } from '@/lib/utils';
 import { Input } from './ui/input';
@@ -108,6 +110,10 @@ export function UserProfilePage({
   const [displayName, setDisplayName] = useState(user.displayName ?? '');
   const [bio, setBio] = useState(user.bio ?? '');
   const [profileBusy, setProfileBusy] = useState(false);
+  const [curPwd, setCurPwd] = useState('');
+  const [newPwd, setNewPwd] = useState('');
+  const [confirmPwd, setConfirmPwd] = useState('');
+  const [pwdBusy, setPwdBusy] = useState(false);
 
   useEffect(() => {
     setDisplayName(user.displayName ?? '');
@@ -194,6 +200,32 @@ export function UserProfilePage({
       setError(explain(err));
     } finally {
       setProfileBusy(false);
+    }
+  }
+
+  async function changePassword(e: React.FormEvent) {
+    e.preventDefault();
+    if (pwdBusy) return;
+    if (newPwd.length < 10) {
+      setError('新密码长度至少 10 位');
+      return;
+    }
+    if (newPwd !== confirmPwd) {
+      setError('两次输入的新密码不一致');
+      return;
+    }
+    setPwdBusy(true);
+    setError('');
+    try {
+      await api.changeMyPassword({ currentPassword: curPwd, newPassword: newPwd });
+      setCurPwd('');
+      setNewPwd('');
+      setConfirmPwd('');
+      setNotice('密码已更新，其他设备登录会话已自动失效');
+    } catch (err) {
+      setError(explain(err));
+    } finally {
+      setPwdBusy(false);
     }
   }
 
@@ -320,7 +352,7 @@ export function UserProfilePage({
                 <div className="relative">
                   <EntityAvatar
                     seed={user.id}
-                    name={user.username}
+                    name={userDisplayName(user)}
                     avatarId={user.avatarId}
                     size="xl"
                   />
@@ -339,7 +371,7 @@ export function UserProfilePage({
                 </div>
                 <div className="min-w-0 flex-1 space-y-2">
                   <div>
-                    <h3 className="text-base font-semibold">{user.username}</h3>
+                    <h3 className="text-base font-semibold">{userDisplayName(user)}</h3>
                     <p className="mt-0.5 text-xs text-muted-foreground">
                       头像会在聊天消息、会话列表与群成员中展示（自动裁剪为正方形）。
                     </p>
@@ -492,6 +524,70 @@ export function UserProfilePage({
                 </select>
               </div>
 
+              {/* 修改密码 */}
+              <form onSubmit={(e) => void changePassword(e)} className="grid gap-4 py-6">
+                <div>
+                  <h3 className="text-sm font-medium">修改登录密码</h3>
+                  <p className="mt-0.5 text-xs text-muted-foreground">
+                    修改密码后，当前设备保持登录，该账号在其他设备的会话将自动失效。
+                  </p>
+                </div>
+                <div className="grid gap-3 sm:grid-cols-3">
+                  <div className="space-y-1">
+                    <Label htmlFor="pwd-current" className="text-xs font-medium text-muted-foreground">
+                      当前密码
+                    </Label>
+                    <Input
+                      id="pwd-current"
+                      type="password"
+                      autoComplete="current-password"
+                      disabled={pwdBusy}
+                      value={curPwd}
+                      onChange={(e) => setCurPwd(e.target.value)}
+                      placeholder="输入当前密码"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <Label htmlFor="pwd-new" className="text-xs font-medium text-muted-foreground">
+                      新密码（至少 10 位）
+                    </Label>
+                    <Input
+                      id="pwd-new"
+                      type="password"
+                      autoComplete="new-password"
+                      disabled={pwdBusy}
+                      value={newPwd}
+                      onChange={(e) => setNewPwd(e.target.value)}
+                      placeholder="输入新密码"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <Label htmlFor="pwd-confirm" className="text-xs font-medium text-muted-foreground">
+                      确认新密码
+                    </Label>
+                    <Input
+                      id="pwd-confirm"
+                      type="password"
+                      autoComplete="new-password"
+                      disabled={pwdBusy}
+                      value={confirmPwd}
+                      onChange={(e) => setConfirmPwd(e.target.value)}
+                      placeholder="再次输入新密码"
+                    />
+                  </div>
+                </div>
+                <div className="flex justify-end">
+                  <Button
+                    type="submit"
+                    variant="outline"
+                    disabled={pwdBusy || !curPwd || !newPwd || !confirmPwd}
+                    className="h-9 min-h-0 rounded-xl px-4 text-xs"
+                  >
+                    {pwdBusy ? '更新中…' : '更新密码'}
+                  </Button>
+                </div>
+              </form>
+
               {/* 退出登录 */}
               <div className="flex flex-wrap items-center justify-between gap-4 pt-6">
                 <div>
@@ -586,6 +682,37 @@ export function UserProfilePage({
                           style={{ backgroundColor: item.swatch }}
                         />
                         {item.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* 聊天字体大小 */}
+              <div className="grid gap-3 py-6 sm:grid-cols-[1fr_auto] sm:items-center">
+                <div>
+                  <h3 className="text-sm font-medium">消息字体大小</h3>
+                  <p className="mt-0.5 text-xs text-muted-foreground">
+                    调整聊天气泡内的文字阅读字号。
+                  </p>
+                </div>
+                <div className="inline-grid grid-cols-3 gap-1 rounded-xl bg-muted/85 p-1">
+                  {(Object.keys(FONT_SIZE_PRESETS) as FontSizeId[]).map((sizeKey) => {
+                    const active = prefs.fontSize === sizeKey;
+                    return (
+                      <button
+                        key={sizeKey}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => updateAppearance({ fontSize: sizeKey })}
+                        className={cn(
+                          'inline-flex h-8.5 items-center justify-center rounded-[8px] px-3.5 text-xs font-medium transition-all',
+                          active
+                            ? 'bg-background text-foreground shadow-xs'
+                            : 'text-muted-foreground hover:text-foreground',
+                        )}
+                      >
+                        {FONT_SIZE_PRESETS[sizeKey].label}
                       </button>
                     );
                   })}

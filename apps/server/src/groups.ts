@@ -17,8 +17,13 @@ import {
   type GroupMemberInfo,
   type GroupMessageEditItem,
   type GroupMessageMeta,
+  type GroupSystemEvent,
+  type GroupSystemEventType,
   type MessageReactionSummary,
+  type MessageReaderInfo,
   type PinnedMessageInfo,
+  type ReactionDetailItem,
+  type ReactionDetailUser,
   type WsEventData,
 } from '@seplex/shared';
 import type { Db, GroupMessageRow } from './db.js';
@@ -126,7 +131,28 @@ export function registerGroups<User extends { id: string; role: 'admin' | 'user'
     });
     return { group };
   }
-  function addMembers(id: string, owner: string, requested: string[], time: string) {
+  function recordEvent(
+    groupId: string,
+    actorId: string,
+    eventType: GroupSystemEventType,
+    detailObj: Record<string, unknown>,
+    time = iso(nowMs()),
+  ): GroupSystemEvent {
+    const ev: GroupSystemEvent = {
+      id: randomUUID(),
+      groupId,
+      actorId,
+      eventType,
+      detail: detailObj,
+      createdAt: time,
+    };
+    db.prepare(
+      'INSERT INTO group_events(id,group_id,actor_id,event_type,detail_json,created_at) VALUES (?,?,?,?,?,?)',
+    ).run(ev.id, ev.groupId, ev.actorId, ev.eventType, JSON.stringify(ev.detail), ev.createdAt);
+    notify(members(groupId), 'group.event', ev);
+    return ev;
+  }
+  function addMembers(id: string, owner: string, requested: string[], time: string): string[] {
     const existing = new Set(members(id));
     const additions = [...new Set(requested)].filter((uid) => !existing.has(uid));
     if (existing.size + additions.length > config.maxGroupMembers)
@@ -139,6 +165,7 @@ export function registerGroups<User extends { id: string; role: 'admin' | 'user'
       if (!exists.get(uid)) throw invalid('群成员用户不存在');
       insert.run(id, uid, uid === owner ? 'owner' : 'member', time);
     }
+    return additions;
   }
   app.post(root, async (req, reply) => {
     const actor = requireUser(req);
@@ -159,6 +186,7 @@ export function registerGroups<User extends { id: string; role: 'admin' | 'user'
       ).run(id, name, owner, autoClearDays, time, time);
       addMembers(id, owner, [owner, ...memberIds], time);
     })();
+    recordEvent(id, owner, 'group_created', { name }, time);
     reply.code(201);
     return updated(id);
   });
@@ -228,6 +256,7 @@ export function registerGroups<User extends { id: string; role: 'admin' | 'user'
       req.params.id,
     );
     ctx.unlinkAvatar(oldAvatar ?? null);
+    recordEvent(req.params.id, user.id, 'group_avatar_updated', { removed: false });
     return updated(req.params.id);
   });
   app.delete<GroupRoute>(groupPath + '/avatar', async (req) => {
@@ -249,6 +278,7 @@ export function registerGroups<User extends { id: string; role: 'admin' | 'user'
       req.params.id,
     );
     ctx.unlinkAvatar(oldAvatar ?? null);
+    recordEvent(req.params.id, user.id, 'group_avatar_updated', { removed: true });
     return updated(req.params.id);
   });
   app.get<GroupRoute>(groupPath, async (req) => {
@@ -256,11 +286,14 @@ export function registerGroups<User extends { id: string; role: 'admin' | 'user'
     return { group: detail(req.params.id) };
   });
   app.patch<GroupRoute>(groupPath, async (req) => {
-    member(req, true);
+    const actor = member(req, true);
     const { name, description, autoClearDays, applyToExisting } = parseBody(
       updateGroupRequestSchema,
       req.body,
     );
+    const prevName = db.prepare('SELECT name FROM groups WHERE id=?').pluck().get(req.params.id) as
+      | string
+      | undefined;
     const time = iso(nowMs());
     db.transaction(() => {
       if (name !== undefined) {
@@ -304,6 +337,9 @@ export function registerGroups<User extends { id: string; role: 'admin' | 'user'
         }
       }
     })();
+    if (name !== undefined && name !== prevName) {
+      recordEvent(req.params.id, actor.id, 'group_renamed', { name }, time);
+    }
     if (applyToExisting && autoClearDays !== null && autoClearDays !== undefined) {
       sweepExpired();
     }
@@ -314,10 +350,14 @@ export function registerGroups<User extends { id: string; role: 'admin' | 'user'
     const { userIds } = parseBody(addGroupMembersRequestSchema, req.body);
     const { id } = req.params;
     const time = iso(nowMs());
+    let added: string[] = [];
     db.transaction(() => {
-      addMembers(id, owner.id, userIds, time);
+      added = addMembers(id, owner.id, userIds, time);
       db.prepare('UPDATE groups SET updated_at=? WHERE id=?').run(time, id);
     })();
+    if (added.length > 0) {
+      recordEvent(id, owner.id, 'members_added', { userIds: added }, time);
+    }
     return updated(id);
   });
   const removeFiles = db
@@ -406,6 +446,12 @@ export function registerGroups<User extends { id: string; role: 'admin' | 'user'
         hub.sendToUser(userId, 'group.deleted', { groupId: id, id });
         return reply.code(204).send();
       }
+      recordEvent(
+        id,
+        user.id,
+        user.id === userId ? 'member_left' : 'member_removed',
+        { targetUserId: userId },
+      );
       return updated(id, userId);
     },
   );
@@ -853,6 +899,7 @@ export function registerGroups<User extends { id: string; role: 'admin' | 'user'
       pinnedBy: user.id,
       pinnedAt,
     });
+    recordEvent(groupId, user.id, 'message_pinned', { messageId }, pinnedAt);
     return { pins: listGroupPins(groupId) };
   });
 
@@ -860,7 +907,9 @@ export function registerGroups<User extends { id: string; role: 'admin' | 'user'
     const user = member(req);
     const { id: groupId, messageId } = req.params;
     const rk = 'group:' + groupId;
-    db.prepare('DELETE FROM pinned_messages WHERE room_key=? AND message_id=?').run(rk, messageId);
+    const removedPin = db
+      .prepare('DELETE FROM pinned_messages WHERE room_key=? AND message_id=?')
+      .run(rk, messageId);
     notify(members(groupId), 'pin.updated', {
       roomKey: rk,
       messageId,
@@ -868,7 +917,87 @@ export function registerGroups<User extends { id: string; role: 'admin' | 'user'
       pinnedBy: user.id,
       pinnedAt: null,
     });
+    if (removedPin.changes > 0) {
+      recordEvent(groupId, user.id, 'message_unpinned', { messageId });
+    }
     return { pins: listGroupPins(groupId) };
+  });
+
+  app.get<GroupRoute>(groupPath + '/events', async (req) => {
+    member(req);
+    const rows = db
+      .prepare(
+        `SELECT id, group_id AS groupId, actor_id AS actorId, event_type AS eventType, detail_json AS detailJson, created_at AS createdAt
+         FROM group_events WHERE group_id=? ORDER BY created_at DESC LIMIT 100`,
+      )
+      .all(req.params.id) as Array<{
+      id: string;
+      groupId: string;
+      actorId: string;
+      eventType: GroupSystemEventType;
+      detailJson: string;
+      createdAt: string;
+    }>;
+    const events: GroupSystemEvent[] = rows.reverse().map((r) => {
+      let detailObj: Record<string, unknown> = {};
+      try {
+        detailObj = JSON.parse(r.detailJson) as Record<string, unknown>;
+      } catch {
+        detailObj = {};
+      }
+      return {
+        id: r.id,
+        groupId: r.groupId,
+        actorId: r.actorId,
+        eventType: r.eventType,
+        detail: detailObj,
+        createdAt: r.createdAt,
+      };
+    });
+    return { events };
+  });
+
+  app.get<MessageRoute>(item + '/readers', async (req) => {
+    member(req);
+    const m = read.get(req.params.id, req.params.messageId) as GroupMessageRow | undefined;
+    if (!m) throw missing();
+    const readers = db
+      .prepare(
+        `SELECT u.id AS userId, u.username, u.display_name AS displayName, u.avatar_id AS avatarId, r.read_at AS readAt
+         FROM group_message_reads r JOIN users u ON u.id = r.user_id
+         WHERE r.message_id = ? ORDER BY r.read_at ASC`,
+      )
+      .all(m.id) as MessageReaderInfo[];
+    return { readers };
+  });
+
+  app.get<MessageRoute>(item + '/reactions', async (req) => {
+    member(req);
+    const m = read.get(req.params.id, req.params.messageId) as GroupMessageRow | undefined;
+    if (!m) throw missing();
+    const rows = db
+      .prepare(
+        `SELECT r.emoji, u.id AS userId, u.username, u.display_name AS displayName, u.avatar_id AS avatarId
+         FROM group_message_reactions r JOIN users u ON u.id = r.user_id
+         WHERE r.message_id = ? ORDER BY r.created_at ASC`,
+      )
+      .all(m.id) as Array<{ emoji: string } & ReactionDetailUser>;
+    const byEmoji = new Map<string, ReactionDetailUser[]>();
+    for (const r of rows) {
+      const list = byEmoji.get(r.emoji) ?? [];
+      list.push({
+        userId: r.userId,
+        username: r.username,
+        displayName: r.displayName ?? null,
+        avatarId: r.avatarId ?? null,
+      });
+      byEmoji.set(r.emoji, list);
+    }
+    const reactions: ReactionDetailItem[] = [...byEmoji.entries()].map(([emoji, users]) => ({
+      emoji,
+      users,
+    }));
+    return { reactions };
   });
 
   // 清扫只读取计时信息，避免将大批群密文加载到内存。

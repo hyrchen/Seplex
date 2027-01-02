@@ -6,7 +6,7 @@ import type {
 } from '@seplex/shared';
 import type { openMessaging, Payload } from '@/core/messaging';
 import { burnState } from '@/core/policy';
-import type { ApiClient, WsEvent } from '@/core/api';
+import type { ApiClient, WsConnectionStatus, WsEvent } from '@/core/api';
 
 export type Chat = Awaited<ReturnType<typeof openMessaging>>;
 export type Person = Awaited<ReturnType<ApiClient['users']>>['users'][number];
@@ -28,6 +28,15 @@ export type Room = {
 export type Message = GroupMessageListItem | MessageListItem;
 export type Signal =
   WsEvent | { type: 'remove'; id: string } | { type: 'refresh' } | { type: 'keys'; id: string };
+export type PendingMessage = {
+  tempId: string;
+  payload: Payload;
+  createdAt: string;
+  status: 'sending' | 'failed';
+  error?: string;
+  retry?: () => void;
+  cancel: () => void;
+};
 export type Hub = {
   chat: Chat;
   listeners: Set<(event: Signal) => void>;
@@ -37,6 +46,7 @@ export type Hub = {
   sendGroupTyping: (groupId: string) => void;
   onlineIds: ReadonlySet<string>;
   typingMap: ReadonlyMap<string, ReadonlySet<string>>;
+  connectionStatus: WsConnectionStatus;
 };
 export const roomKey = (room: Pick<Room, 'group' | 'id'>) =>
   room.group ? 'group:' + room.id : room.id;

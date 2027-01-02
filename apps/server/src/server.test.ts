@@ -1034,4 +1034,89 @@ describe('WebSocket、权限、日志脱敏与持久化', () => {
 
     wsBob.close();
   });
+
+  it('多端同账号私聊自同步信封、修改密码失效旧会话、管理员重置密码与回应详情', async () => {
+    const s = await tracked();
+    const { client: admin } = await setupAdmin(s);
+    const { client: alice, userId: aliceId } = await makeUser(s, admin, ALICE);
+    const { client: bob, userId: bobId } = await makeUser(s, admin, BOB);
+    const devA1 = await addDevice(alice, 'dev-a1', 11);
+    const devA2 = await addDevice(alice, 'dev-a2', 12);
+    const devB = await addDevice(bob, 'dev-b', 22);
+
+    // 1. Alice 从 devA1 给 Bob 发私聊，同时给自己的 devA2 封装同步信封
+    const cipherB = randomKeyB64(31);
+    const cipherA2 = randomKeyB64(32);
+    const aliceDev1Client = createApiClient(s.baseUrl, alice.cookie, devA1);
+    const sent = await aliceDev1Client.request('POST', '/api/messages', {
+      toUserId: bobId,
+      senderDeviceId: devA1,
+      burn: { mode: 'off' },
+      retention: { mode: 'forever' },
+      envelopes: [
+        { recipientDeviceId: devB, olmType: 0, ciphertext: cipherB },
+        { recipientDeviceId: devA2, olmType: 0, ciphertext: cipherA2 },
+      ],
+    });
+    expect(sent.status).toBe(201);
+    const msgId = (sent.data as { message: { id: string } }).message.id;
+
+    // Alice 的第二台设备 devA2 拉取与 Bob 的历史时，能够拿到 direction='out' 且附带给 devA2 的信封
+    const aliceDev2Client = createApiClient(s.baseUrl, alice.cookie, devA2);
+    const histA2 = await aliceDev2Client.request('GET', `/api/conversations/${bobId}/messages`);
+    expect(histA2.status).toBe(200);
+    expect(histA2.data).toMatchObject({
+      messages: [{ id: msgId, direction: 'out', envelope: { olmType: 0, ciphertext: cipherA2 } }],
+    });
+
+    // 2. 私聊表情回应详情
+    expect((await bob.request('POST', `/api/messages/${msgId}/reactions`, { emoji: '🔥' })).status).toBe(200);
+    const reactDetails = await alice.request('GET', `/api/messages/${msgId}/reactions`);
+    expect(reactDetails.status).toBe(200);
+    expect(reactDetails.data).toMatchObject({
+      reactions: [{ emoji: '🔥', users: [{ userId: bobId, username: BOB.username }] }],
+    });
+
+    // 3. Alice 在另一会话登录，然后用原会话修改密码 -> 旧会话立即失效，新密码可登录
+    const aliceOtherSession = createApiClient(s.baseUrl);
+    expect((await aliceOtherSession.request('POST', '/api/auth/login', ALICE)).status).toBe(200);
+    expect(
+      (
+        await alice.request('POST', '/api/users/me/password', {
+          currentPassword: 'wrong-password-123',
+          newPassword: 'NewAlicePass123!',
+        })
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await alice.request('POST', '/api/users/me/password', {
+          currentPassword: ALICE.password,
+          newPassword: 'NewAlicePass123!',
+        })
+      ).status,
+    ).toBe(200);
+    expect((await alice.request('GET', '/api/auth/me')).status).toBe(200);
+    expect((await aliceOtherSession.request('GET', '/api/auth/me')).status).toBe(401);
+
+    // 4. 管理员重置 Bob 密码 -> Bob 旧会话失效，新密码可登录
+    expect(
+      (
+        await admin.request('POST', `/api/admin/users/${bobId}/reset-password`, {
+          newPassword: 'ResetBobPass123!',
+        })
+      ).status,
+    ).toBe(200);
+    expect((await bob.request('GET', '/api/auth/me')).status).toBe(401);
+    const bobRelogin = createApiClient(s.baseUrl);
+    expect(
+      (
+        await bobRelogin.request('POST', '/api/auth/login', {
+          username: BOB.username,
+          password: 'ResetBobPass123!',
+        })
+      ).status,
+    ).toBe(200);
+    expect(aliceId).toBeTruthy();
+  });
 });

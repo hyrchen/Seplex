@@ -164,12 +164,39 @@ function Spoiler({ children, inverse }: { children: ReactNode; inverse: boolean 
   );
 }
 
+function highlightPlain(text: string, query: string, keyPrefix: string): ReactNode {
+  const q = query.trim();
+  if (!q || !text) return text;
+  const escaped = q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re = new RegExp(`(${escaped})`, 'gi');
+  const parts = text.split(re);
+  if (parts.length <= 1) return text;
+  return parts.map((part, idx) =>
+    idx % 2 === 1 ? (
+      <mark
+        key={`${keyPrefix}-m-${idx}`}
+        className="rounded bg-amber-300/85 px-0.5 text-foreground dark:bg-amber-400/50 dark:text-white"
+      >
+        {part}
+      </mark>
+    ) : (
+      part
+    ),
+  );
+}
+
 // 行内 token：行内代码 | Markdown 链接 | ||剧透|| | **加粗** | __加粗__ | ~~删除线~~ | *斜体* | 裸 URL | @提及
 const INLINE_TOKEN_SOURCE =
   '(`[^`\\n]+`)|(\\[([^\\]\\n]+)\\]\\((https?:\\/\\/[^\\s)]+)\\))|(\\|\\|((?:(?!\\|\\|)[^\\n])+?)\\|\\|)|(\\*\\*((?:(?!\\*\\*)[^\\n])+?)\\*\\*)|(__((?:(?!__)[^\\n])+?)__)|(~~((?:(?!~~)[^\\n])+?)~~)|(\\*([^*\\n]+)\\*)|(https?:\\/\\/[^\\s<>()[\\]{}"\'`]+)|((?:^|[\\s([（【])(@[a-zA-Z0-9_\\u4e00-\\u9fa5.-]{1,32}))';
 
-function renderInline(text: string, inverse: boolean, keyPrefix: string, depth = 0): ReactNode[] {
-  if (depth > 4) return [text];
+function renderInline(
+  text: string,
+  inverse: boolean,
+  keyPrefix: string,
+  highlight = '',
+  depth = 0,
+): ReactNode[] {
+  if (depth > 4) return [highlightPlain(text, highlight, keyPrefix)];
   const out: ReactNode[] = [];
   let last = 0;
   let match: RegExpExecArray | null;
@@ -179,7 +206,7 @@ function renderInline(text: string, inverse: boolean, keyPrefix: string, depth =
 
   while ((match = token.exec(text)) !== null) {
     if (match.index > last) {
-      out.push(text.slice(last, match.index));
+      out.push(highlightPlain(text.slice(last, match.index), highlight, `${keyPrefix}-t-${idx}`));
     }
     const k = `${keyPrefix}-${idx++}`;
     const [
@@ -212,7 +239,7 @@ function renderInline(text: string, inverse: boolean, keyPrefix: string, depth =
             inverse ? 'bg-white/16 text-white' : 'bg-muted text-foreground',
           )}
         >
-          {code.slice(1, -1)}
+          {highlightPlain(code.slice(1, -1), highlight, k)}
         </code>,
       );
     } else if (linkLabel && linkHref && isSafeUrl(linkHref)) {
@@ -228,31 +255,31 @@ function renderInline(text: string, inverse: boolean, keyPrefix: string, depth =
               : 'text-primary underline decoration-primary/45 underline-offset-2 transition-colors hover:decoration-primary'
           }
         >
-          {linkLabel}
+          {highlightPlain(linkLabel, highlight, k)}
         </a>,
       );
     } else if (spoilerText) {
       out.push(
         <Spoiler key={k} inverse={inverse}>
-          {renderInline(spoilerText, inverse, k, depth + 1)}
+          {renderInline(spoilerText, inverse, k, highlight, depth + 1)}
         </Spoiler>,
       );
     } else if (boldStar || boldUnder) {
       out.push(
         <strong key={k} className="font-semibold">
-          {renderInline(boldStar ?? boldUnder ?? '', inverse, k, depth + 1)}
+          {renderInline(boldStar ?? boldUnder ?? '', inverse, k, highlight, depth + 1)}
         </strong>,
       );
     } else if (strike) {
       out.push(
         <del key={k} className="opacity-75">
-          {renderInline(strike, inverse, k, depth + 1)}
+          {renderInline(strike, inverse, k, highlight, depth + 1)}
         </del>,
       );
     } else if (italic) {
       out.push(
         <em key={k} className="italic">
-          {renderInline(italic, inverse, k, depth + 1)}
+          {renderInline(italic, inverse, k, highlight, depth + 1)}
         </em>,
       );
     } else if (bareUrl) {
@@ -271,13 +298,13 @@ function renderInline(text: string, inverse: boolean, keyPrefix: string, depth =
                   : 'text-primary underline decoration-primary/45 underline-offset-2 transition-colors hover:decoration-primary'
               }
             >
-              {clean}
+              {highlightPlain(clean, highlight, k)}
             </a>
             {trail}
           </span>,
         );
       } else {
-        out.push(full);
+        out.push(highlightPlain(full, highlight, k));
       }
     } else if (mentionFull && mentionTag) {
       const lead = mentionFull.slice(0, mentionFull.length - mentionTag.length);
@@ -288,22 +315,20 @@ function renderInline(text: string, inverse: boolean, keyPrefix: string, depth =
             data-mention
             className={cn(
               'rounded px-1 py-0.5 font-medium',
-              inverse
-                ? 'bg-white/18 text-white'
-                : 'bg-primary/12 text-primary',
+              inverse ? 'bg-white/18 text-white' : 'bg-primary/12 text-primary',
             )}
           >
-            {mentionTag}
+            {highlightPlain(mentionTag, highlight, k)}
           </span>
         </span>,
       );
     } else {
-      out.push(full);
+      out.push(highlightPlain(full, highlight, k));
     }
     last = match.index + full.length;
   }
 
-  if (last < text.length) out.push(text.slice(last));
+  if (last < text.length) out.push(highlightPlain(text.slice(last), highlight, `${keyPrefix}-end`));
   return out;
 }
 
@@ -377,10 +402,12 @@ export function Markdown({
   text,
   inverse = false,
   inlineTail,
+  highlight = '',
 }: {
   text: string;
   inverse?: boolean;
   inlineTail?: ReactNode;
+  highlight?: string;
 }) {
   const blocks = parseMarkdownBlocks(text);
   const attachTail = !!inlineTail && blocks.length === 1 && blocks[0]?.type === 'paragraph';
@@ -410,7 +437,7 @@ export function Markdown({
                   : 'text-[15px] font-semibold';
             return (
               <div key={key} className={cls}>
-                {renderInline(block.text, inverse, key)}
+                {renderInline(block.text, inverse, key, highlight)}
               </div>
             );
           }
@@ -426,7 +453,7 @@ export function Markdown({
                 )}
               >
                 {block.lines.map((line, li) => (
-                  <p key={li}>{renderInline(line, inverse, `${key}-q-${li}`)}</p>
+                  <p key={li}>{renderInline(line, inverse, `${key}-q-${li}`, highlight)}</p>
                 ))}
               </blockquote>
             );
@@ -460,7 +487,7 @@ export function Markdown({
                       </span>
                     )}
                     <span className={item.checked ? 'line-through opacity-75' : undefined}>
-                      {renderInline(item.text, inverse, `${key}-ul-${li}`)}
+                      {renderInline(item.text, inverse, `${key}-ul-${li}`, highlight)}
                     </span>
                   </li>
                 ))}
@@ -470,7 +497,7 @@ export function Markdown({
             return (
               <ol key={key} className="list-decimal space-y-0.5 pl-5">
                 {block.items.map((item, li) => (
-                  <li key={li}>{renderInline(item, inverse, `${key}-ol-${li}`)}</li>
+                  <li key={li}>{renderInline(item, inverse, `${key}-ol-${li}`, highlight)}</li>
                 ))}
               </ol>
             );
@@ -480,7 +507,7 @@ export function Markdown({
                 {block.lines.map((line, li) => (
                   <span key={li}>
                     {li > 0 && '\n'}
-                    {renderInline(line, inverse, `${key}-p-${li}`)}
+                    {renderInline(line, inverse, `${key}-p-${li}`, highlight)}
                   </span>
                 ))}
                 {attachTail && (

@@ -38,7 +38,13 @@ export type ImageItem = Extract<Payload, { type: 'image' }>['attachment'];
 export type FilePayload = Extract<Payload, { type: 'file' }>;
 export type VoicePayload = Extract<Payload, { type: 'voice' }>;
 
-async function uploadSingleImage(file: File): Promise<ImageItem> {
+export interface UploadOptions {
+  originalImage?: boolean;
+  onProgress?: (pct: number) => void;
+  signal?: AbortSignal;
+}
+
+async function uploadSingleImage(file: File, opts?: UploadOptions): Promise<ImageItem> {
   const img = await createImageBitmap(file).catch(() => {
     throw new Error('浏览器无法读取这张图片');
   });
@@ -55,13 +61,20 @@ async function uploadSingleImage(file: File): Promise<ImageItem> {
         canvas.toBlob((b) => (b ? ok(b) : fail(new Error('图片编码失败'))), mime, 0.82),
       );
     }
-    const main = await resize(1280),
+    const main = opts?.originalImage ? file : await resize(1280),
       small = await resize(320);
-    const ref = await uploadEncrypted(api, main, file.name),
+    const ref = await uploadEncrypted(api, main, file.name, {
+        onProgress: (p) => opts?.onProgress?.(Math.round(p * 0.85)),
+        signal: opts?.signal,
+      }),
       thumbnail = await uploadEncrypted(
         api,
         small,
         mime === 'image/png' ? 'thumb.png' : 'thumb.jpg',
+        {
+          onProgress: (p) => opts?.onProgress?.(85 + Math.round(p * 0.15)),
+          signal: opts?.signal,
+        },
       );
     return { ...ref, thumbnail };
   } finally {
@@ -73,22 +86,32 @@ export function isRasterImage(file: File): boolean {
   return file.type.startsWith('image/') && file.type !== 'image/svg+xml';
 }
 
-export async function upload(file: File, text?: string): Promise<MediaPayload> {
+export async function upload(
+  file: File,
+  text?: string,
+  opts?: UploadOptions,
+): Promise<MediaPayload> {
   const caption = text?.trim() || undefined;
   if (file.type.startsWith('video/'))
     return {
       type: 'video',
-      attachment: await uploadEncrypted(api, file, file.name),
+      attachment: await uploadEncrypted(api, file, file.name, {
+        onProgress: opts?.onProgress,
+        signal: opts?.signal,
+      }),
       ...(caption ? { text: caption } : {}),
     };
   if (isRasterImage(file)) {
     return {
       type: 'image',
-      attachment: await uploadSingleImage(file),
+      attachment: await uploadSingleImage(file, opts),
       ...(caption ? { text: caption } : {}),
     };
   }
-  const attachment = await uploadEncrypted(api, file, file.name || '未命名文件');
+  const attachment = await uploadEncrypted(api, file, file.name || '未命名文件', {
+    onProgress: opts?.onProgress,
+    signal: opts?.signal,
+  });
   return {
     type: 'file',
     attachment,
@@ -96,17 +119,31 @@ export async function upload(file: File, text?: string): Promise<MediaPayload> {
   };
 }
 
-export async function uploadFiles(files: File[], text?: string): Promise<MediaPayload> {
+export async function uploadFiles(
+  files: File[],
+  text?: string,
+  opts?: UploadOptions,
+): Promise<MediaPayload> {
   if (files.length === 0) throw new Error('未选择文件');
-  if (files.length === 1) return upload(files[0]!, text);
+  if (files.length === 1) return upload(files[0]!, text, opts);
   if (files.length > 10) throw new Error('一次最多发送 10 张相册图片');
   if (!files.every(isRasterImage)) {
     throw new Error('多文件合集仅支持同时发送多张图片（最多 10 张）');
   }
   const caption = text?.trim() || undefined;
   const attachments: ImageItem[] = [];
-  for (const f of files) {
-    attachments.push(await uploadSingleImage(f));
+  for (let i = 0; i < files.length; i++) {
+    const f = files[i]!;
+    attachments.push(
+      await uploadSingleImage(f, {
+        originalImage: opts?.originalImage,
+        signal: opts?.signal,
+        onProgress: (p) => {
+          const overall = Math.round(((i + p / 100) / files.length) * 100);
+          opts?.onProgress?.(overall);
+        },
+      }),
+    );
   }
   return {
     type: 'album',
@@ -119,9 +156,13 @@ export async function uploadVoice(
   blob: Blob,
   duration: number,
   waveform: number[],
+  opts?: UploadOptions,
 ): Promise<VoicePayload> {
   const ext = blob.type.includes('mp4') ? 'm4a' : blob.type.includes('ogg') ? 'ogg' : 'webm';
-  const attachment = await uploadEncrypted(api, blob, `voice.${ext}`);
+  const attachment = await uploadEncrypted(api, blob, `voice.${ext}`, {
+    onProgress: opts?.onProgress,
+    signal: opts?.signal,
+  });
   const normalized = waveform
     .slice(0, 64)
     .map((v) => Math.max(0, Math.min(1, v > 1 ? v / 100 : v)));
@@ -794,17 +835,26 @@ export function Content({
   concealed = false,
   inverse = false,
   inlineTail,
+  highlight = '',
 }: {
   payload: Payload;
   onReady?: () => void;
   concealed?: boolean;
   inverse?: boolean;
   inlineTail?: React.ReactNode;
+  highlight?: string;
 }) {
   const [lightboxIdx, setLightboxIdx] = useState<number | null>(null);
 
   if (payload.type === 'text') {
-    return <Markdown text={payload.text} inverse={inverse} inlineTail={inlineTail} />;
+    return (
+      <Markdown
+        text={payload.text}
+        inverse={inverse}
+        inlineTail={inlineTail}
+        highlight={highlight}
+      />
+    );
   }
 
   if (payload.type === 'file') {
@@ -813,7 +863,7 @@ export function Content({
         <FileCard file={payload} inverse={inverse} />
         {payload.text && (
           <div className="text-[15px] leading-[1.48]">
-            <Markdown text={payload.text} inverse={inverse} />
+            <Markdown text={payload.text} inverse={inverse} highlight={highlight} />
           </div>
         )}
       </div>
@@ -853,7 +903,7 @@ export function Content({
         </div>
         {payload.text && (
           <div className="w-full px-2 pt-0.5 text-[15px] leading-[1.48]">
-            <Markdown text={payload.text} inverse={inverse} />
+            <Markdown text={payload.text} inverse={inverse} highlight={highlight} />
           </div>
         )}
         {lightboxIdx !== null && (
@@ -891,7 +941,7 @@ export function Content({
       )}
       {payload.text && (
         <div className="w-full px-2 pt-0.5 text-[15px] leading-[1.48]">
-          <Markdown text={payload.text} inverse={inverse} />
+          <Markdown text={payload.text} inverse={inverse} highlight={highlight} />
         </div>
       )}
       {lightboxIdx !== null && (

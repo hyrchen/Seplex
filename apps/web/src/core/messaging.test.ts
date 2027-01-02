@@ -109,15 +109,23 @@ it('两台收件设备可准备、确认失败可重试，沿用账号时钟且�
     return { chat, db, reveal, removed };
   };
   const a = await setup(0, 'a1'),
+    a2 = await setup(0, 'a2'),
     b = await setup(1, 'b1'),
     c = await setup(1, 'b2');
   const payload = { type: 'text' as const, text: '不上传明文' };
   const normal = await a.chat.send('b', payload);
   expect(JSON.stringify(body!)).not.toContain(payload.text);
-  expect(body!.envelopes).toHaveLength(2);
-  for (const [i, target] of [b, c].entries()) {
+  // 两台收件设备 b1/b2 + 发送者自己的另一台设备 a2（多端同步）
+  expect(body!.envelopes).toHaveLength(3);
+  const envA2 = body!.envelopes.find((e) => e.recipientDeviceId === 'a2')!;
+  expect(await a2.chat.receive({ ...normal, direction: 'out', envelope: envA2 })).toEqual(payload);
+  for (const [id, target] of [
+    ['b1', b],
+    ['b2', c],
+  ] as const) {
+    const env = body!.envelopes.find((e) => e.recipientDeviceId === id)!;
     expect(
-      await target.chat.receive({ ...normal, direction: 'in', envelope: body!.envelopes[i]! }),
+      await target.chat.receive({ ...normal, direction: 'in', envelope: env }),
     ).toEqual(payload);
     expect(target.db.save).toHaveBeenCalledWith(
       expect.anything(),
@@ -149,5 +157,5 @@ it('两台收件设备可准备、确认失败可重试，沿用账号时钟且�
   });
   expect(b.removed).toHaveBeenCalledWith(item.id);
   expect(await b.chat.prepare(item)).toBeNull();
-  for (const client of [a, b, c]) await client.chat.dispose();
+  for (const client of [a, a2, b, c]) await client.chat.dispose();
 });

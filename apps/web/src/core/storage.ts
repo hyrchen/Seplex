@@ -74,6 +74,7 @@ export async function openStorage(userId: string) {
     },
     get: (key: string) => db.get('messages', key),
     list: (peerId: string) => db.getAllFromIndex('messages', 'peerId', peerId),
+    allMessages: () => db.getAll('messages'),
     deleteMessage: (key: string) => db.delete('messages', key),
     async clearPeer(peerId: string) {
       const tx = db.transaction('messages', 'readwrite');

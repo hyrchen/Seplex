@@ -253,6 +253,15 @@ const SCHEMA_SQL = `
     PRIMARY KEY (room_key, message_id)
   );
   CREATE INDEX IF NOT EXISTS idx_pinned_messages_room ON pinned_messages(room_key, pinned_at DESC);
+  CREATE TABLE IF NOT EXISTS group_events (
+    id TEXT PRIMARY KEY,
+    group_id TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+    actor_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    event_type TEXT NOT NULL,
+    detail_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_group_events_group ON group_events(group_id, created_at);
 `;
 
 export function openDatabase(dataDir: string): Db {

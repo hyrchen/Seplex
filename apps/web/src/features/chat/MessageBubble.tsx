@@ -44,6 +44,7 @@ type Props = {
   revision: number;
   highlighted?: boolean;
   searchMatch?: boolean;
+  highlightTerm?: string;
   selecting?: boolean;
   selected?: boolean;
   gone: (id: string, status?: 'destroyed' | 'recalled') => void;
@@ -54,6 +55,8 @@ type Props = {
   onReact: (emoji: string) => void;
   onJumpTo: (id: string) => void;
   onViewReplies: (payload?: Payload) => void;
+  onViewDetails?: () => void;
+  onOpenProfile?: (userId: string) => void;
   onToggleSelect: () => void;
 };
 
@@ -74,6 +77,7 @@ export const MessageBubble = memo(function MessageBubble({
   revision,
   highlighted = false,
   searchMatch = false,
+  highlightTerm = '',
   selecting = false,
   selected = false,
   gone,
@@ -84,6 +88,8 @@ export const MessageBubble = memo(function MessageBubble({
   onReact,
   onJumpTo,
   onViewReplies,
+  onViewDetails,
+  onOpenProfile,
   onToggleSelect,
 }: Props) {
   const { chat } = hub,
@@ -100,6 +106,9 @@ export const MessageBubble = memo(function MessageBubble({
     confirming = useRef(false),
     lastEdit = useRef(m.editCount),
     hold = useRef<ReturnType<typeof setTimeout>>(undefined);
+  // 移动端左滑气泡快速回复手势
+  const touchStart = useRef<{ x: number; y: number } | null>(null);
+  const [swipeX, setSwipeX] = useState(0);
   const end = group ? chat.groups.deadline(id) : chat.deadline(id);
   const limit = Math.min(deadline(m), end ?? Infinity);
 
@@ -276,14 +285,30 @@ export const MessageBubble = memo(function MessageBubble({
           <Timer size={11} />
         </span>
       )}
-      <span
-        title={`已有 ${m.readCount} 人查看`}
-        aria-label={`已查看 ${m.readCount} 人`}
-        className="inline-flex items-center gap-0.5"
-      >
-        <Eye size={12} strokeWidth={2} aria-hidden="true" />
-        <span>{m.readCount}</span>
-      </span>
+      {group && onViewDetails ? (
+        <button
+          type="button"
+          title={`已有 ${m.readCount} 人查看（点击查看已读名单）`}
+          aria-label={`已查看 ${m.readCount} 人`}
+          onClick={(e) => {
+            e.stopPropagation();
+            onViewDetails();
+          }}
+          className="inline-flex items-center gap-0.5 rounded px-0.5 transition-colors hover:bg-black/10 dark:hover:bg-white/10"
+        >
+          <Eye size={12} strokeWidth={2} aria-hidden="true" />
+          <span>{m.readCount}</span>
+        </button>
+      ) : (
+        <span
+          title={`已有 ${m.readCount} 人查看`}
+          aria-label={`已查看 ${m.readCount} 人`}
+          className="inline-flex items-center gap-0.5"
+        >
+          <Eye size={12} strokeWidth={2} aria-hidden="true" />
+          <span>{m.readCount}</span>
+        </span>
+      )}
       <time dateTime={m.createdAt} title={formatDateTime(m.createdAt)}>
         {shortTime(m.createdAt)}
       </time>
@@ -354,11 +379,21 @@ export const MessageBubble = memo(function MessageBubble({
           </span>
         )}
 
-        {/* 对方头像（私聊与群聊均展示，按 TG 风格贴底对齐） */}
+        {/* 对方头像（私聊与群聊均展示，按 TG 风格贴底对齐，点击弹出名片） */}
         {!mine && reserveAvatar && (
           <div className="w-8 shrink-0">
             {showAvatar && (
-              <EntityAvatar seed={m.senderId} name={name} avatarId={avatarId} size="xs" />
+              <button
+                type="button"
+                aria-label={`查看 ${name} 的资料`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenProfile?.(m.senderId);
+                }}
+                className="block rounded-full transition-transform hover:scale-105"
+              >
+                <EntityAvatar seed={m.senderId} name={name} avatarId={avatarId} size="xs" />
+              </button>
             )}
           </div>
         )}
@@ -389,14 +424,40 @@ export const MessageBubble = memo(function MessageBubble({
           </div>
         )}
 
-        {/* 气泡本体 + Telegram 曲线小角 */}
+        {/* 气泡本体 + Telegram 曲线小角（支持移动端左滑快捷回复） */}
         <div
+          style={swipeX < 0 ? { transform: `translateX(${swipeX}px)` } : undefined}
           className={cn(
-            'relative flow-root max-w-[82%] min-w-0 text-[15px] leading-[1.48] md:max-w-[min(80%,34rem)]',
+            'relative flow-root max-w-[82%] min-w-0 leading-[1.48] transition-transform duration-150 md:max-w-[min(80%,34rem)]',
             bubbleRadius,
             mine ? 'tg-bubble-out' : 'tg-bubble-in',
             isMedia ? 'p-1.5' : 'px-3.5 py-2',
           )}
+          onTouchStart={(e) => {
+            if (selecting || m.burn.mode !== 'off') return;
+            const t = e.touches[0];
+            if (t) touchStart.current = { x: t.clientX, y: t.clientY };
+          }}
+          onTouchMove={(e) => {
+            if (!touchStart.current) return;
+            const t = e.touches[0];
+            if (!t) return;
+            const dx = t.clientX - touchStart.current.x;
+            const dy = Math.abs(t.clientY - touchStart.current.y);
+            if (dy > 24 && swipeX === 0) {
+              touchStart.current = null;
+              return;
+            }
+            if (dx < -8) {
+              clearTimeout(hold.current);
+              setSwipeX(Math.max(-56, dx));
+            }
+          }}
+          onTouchEnd={() => {
+            if (swipeX <= -44) onQuickReply(body);
+            touchStart.current = null;
+            setSwipeX(0);
+          }}
           onDoubleClick={(e) => {
             if (selecting || m.burn.mode !== 'off') return;
             const target = e.target as HTMLElement | null;
@@ -433,15 +494,20 @@ export const MessageBubble = memo(function MessageBubble({
             </svg>
           )}
           {showSender && (
-            <div
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onOpenProfile?.(m.senderId);
+              }}
               className={cn(
-                'mb-1 truncate text-[13px] font-semibold',
+                'mb-1 block max-w-full truncate text-left text-[13px] font-semibold hover:underline',
                 isMedia && 'px-2 pt-1',
                 senderNameColor(m.senderId),
               )}
             >
               {name}
-            </div>
+            </button>
           )}
 
           {/* 引用回复卡片（Telegram 风格彩色竖条） */}
@@ -519,6 +585,7 @@ export const MessageBubble = memo(function MessageBubble({
               payload={body}
               inverse={mine}
               inlineTail={inlineMeta ? metaContent : undefined}
+              highlight={highlightTerm}
             />
           ) : !failed ? (
             <span
@@ -589,11 +656,29 @@ export const MessageBubble = memo(function MessageBubble({
         {mine && reserveAvatar && (
           <div className="w-8 shrink-0">
             {showAvatar && (
-              <EntityAvatar seed={m.senderId} name={name} avatarId={avatarId} size="xs" />
+              <button
+                type="button"
+                aria-label={`查看 ${name} 的资料`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenProfile?.(m.senderId);
+                }}
+                className="block rounded-full transition-transform hover:scale-105"
+              >
+                <EntityAvatar seed={m.senderId} name={name} avatarId={avatarId} size="xs" />
+              </button>
             )}
           </div>
         )}
       </div>
+      {swipeX <= -16 && (
+        <span
+          aria-hidden="true"
+          className="pointer-events-none absolute top-1/2 right-2 -translate-y-1/2 rounded-full bg-primary/15 p-1.5 text-primary"
+        >
+          <Reply size={14} />
+        </span>
+      )}
 
       {/* 气泡下方快捷表情回应胶囊（与气泡左右边缘对齐，不影响头像贴底定位） */}
       {m.reactions.length > 0 && (

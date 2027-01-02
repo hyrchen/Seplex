@@ -107,12 +107,20 @@ export async function uploadEncrypted(
   api: ApiClient,
   file: Blob,
   filename: string,
-  streaming = false,
+  streamingOrOpts:
+    | boolean
+    | { streaming?: boolean; onProgress?: (pct: number) => void; signal?: AbortSignal } = false,
 ) {
+  const opts =
+    typeof streamingOrOpts === 'boolean' ? { streaming: streamingOrOpts } : streamingOrOpts;
   const aadId = crypto.randomUUID();
   const { key, stream } = await encryptStream(file, aadId);
-  // HTTP/1.1 和部分浏览器不支持 fetch 流式请求，用密文 Blob 兼容。
-  const { id } = await api.upload(streaming ? stream : await new Response(stream).blob());
+  // HTTP/1.1 和部分浏览器不支持 fetch 流式请求，用密文 Blob 兼容并支持上传进度。
+  const body = opts.streaming ? stream : await new Response(stream).blob();
+  const { id } = await api.upload(body, {
+    onProgress: opts.onProgress,
+    signal: opts.signal,
+  });
   return {
     attachmentId: id,
     aadId,
@@ -236,31 +244,64 @@ export async function openMessaging(
       const device = users
         .find((u) => u.id === m.senderId)
         ?.devices.find((d) => d.id === m.senderDeviceId);
-      if (!device || m.recipientId !== user.id) throw new Error('发送设备不存在或收件用户不匹配');
+      if (!device || (m.recipientId !== user.id && m.senderId !== user.id))
+        throw new Error('发送设备不存在或收件用户不匹配');
       return device.identityKey;
+    }
+    async function ensureSessionsForUser(
+      targetUserId: string,
+      devices: Array<{ id: string; identityKey: string }>,
+    ) {
+      const missing = devices.filter((d) => !olm.has(d.identityKey));
+      if (!missing.length) return devices;
+      const claimed = await api.claim({
+        userId: targetUserId,
+        deviceIds: missing.map((d) => d.id),
+      });
+      for (const d of missing) {
+        const target = claimed.devices.find((t) => t.id === d.id && t.userId === targetUserId);
+        if (!target?.oneTimeKey || target.identityKey !== d.identityKey)
+          throw new Error('设备身份变化或一次性密钥不足');
+        olm.outbound(d.identityKey, target.oneTimeKey.key);
+      }
+      return devices;
     }
     async function encryptForPeer(
       peerId: string,
       content: { payload: Payload; burn: BurnPolicy; retention: RetentionPolicy },
     ) {
-      const allDevices = (await api.users()).users.find((u) => u.id === peerId)?.devices ?? [];
+      const { users } = await api.users();
       const isSelf = peerId === user.id;
-      const devices = isSelf ? allDevices.filter((d) => d.id !== self.deviceId) : allDevices;
-      if (!isSelf && !devices.length) throw new Error('对方没有活跃设备');
-      if (!devices.length) return [];
-      const missing = devices.filter((d) => !olm.has(d.identityKey));
-      if (missing.length) {
-        const claimed = await api.claim({ userId: peerId, deviceIds: missing.map((d) => d.id) });
-        for (const d of missing) {
-          const target = claimed.devices.find((t) => t.id === d.id && t.userId === peerId);
-          if (!target?.oneTimeKey || target.identityKey !== d.identityKey)
-            throw new Error('设备身份变化或一次性密钥不足');
-          olm.outbound(d.identityKey, target.oneTimeKey.key);
+      const peerAll = users.find((u) => u.id === peerId)?.devices ?? [];
+      const peerDevices = isSelf ? peerAll.filter((d) => d.id !== self.deviceId) : peerAll;
+      if (!isSelf && !peerDevices.length) throw new Error('对方没有活跃设备');
+
+      await ensureSessionsForUser(peerId, peerDevices);
+      const targetDevices: Array<{ id: string; identityKey: string }> = [...peerDevices];
+
+      // 非收藏夹且非阅后即焚时，同时向本账号其他活跃设备加密自同步信封
+      if (!isSelf && content.burn.mode === 'off') {
+        const ownOther = (users.find((u) => u.id === user.id)?.devices ?? []).filter(
+          (d) => d.id !== self.deviceId,
+        );
+        if (ownOther.length > 0) {
+          try {
+            await ensureSessionsForUser(user.id, ownOther);
+            targetDevices.push(...ownOther);
+          } catch {
+            // 己方其他离线设备 OTPK 耗尽时不阻断给对方发消息
+            for (const d of ownOther) {
+              if (olm.has(d.identityKey)) targetDevices.push(d);
+            }
+          }
         }
       }
-      const envelopes = devices.map((d) => ({
+
+      if (!targetDevices.length) return [];
+      const serialized = JSON.stringify(content);
+      const envelopes = targetDevices.map((d) => ({
         recipientDeviceId: d.id,
-        ...olm.encrypt(d.identityKey, JSON.stringify(content)),
+        ...olm.encrypt(d.identityKey, serialized),
       }));
       // 先提交发送链再交给网络，超时也不能回退重用旧状态。
       await save();
@@ -331,9 +372,9 @@ export async function openMessaging(
         watch(id, expiry);
         existingCache = await db.get(id);
         const editedChanged =
-          existingCache && direction === 'in' && m.editCount > (existingCache.meta.editCount ?? 0) && !!envelope;
+          existingCache && m.editCount > (existingCache.meta.editCount ?? 0) && !!envelope;
         if (existingCache && !editedChanged) return dead(m) ? null : existingCache.payload;
-        if (direction === 'out' || !envelope) return existingCache?.payload ?? null;
+        if (!envelope) return existingCache?.payload ?? null;
       } else if (!reveal || direction === 'out') return null;
       let env = envelope;
       if (m.burn.mode !== 'off') {
@@ -377,7 +418,7 @@ export async function openMessaging(
       await save(
         m.burn.mode === 'off'
           ? {
-              peerId: m.senderId,
+              peerId: direction === 'out' ? m.recipientId : m.senderId,
               meta,
               payload,
               ...(archived.length ? { edits: archived } : {}),

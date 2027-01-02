@@ -119,6 +119,15 @@ describe('Markdown 块级解析与图文载荷', () => {
     expect(canInlineMeta('短消息一句')).toBe(true);
     expect(canInlineMeta('第一段\n\n第二段')).toBe(false);
     expect(canInlineMeta('```js\n1\n```')).toBe(false);
+
+    const marked = renderToStaticMarkup(
+      createElement(Markdown, {
+        text: '请核对 **Seplex 发布口令** 与说明',
+        highlight: '口令',
+      }),
+    );
+    expect(marked).toContain('<mark');
+    expect(marked).toContain('>口令</mark>');
   });
 
   it('支持 album、file、voice 载荷校验与附件 ID 提取', () => {

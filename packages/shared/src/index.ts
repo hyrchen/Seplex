@@ -44,6 +44,7 @@ export const WS_EVENTS = {
   PIN_UPDATED: 'pin.updated',
   GROUP_UPDATED: 'group.updated',
   GROUP_DELETED: 'group.deleted',
+  GROUP_EVENT: 'group.event',
   GROUP_MESSAGE_NEW: 'group.message.new',
   GROUP_MESSAGE_READ: 'group.message.read',
   GROUP_MESSAGE_EDITED: 'group.message.edited',
@@ -341,6 +342,56 @@ export const updateAdminUserRoleRequestSchema = z.object({
   role: userRoleSchema,
 });
 export type UpdateAdminUserRoleRequest = z.infer<typeof updateAdminUserRoleRequestSchema>;
+
+export const changePasswordRequestSchema = z.object({
+  currentPassword: z.string().min(1),
+  newPassword: passwordSchema,
+});
+export type ChangePasswordRequest = z.infer<typeof changePasswordRequestSchema>;
+
+export const adminResetPasswordRequestSchema = z.object({
+  newPassword: passwordSchema,
+});
+export type AdminResetPasswordRequest = z.infer<typeof adminResetPasswordRequestSchema>;
+
+export interface MessageReaderInfo {
+  userId: string;
+  username: string;
+  displayName: string | null;
+  avatarId: string | null;
+  readAt: string;
+}
+
+export interface ReactionDetailUser {
+  userId: string;
+  username: string;
+  displayName: string | null;
+  avatarId: string | null;
+}
+
+export interface ReactionDetailItem {
+  emoji: string;
+  users: ReactionDetailUser[];
+}
+
+export type GroupSystemEventType =
+  | 'group_created'
+  | 'members_added'
+  | 'member_removed'
+  | 'member_left'
+  | 'group_renamed'
+  | 'group_avatar_updated'
+  | 'message_pinned'
+  | 'message_unpinned';
+
+export interface GroupSystemEvent {
+  id: string;
+  groupId: string;
+  actorId: string;
+  eventType: GroupSystemEventType;
+  detail: Record<string, unknown>;
+  createdAt: string;
+}
 
 export const updateAdminGroupRequestSchema = z.object({
   autoClearDays: groupAutoClearDaysSchema,
@@ -755,6 +806,7 @@ export interface WsEventData {
     memberIds: string[];
   };
   'group.deleted': { groupId: string; id: string };
+  'group.event': GroupSystemEvent;
   'group.message.new': GroupMessageMeta;
   'group.message.read': {
     groupId: string;

@@ -1,24 +1,33 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import type { MemberPermissions, UserRole } from '@seplex/shared';
+import type {
+  MemberPermissions,
+  MessageReaderInfo,
+  ReactionDetailItem,
+  UserRole,
+} from '@seplex/shared';
 import {
   Bookmark,
   CheckCircle2,
   ChevronDown,
   Copy,
+  Eye,
   Forward,
   History,
   Link2,
+  MessageCircle,
   MessageSquareReply,
   Pencil,
   Pin,
   PinOff,
   Reply,
   Search,
+  ShieldCheck,
   Undo2,
   X,
 } from 'lucide-react';
 import type { Payload } from '@/core/messaging';
-import { explain, formatDateTime } from '@/lib/account';
+import { api } from '@/lib/device';
+import { explain, formatDateTime, userDisplayName } from '@/lib/account';
 import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
 import { EntityAvatar } from '@/components/ui/entity-avatar';
@@ -45,6 +54,7 @@ export function MessageContextMenu({
   onReact,
   onReply,
   onViewReplies,
+  onViewDetails,
   onTogglePin,
   onEdit,
   onViewEditHistory,
@@ -61,6 +71,7 @@ export function MessageContextMenu({
   onReact: (emoji: string) => void;
   onReply: () => void;
   onViewReplies: () => void;
+  onViewDetails?: () => void;
   onTogglePin?: () => void;
   onEdit: () => void;
   onViewEditHistory: () => void;
@@ -197,6 +208,13 @@ export function MessageContextMenu({
             icon={isPinned ? PinOff : Pin}
             label={isPinned ? '取消置顶' : '置顶消息'}
             onClick={() => run(onTogglePin)}
+          />
+        )}
+        {activeNormal && onViewDetails && ('groupId' in m || m.reactions.length > 0) && (
+          <MenuAction
+            icon={Eye}
+            label={'groupId' in m ? '已读与回应详情' : '查看回应详情'}
+            onClick={() => run(onViewDetails)}
           />
         )}
         {canEdit && <MenuAction icon={Pencil} label="编辑" onClick={() => run(onEdit)} />}
@@ -579,6 +597,232 @@ export function RepliesModal({
             关闭
           </Button>
         </div>
+      </div>
+    </Panel>
+  );
+}
+
+/**
+ * 群聊已读成员名单 + 表情回应者详情弹窗
+ */
+export function MessageInfoModal({
+  message,
+  close,
+}: {
+  message: Message;
+  close: () => void;
+}) {
+  const isGroup = 'groupId' in message;
+  const [readers, setReaders] = useState<MessageReaderInfo[]>();
+  const [reactions, setReactions] = useState<ReactionDetailItem[]>();
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    let active = true;
+    const reqs = isGroup
+      ? Promise.all([
+          api.groupMessageReaders(message.groupId, message.id),
+          api.groupMessageReactionDetails(message.groupId, message.id),
+        ]).then(([r1, r2]) => {
+          if (!active) return;
+          setReaders(r1.readers);
+          setReactions(r2.reactions);
+        })
+      : api.messageReactionDetails(message.id).then((r2) => {
+          if (!active) return;
+          setReaders([]);
+          setReactions(r2.reactions);
+        });
+    void reqs.catch((e) => {
+      if (active) setError(explain(e));
+    });
+    return () => {
+      active = false;
+    };
+  }, [isGroup, message]);
+
+  return (
+    <Panel title={isGroup ? '消息已读与回应详情' : '表情回应详情'} close={close}>
+      <div className="max-h-[55dvh] space-y-4 overflow-y-auto overscroll-contain">
+        {error && (
+          <p role="alert" className="rounded-xl bg-destructive/10 p-3 text-sm text-destructive">
+            {error}
+          </p>
+        )}
+        {!reactions && !error && (
+          <p role="status" className="py-6 text-center text-sm text-muted-foreground">
+            正在加载详情…
+          </p>
+        )}
+
+        {isGroup && readers && (
+          <div className="space-y-2">
+            <h4 className="text-xs font-semibold text-muted-foreground">
+              已读成员（{readers.length}）
+            </h4>
+            {readers.length === 0 ? (
+              <p className="rounded-xl bg-muted/45 px-3 py-2.5 text-xs text-muted-foreground">
+                暂无其他成员标记已读
+              </p>
+            ) : (
+              <ul className="space-y-1">
+                {readers.map((r) => {
+                  const label = userDisplayName(r);
+                  return (
+                    <li
+                      key={r.userId}
+                      className="flex items-center gap-2.5 rounded-xl bg-muted/35 px-2.5 py-2"
+                    >
+                      <EntityAvatar seed={r.userId} name={label} avatarId={r.avatarId} size="xs" />
+                      <span className="min-w-0 flex-1 truncate text-sm font-medium">{label}</span>
+                      <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">
+                        {formatDateTime(r.readAt)}
+                      </span>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </div>
+        )}
+
+        {reactions && (
+          <div className="space-y-2">
+            <h4 className="text-xs font-semibold text-muted-foreground">
+              表情回应（{reactions.reduce((acc, item) => acc + item.users.length, 0)}）
+            </h4>
+            {reactions.length === 0 ? (
+              <p className="rounded-xl bg-muted/45 px-3 py-2.5 text-xs text-muted-foreground">
+                暂无表情回应
+              </p>
+            ) : (
+              <div className="space-y-2">
+                {reactions.map((item) => (
+                  <div
+                    key={item.emoji}
+                    className="rounded-xl border border-border/70 bg-muted/25 p-2.5"
+                  >
+                    <div className="mb-1.5 flex items-center gap-1.5 text-xs font-semibold">
+                      <span className="text-base">{item.emoji}</span>
+                      <span className="tabular-nums text-muted-foreground">
+                        {item.users.length} 人
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {item.users.map((u) => {
+                        const label = userDisplayName(u);
+                        return (
+                          <span
+                            key={u.userId}
+                            className="inline-flex items-center gap-1.5 rounded-full border border-border/60 bg-card px-2 py-0.5 text-xs"
+                          >
+                            <EntityAvatar
+                              seed={u.userId}
+                              name={label}
+                              avatarId={u.avatarId}
+                              size="xs"
+                              className="size-4 text-[9px]"
+                            />
+                            <span>{label}</span>
+                          </span>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    </Panel>
+  );
+}
+
+/**
+ * 点击聊天消息头像/昵称弹出的个人名片卡片
+ */
+export function UserProfileModal({
+  profile,
+  isSelf,
+  online,
+  canDirect,
+  onStartDirect,
+  onVerify,
+  close,
+}: {
+  profile: {
+    id: string;
+    username: string;
+    displayName: string | null;
+    bio: string | null;
+    avatarId: string | null;
+    role: UserRole;
+  };
+  isSelf: boolean;
+  online: boolean;
+  canDirect: boolean;
+  onStartDirect: () => void;
+  onVerify: () => void;
+  close: () => void;
+}) {
+  const label = userDisplayName(profile);
+  return (
+    <Panel title="用户资料" close={close}>
+      <div className="flex flex-col items-center text-center">
+        <div className="relative">
+          <EntityAvatar seed={profile.id} name={label} avatarId={profile.avatarId} size="xl" />
+          {online && !isSelf && (
+            <span
+              aria-label="在线"
+              className="absolute right-0.5 bottom-0.5 size-3.5 rounded-full bg-emerald-500 ring-2 ring-card"
+            />
+          )}
+        </div>
+        <div className="mt-3 flex items-center gap-1.5">
+          <h4 className="text-base font-semibold">{label}</h4>
+          {profile.role === 'admin' && (
+            <span className="rounded bg-accent px-1.5 py-0.5 text-[10px] font-medium text-accent-foreground">
+              管理员
+            </span>
+          )}
+        </div>
+        <p className="mt-0.5 text-xs text-muted-foreground">
+          @{profile.username}
+          {!isSelf && (online ? ' · 在线' : ' · 离线')}
+        </p>
+        {profile.bio && (
+          <p className="mt-3 w-full rounded-xl bg-muted/50 px-3.5 py-2.5 text-left text-xs leading-relaxed text-muted-foreground">
+            {profile.bio}
+          </p>
+        )}
+        {!isSelf && (
+          <div className="mt-4 flex w-full gap-2">
+            {canDirect && (
+              <Button
+                className="h-9.5 flex-1 rounded-xl text-xs"
+                onClick={() => {
+                  close();
+                  onStartDirect();
+                }}
+              >
+                <MessageCircle size={15} />
+                发起私聊
+              </Button>
+            )}
+            <Button
+              variant="outline"
+              className="h-9.5 flex-1 rounded-xl text-xs"
+              onClick={() => {
+                close();
+                onVerify();
+              }}
+            >
+              <ShieldCheck size={15} />
+              核验安全码
+            </Button>
+          </div>
+        )}
       </div>
     </Panel>
   );

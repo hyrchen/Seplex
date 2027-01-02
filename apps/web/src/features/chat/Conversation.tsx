@@ -1,33 +1,47 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type {
   GroupDetail,
+  GroupSystemEvent,
   MemberPermissions,
   PinnedMessageInfo,
   PublicUser,
   UserRole,
 } from '@seplex/shared';
 import {
+  AlertCircle,
   ArrowDown,
   ArrowLeft,
+  AtSign,
   Bookmark,
   ChevronDown,
   ChevronUp,
+  Clock,
   Copy,
   Forward,
   Info,
   MessageSquare,
   PanelRight,
   Pin,
+  RotateCcw,
   Search,
   ShieldCheck,
+  Trash2,
   Undo2,
+  WifiOff,
   X,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { EntityAvatar } from '@/components/ui/entity-avatar';
 import { api } from '@/lib/device';
 import { explain, formatDateTime, userDisplayName } from '@/lib/account';
-import { setRoomPreview } from '@/lib/chat-prefs';
+import {
+  addRoomMention,
+  getRoomMentions,
+  indexLocalMessage,
+  removeLocalIndexedMessage,
+  removeRoomMention,
+  setRoomPreview,
+} from '@/lib/chat-prefs';
 import { ApiError } from '@/core/api';
 import type { Payload, ReplyQuote } from '@/core/messaging';
 import { cn } from '@/lib/utils';
@@ -42,6 +56,7 @@ import {
   type Terminal,
   deadline,
   type Message,
+  type PendingMessage,
   type Room,
   type Hub,
   type Signal,
@@ -50,12 +65,15 @@ import { Management, RoomInfoPanel } from './People';
 import { Verify } from './Verify';
 import { MessageBubble } from './MessageBubble';
 import { Composer } from './Composer';
+import { Content } from './Media';
 import { Panel } from './Panel';
 import {
   EditHistoryModal,
   ForwardModal,
   MessageContextMenu,
+  MessageInfoModal,
   RepliesModal,
+  UserProfileModal,
   type ContextMenuState,
 } from './MessageActions';
 
@@ -97,6 +115,7 @@ export function Conversation({
   rooms,
   permissions,
   targetMessageId,
+  onOpenDirect,
   back,
 }: {
   hub: Hub;
@@ -105,6 +124,7 @@ export function Conversation({
   rooms: Room[];
   permissions: MemberPermissions;
   targetMessageId?: string;
+  onOpenDirect?: (peer: Omit<Room, 'group'>) => void;
   back: () => void;
 }) {
   const { chat } = hub;
@@ -123,16 +143,28 @@ export function Conversation({
     [loading, busy] = useState(false),
     [resolvedPayloads, setResolvedPayloads] = useState<Map<string, Payload>>(() => new Map());
 
-  // 头像、昵称与角色映射（用于聊天页双方头像与私聊权限判断）
+  // 头像、昵称、简介与角色映射（用于聊天页双方头像、名片弹窗与私聊权限判断）
   const [userDirectory, setUserDirectory] = useState<
     Map<
       string,
-      { username: string; displayName: string | null; avatarId: string | null; role: UserRole }
+      {
+        username: string;
+        displayName: string | null;
+        bio: string | null;
+        avatarId: string | null;
+        role: UserRole;
+      }
     >
   >(() => new Map());
 
-  // 置顶消息、会话内搜索、滚动日期浮标、未读分割线与底部新消息计数
+  // 置顶消息、群动态时间线、乐观发送队列、会话内搜索、滚动日期浮标、未读分割线、@提及与底部新消息计数
   const [pins, setPins] = useState<PinnedMessageInfo[]>([]),
+    [groupEvents, setGroupEvents] = useState<GroupSystemEvent[]>([]),
+    [pendingMsgs, setPendingMsgs] = useState<PendingMessage[]>([]),
+    [unreadMentions, setUnreadMentions] = useState<string[]>(() => getRoomMentions(roomKey(room))),
+    [detailsTarget, setDetailsTarget] = useState<Message>(),
+    [profileUserId, setProfileUserId] = useState<string>(),
+    [verifyTarget, setVerifyTarget] = useState<{ id: string; name: string }>(),
     [pinIdx, setPinIdx] = useState(0),
     [searchOpen, setSearchOpen] = useState(false),
     [searchTerm, setSearchTerm] = useState(''),
@@ -180,12 +212,19 @@ export function Conversation({
         if (!active.current) return;
         const next = new Map<
           string,
-          { username: string; displayName: string | null; avatarId: string | null; role: UserRole }
+          {
+            username: string;
+            displayName: string | null;
+            bio: string | null;
+            avatarId: string | null;
+            role: UserRole;
+          }
         >();
         for (const u of res.users) {
           next.set(u.id, {
             username: u.username,
             displayName: u.displayName,
+            bio: u.bio,
             avatarId: u.avatarId,
             role: u.role,
           });
@@ -208,10 +247,21 @@ export function Conversation({
       .catch(() => undefined);
   }, [room.group, room.id]);
 
+  const loadGroupEvents = useCallback(() => {
+    if (!room.group) return;
+    void api
+      .groupEvents(room.id)
+      .then(({ events }) => {
+        if (active.current) setGroupEvents(events);
+      })
+      .catch(() => undefined);
+  }, [room.group, room.id]);
+
   const gone = useCallback((id: string, status: Terminal = 'destroyed') => {
     if (removed.current.get(id) === 'recalled' || removed.current.get(id) === status) return;
     removed.current.set(id, status);
     local.current.delete(id);
+    removeLocalIndexedMessage(id);
     setResolvedPayloads((prev) => {
       if (!prev.has(id)) return prev;
       const next = new Map(prev);
@@ -325,6 +375,7 @@ export function Conversation({
     updateGroup();
     loadDirectory();
     loadPins();
+    loadGroupEvents();
     if (room.group)
       void chat.groups
         .syncGroupSessionKeys(room.id)
@@ -382,6 +433,13 @@ export function Conversation({
           break;
         case 'pin.updated':
           if (e.data.roomKey === roomKey(room)) loadPins();
+          break;
+        case 'group.event':
+          if (room.group && e.data.groupId === room.id) {
+            setGroupEvents((prev) =>
+              prev.some((x) => x.id === e.data.id) ? prev : [...prev, e.data],
+            );
+          }
           break;
         case 'group.message.edited':
           if (room.group && e.data.groupId === room.id) {
@@ -462,7 +520,7 @@ export function Conversation({
       clearTimeout(stickyTimer.current);
       hub.listeners.delete(event);
     };
-  }, [hub, room.id, room.group, self, load, loadDirectory, loadPins]);
+  }, [hub, room.id, room.group, self, load, loadDirectory, loadPins, loadGroupEvents]);
 
   // 自动上报当前可见会话中他人发送的普通消息为已查看（阅后即焚仅在真正 reveal 时统计）
   useEffect(() => {
@@ -639,21 +697,60 @@ export function Conversation({
     if (hit) setFirstUnreadId(hit.id);
   }, [ready, messages, self]);
 
-  // 将当前会话最新的已解密消息摘要写入本地缓存供侧栏预览
+  // 将已解密消息写入本地搜索索引与侧栏最新摘要，并追踪群聊中 @我 的未读提及
+  const seenMentionIds = useRef(new Set<string>());
   useEffect(() => {
+    const rk = roomKey(room);
+    const selfLabel = userDisplayName(selfUser).toLowerCase();
+    const selfUserLower = selfUser.username.toLowerCase();
+
+    for (const m of messages) {
+      if (m.status === 'recalled' || m.status === 'destroyed' || m.burn.mode !== 'off') continue;
+      const p = resolvedPayloads.get(m.id);
+      if (!p) continue;
+      const senderName = m.senderId === self ? '我' : nameOf(m.senderId);
+      const searchable =
+        p.type === 'file'
+          ? `${p.attachment.filename} ${p.text ?? ''}`.trim()
+          : 'text' in p && p.text
+            ? p.text
+            : '';
+      if (searchable) {
+        indexLocalMessage({
+          id: m.id,
+          roomKey: rk,
+          sender: senderName,
+          text: searchable,
+          at: m.createdAt,
+        });
+      }
+      if (room.group && m.senderId !== self && !seenMentionIds.current.has(m.id)) {
+        seenMentionIds.current.add(m.id);
+        const lower = searchable.toLowerCase();
+        const isMentioned =
+          p.mentions?.includes(self) ||
+          lower.includes(`@${selfUserLower}`) ||
+          (selfLabel && lower.includes(`@${selfLabel}`));
+        if (isMentioned && !reportedReads.current.has(m.id)) {
+          addRoomMention(rk, m.id);
+          setUnreadMentions(getRoomMentions(rk));
+        }
+      }
+    }
+
     for (let i = messages.length - 1; i >= 0; i--) {
       const m = messages[i]!;
       if (m.status === 'recalled' || m.status === 'destroyed' || m.burn.mode !== 'off') continue;
       const p = resolvedPayloads.get(m.id);
       if (!p) continue;
-      setRoomPreview(roomKey(room), {
+      setRoomPreview(rk, {
         text: payloadPreview(p),
         sender: m.senderId === self ? '我' : nameOf(m.senderId),
         at: m.createdAt,
       });
       break;
     }
-  }, [messages, resolvedPayloads, room, self, nameOf]);
+  }, [messages, resolvedPayloads, room, self, selfUser, nameOf]);
 
   // 会话内关键词搜索（仅在本地已解密消息中匹配）
   const searchMatches = useMemo(() => {
@@ -859,6 +956,106 @@ export function Conversation({
     ? payloadPreview(resolvedPayloads.get(activePin.messageId))
     : '';
 
+  // 合并普通消息与群动态系统事件为统一时间线
+  type TimelineItem =
+    | { kind: 'message'; createdAt: string; message: Message; msgIndex: number }
+    | { kind: 'event'; createdAt: string; event: GroupSystemEvent };
+
+  const timeline = useMemo<TimelineItem[]>(() => {
+    const items: TimelineItem[] = messages.map((message, msgIndex) => ({
+      kind: 'message',
+      createdAt: message.createdAt,
+      message,
+      msgIndex,
+    }));
+    if (room.group && groupEvents.length > 0) {
+      const minMsgTime = messages[0] ? Date.parse(messages[0].createdAt) - 60_000 : 0;
+      for (const ev of groupEvents) {
+        if (!cursor || Date.parse(ev.createdAt) >= minMsgTime) {
+          items.push({ kind: 'event', createdAt: ev.createdAt, event: ev });
+        }
+      }
+      items.sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
+    }
+    return items;
+  }, [messages, groupEvents, room.group, cursor]);
+
+  function formatGroupEvent(ev: GroupSystemEvent): string {
+    const actor = ev.actorId === self ? '你' : nameOf(ev.actorId);
+    switch (ev.eventType) {
+      case 'group_created':
+        return `${actor} 创建了群聊「${String(ev.detail.name ?? '')}」`;
+      case 'members_added': {
+        const ids = Array.isArray(ev.detail.userIds) ? (ev.detail.userIds as string[]) : [];
+        const names = ids.map((id) => (id === self ? '你' : nameOf(id))).join('、');
+        return `${actor} 邀请了 ${names || '新成员'} 加入群聊`;
+      }
+      case 'member_left':
+        return `${actor} 退出了群聊`;
+      case 'member_removed': {
+        const tid = String(ev.detail.targetUserId ?? '');
+        return `${actor} 将 ${tid === self ? '你' : nameOf(tid)} 移出了群聊`;
+      }
+      case 'group_renamed':
+        return `${actor} 将群名修改为「${String(ev.detail.name ?? '')}」`;
+      case 'group_avatar_updated':
+        return ev.detail.removed ? `${actor} 移除了群头像` : `${actor} 更新了群头像`;
+      case 'message_pinned':
+        return `${actor} 置顶了一条消息`;
+      case 'message_unpinned':
+        return `${actor} 取消置顶了一条消息`;
+      default:
+        return `${actor} 更新了群设置`;
+    }
+  }
+
+  function handlePendingAdd(item: PendingMessage) {
+    pinned.current = true;
+    setShowJump(false);
+    setPendingMsgs((prev) => {
+      const exists = prev.some((p) => p.tempId === item.tempId);
+      return exists ? prev.map((p) => (p.tempId === item.tempId ? item : p)) : [...prev, item];
+    });
+  }
+
+  function handlePendingResolve(tempId: string, m: Message | undefined, payload: Payload) {
+    setPendingMsgs((prev) => prev.filter((p) => p.tempId !== tempId));
+    if (m) sent(m, payload);
+  }
+
+  function handlePendingFail(tempId: string, errMsg: string, retryFn: () => void) {
+    setPendingMsgs((prev) =>
+      prev.map((p) =>
+        p.tempId === tempId ? { ...p, status: 'failed', error: errMsg, retry: retryFn } : p,
+      ),
+    );
+  }
+
+  function jumpToNextMention() {
+    const rk = roomKey(room);
+    const nextId = unreadMentions[0];
+    if (!nextId) return;
+    jumpToMessage(nextId);
+    removeRoomMention(rk, nextId);
+    setUnreadMentions(getRoomMentions(rk));
+  }
+
+  const profileData = useMemo(() => {
+    if (!profileUserId) return null;
+    if (profileUserId === self) return selfUser;
+    const dir = userDirectory.get(profileUserId);
+    const gm = groupMemberMap.get(profileUserId);
+    if (!dir && !gm) return null;
+    return {
+      id: profileUserId,
+      username: dir?.username ?? gm?.username ?? profileUserId,
+      displayName: dir?.displayName ?? gm?.displayName ?? null,
+      bio: dir?.bio ?? gm?.bio ?? null,
+      avatarId: dir?.avatarId ?? gm?.avatarId ?? null,
+      role: dir?.role ?? 'user',
+    };
+  }, [profileUserId, self, selfUser, userDirectory, groupMemberMap]);
+
   return (
     <div data-conversation="true" className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
       <section
@@ -997,6 +1194,36 @@ export function Conversation({
         </header>
 
         {verify && <Verify hub={hub} id={room.id} name={room.name} close={() => show(false)} />}
+        {verifyTarget && (
+          <Verify
+            hub={hub}
+            id={verifyTarget.id}
+            name={verifyTarget.name}
+            close={() => setVerifyTarget(undefined)}
+          />
+        )}
+
+        {/* 移动端/会话内连接状态提醒条 */}
+        {hub.connectionStatus !== 'connected' && (
+          <div
+            role="status"
+            className={cn(
+              'z-10 flex items-center justify-center gap-1.5 border-b border-border/70 px-3 py-1 text-xs font-medium md:hidden',
+              hub.connectionStatus === 'offline'
+                ? 'bg-destructive/12 text-destructive'
+                : 'bg-amber-500/14 text-amber-700 dark:text-amber-300',
+            )}
+          >
+            <WifiOff size={12.5} />
+            <span>
+              {hub.connectionStatus === 'offline'
+                ? '网络已断开，等待恢复…'
+                : hub.connectionStatus === 'reconnecting'
+                  ? '正在重新连接…'
+                  : '连接中…'}
+            </span>
+          </div>
+        )}
 
         {/* Telegram 风格置顶消息常驻横幅 */}
         {activePin && !searchOpen && (
@@ -1146,6 +1373,9 @@ export function Conversation({
           onCancelEdit={() => setEditing(undefined)}
           onEdited={handleEdited}
           onEditLastOwn={editLastOwn}
+          onPending={handlePendingAdd}
+          onPendingResolve={handlePendingResolve}
+          onPendingFail={handlePendingFail}
           disabledReason={disabledReason}
           sent={sent}
         >
@@ -1174,6 +1404,11 @@ export function Conversation({
                 pinned.current = gap < 60;
                 if (gap < 60) setUnreadBelow(0);
                 setShowJump(gap > 260);
+
+                // 滚近顶部自动无感加载上一页历史消息
+                if (el.scrollTop < 120 && cursor && !loading) {
+                  void load(cursor);
+                }
 
                 // 更新吸顶日期浮标
                 const markers = list.current?.querySelectorAll<HTMLElement>('[data-day-marker]');
@@ -1223,12 +1458,39 @@ export function Conversation({
                   </div>
                 )}
 
-                {messages.map((m, index) => {
-                  const prev = messages[index - 1];
-                  const next = messages[index + 1];
-                  const showDay = !prev || dayKey(prev.createdAt) !== dayKey(m.createdAt);
-                  const groupedTop = isSameCluster(prev, m);
-                  const groupedBottom = isSameCluster(m, next);
+                {timeline.map((item, tIdx) => {
+                  const prevItem = timeline[tIdx - 1];
+                  const showDay = !prevItem || dayKey(prevItem.createdAt) !== dayKey(item.createdAt);
+
+                  if (item.kind === 'event') {
+                    return (
+                      <div key={`ev-${item.event.id}`}>
+                        {showDay && (
+                          <div
+                            data-day-marker={dayLabel(item.createdAt)}
+                            className="my-3.5 flex justify-center"
+                          >
+                            <span className="rounded-full bg-[var(--bubble-system)] px-3 py-1 text-[11.5px] font-medium text-[var(--bubble-system-text)] shadow-xs backdrop-blur-md">
+                              {dayLabel(item.createdAt)}
+                            </span>
+                          </div>
+                        )}
+                        <div className="my-2 flex justify-center">
+                          <span className="rounded-full bg-[var(--bubble-system)] px-3 py-1 text-[11.5px] text-[var(--bubble-system-text)] backdrop-blur-md">
+                            {formatGroupEvent(item.event)}
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  }
+
+                  const m = item.message;
+                  const prev = messages[item.msgIndex - 1];
+                  const next = messages[item.msgIndex + 1];
+                  const groupedTop =
+                    prevItem?.kind === 'message' && isSameCluster(prev, m);
+                  const groupedBottom =
+                    timeline[tIdx + 1]?.kind === 'message' && isSameCluster(m, next);
                   const mine = m.senderId === self;
                   const name = nameOf(m.senderId);
 
@@ -1271,26 +1533,99 @@ export function Conversation({
                           revision={revision}
                           highlighted={highlightedId === m.id}
                           searchMatch={searchMatchSet.has(m.id)}
+                          highlightTerm={searchOpen ? searchTerm.trim() : ''}
                           selecting={selecting}
                           selected={selectedIds.has(m.id)}
                           gone={gone}
                           reload={load}
                           onResolved={recordPayload}
                           onOpenMenu={(x, y, payload) =>
-                            setMenu({ message: m, payload: payload ?? resolvedPayloads.get(m.id), mine, x, y })
+                            setMenu({
+                              message: m,
+                              payload: payload ?? resolvedPayloads.get(m.id),
+                              mine,
+                              x,
+                              y,
+                            })
                           }
                           onQuickReply={(payload) => startReply(m, payload)}
                           onReact={(emoji) => void toggleReaction(m, emoji)}
                           onJumpTo={jumpToMessage}
                           onViewReplies={(payload) =>
-                            setRepliesTarget({ message: m, payload: payload ?? resolvedPayloads.get(m.id) })
+                            setRepliesTarget({
+                              message: m,
+                              payload: payload ?? resolvedPayloads.get(m.id),
+                            })
                           }
+                          onViewDetails={() => setDetailsTarget(m)}
+                          onOpenProfile={(uid) => setProfileUserId(uid)}
                           onToggleSelect={() => toggleSelect(m.id)}
                         />
                       )}
                     </div>
                   );
                 })}
+
+                {/* 乐观发送中 / 失败可重试气泡 */}
+                {pendingMsgs.map((pm) => (
+                  <article
+                    key={pm.tempId}
+                    className="mt-2 flex items-end justify-end gap-2.5 px-1"
+                  >
+                    {pm.status === 'failed' && (
+                      <div className="flex items-center gap-1 text-xs">
+                        <Button
+                          type="button"
+                          variant="outline"
+                          className="h-7 min-h-0 rounded-full px-2.5 text-[11.5px] text-destructive border-destructive/35 hover:bg-destructive/10"
+                          onClick={() => pm.retry?.()}
+                        >
+                          <RotateCcw size={12} />
+                          重试
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          aria-label="删除失败消息"
+                          className="size-7 min-h-0 min-w-0 rounded-full p-0 text-muted-foreground hover:text-destructive"
+                          onClick={pm.cancel}
+                        >
+                          <Trash2 size={13} />
+                        </Button>
+                      </div>
+                    )}
+                    <div
+                      className={cn(
+                        'tg-bubble-out relative max-w-[82%] min-w-0 rounded-[16px] rounded-br-none px-3.5 py-2 leading-[1.48] md:max-w-[min(80%,34rem)]',
+                        pm.status === 'sending' && 'opacity-80',
+                        pm.status === 'failed' && 'ring-2 ring-destructive/75',
+                      )}
+                    >
+                      <Content payload={pm.payload} inverse />
+                      <div className="mt-1 flex items-center justify-end gap-1 text-[11px] text-[var(--bubble-out-meta)]">
+                        {pm.status === 'failed' ? (
+                          <span className="inline-flex items-center gap-1 text-amber-200">
+                            <AlertCircle size={12} />
+                            {pm.error || '发送失败'}
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1">
+                            <Clock size={11.5} />
+                            发送中…
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    <div className="w-8 shrink-0">
+                      <EntityAvatar
+                        seed={self}
+                        name={userDisplayName(selfUser)}
+                        avatarId={selfUser.avatarId}
+                        size="xs"
+                      />
+                    </div>
+                  </article>
+                ))}
               </div>
             </div>
 
@@ -1343,21 +1678,40 @@ export function Conversation({
               </div>
             )}
 
-            {(showJump || unreadBelow > 0) && (
-              <button
-                type="button"
-                aria-label="回到底部"
-                title="回到底部"
-                onClick={jumpToBottom}
-                className="tg-animate-pop absolute right-4 bottom-3 z-20 grid size-10 place-items-center rounded-full border border-border/70 bg-card text-foreground shadow-lg transition-transform hover:scale-105"
-              >
-                {unreadBelow > 0 && (
-                  <span className="absolute -top-2.5 left-1/2 -translate-x-1/2 rounded-full bg-primary px-1.5 py-0.5 text-[10.5px] leading-none font-semibold text-primary-foreground tabular-nums shadow-xs">
-                    {unreadBelow > 99 ? '99+' : unreadBelow}
-                  </span>
+            {/* 右下角悬浮 @未读提及 & 回到底部按钮 */}
+            {(unreadMentions.length > 0 || showJump || unreadBelow > 0) && (
+              <div className="absolute right-4 bottom-3 z-20 flex flex-col items-center gap-2.5">
+                {unreadMentions.length > 0 && (
+                  <button
+                    type="button"
+                    aria-label="跳转到未读提及"
+                    title={`有 ${unreadMentions.length} 条 @提及，点击跳转`}
+                    onClick={jumpToNextMention}
+                    className="tg-animate-pop relative grid size-10 place-items-center rounded-full border border-primary/40 bg-card text-primary shadow-lg transition-transform hover:scale-105"
+                  >
+                    <span className="absolute -top-2.5 left-1/2 -translate-x-1/2 rounded-full bg-primary px-1.5 py-0.5 text-[10.5px] leading-none font-semibold text-primary-foreground tabular-nums shadow-xs">
+                      {unreadMentions.length}
+                    </span>
+                    <AtSign size={18} />
+                  </button>
                 )}
-                <ArrowDown size={18} />
-              </button>
+                {(showJump || unreadBelow > 0) && (
+                  <button
+                    type="button"
+                    aria-label="回到底部"
+                    title="回到底部"
+                    onClick={jumpToBottom}
+                    className="tg-animate-pop relative grid size-10 place-items-center rounded-full border border-border/70 bg-card text-foreground shadow-lg transition-transform hover:scale-105"
+                  >
+                    {unreadBelow > 0 && (
+                      <span className="absolute -top-2.5 left-1/2 -translate-x-1/2 rounded-full bg-primary px-1.5 py-0.5 text-[10.5px] leading-none font-semibold text-primary-foreground tabular-nums shadow-xs">
+                        {unreadBelow > 99 ? '99+' : unreadBelow}
+                      </span>
+                    )}
+                    <ArrowDown size={18} />
+                  </button>
+                )}
+              </div>
             )}
           </div>
         </Composer>
@@ -1429,6 +1783,7 @@ export function Conversation({
           onViewReplies={() =>
             setRepliesTarget({ message: menu.message, payload: menu.payload })
           }
+          onViewDetails={() => setDetailsTarget(menu.message)}
           onTogglePin={() => void togglePinMessage(menu.message)}
           onEdit={() => {
             if (!menu.payload) return;
@@ -1507,6 +1862,40 @@ export function Conversation({
           avatarOf={avatarOf}
           onJump={jumpToMessage}
           close={() => setRepliesTarget(undefined)}
+        />
+      )}
+
+      {/* 已读成员与表情回应详情弹窗 */}
+      {detailsTarget && (
+        <MessageInfoModal message={detailsTarget} close={() => setDetailsTarget(undefined)} />
+      )}
+
+      {/* 点击头像/昵称弹出的个人名片卡片 */}
+      {profileData && (
+        <UserProfileModal
+          profile={profileData}
+          isSelf={profileData.id === self}
+          online={hub.onlineIds.has(profileData.id)}
+          canDirect={
+            isAdmin ||
+            (profileData.role === 'admin'
+              ? permissions.allowMemberAdminChat
+              : permissions.allowMemberPrivateChat)
+          }
+          onStartDirect={() =>
+            onOpenDirect?.({
+              id: profileData.id,
+              name: userDisplayName(profileData),
+              displayName: profileData.displayName,
+              bio: profileData.bio,
+              avatarId: profileData.avatarId,
+              peerRole: profileData.role,
+            })
+          }
+          onVerify={() =>
+            setVerifyTarget({ id: profileData.id, name: userDisplayName(profileData) })
+          }
+          close={() => setProfileUserId(undefined)}
         />
       )}
     </div>

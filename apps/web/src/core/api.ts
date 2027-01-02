@@ -176,6 +176,40 @@ const roomPreference = z.object({
   muted: z.boolean(),
   manualUnread: z.boolean(),
 });
+const messageReader = z.object({
+  userId: id,
+  username: id,
+  displayName: z.string().nullable(),
+  avatarId: id.nullable(),
+  readAt: date,
+});
+const reactionDetailUser = z.object({
+  userId: id,
+  username: id,
+  displayName: z.string().nullable(),
+  avatarId: id.nullable(),
+});
+const reactionDetail = z.object({
+  emoji: id,
+  users: reactionDetailUser.array(),
+});
+const groupSystemEvent = z.object({
+  id,
+  groupId: id,
+  actorId: id,
+  eventType: z.enum([
+    'group_created',
+    'members_added',
+    'member_removed',
+    'member_left',
+    'group_renamed',
+    'group_avatar_updated',
+    'message_pinned',
+    'message_unpinned',
+  ]),
+  detail: z.record(z.string(), z.unknown()),
+  createdAt: date,
+});
 const groupKey = envelope.extend({ id, senderDeviceId: id, sessionId: id, createdAt: date });
 const groupPath = (key: string) => `/api/groups/${segment(key)}`;
 const item = meta.extend({ direction: z.enum(['in', 'out']), envelope: envelope.nullable() });
@@ -524,6 +558,37 @@ export class ApiClient {
   groupPins(key: string) {
     return this.json(z.object({ pins: pinnedMessage.array() }), `${groupPath(key)}/pins`);
   }
+  groupEvents(key: string) {
+    return this.json(z.object({ events: groupSystemEvent.array() }), `${groupPath(key)}/events`);
+  }
+  groupMessageReaders(key: string, mid: string) {
+    return this.json(
+      z.object({ readers: messageReader.array() }),
+      `${groupPath(key)}/messages/${segment(mid)}/readers`,
+    );
+  }
+  groupMessageReactionDetails(key: string, mid: string) {
+    return this.json(
+      z.object({ reactions: reactionDetail.array() }),
+      `${groupPath(key)}/messages/${segment(mid)}/reactions`,
+    );
+  }
+  changeMyPassword(body: shared.ChangePasswordRequest) {
+    return this.json(
+      z.object({ ok: z.literal(true) }),
+      '/api/users/me/password',
+      'POST',
+      shared.changePasswordRequestSchema.parse(body),
+    );
+  }
+  adminResetUserPassword(userId: string, body: shared.AdminResetPasswordRequest) {
+    return this.json(
+      z.object({ ok: z.literal(true) }),
+      `/api/admin/users/${segment(userId)}/reset-password`,
+      'POST',
+      shared.adminResetPasswordRequestSchema.parse(body),
+    );
+  }
   pinGroupMessage(key: string, mid: string) {
     return this.json(
       z.object({ pins: pinnedMessage.array() }),
@@ -638,6 +703,12 @@ export class ApiClient {
       shared.toggleReactionRequestSchema.parse({ emoji }),
     );
   }
+  messageReactionDetails(key: string) {
+    return this.json(
+      z.object({ reactions: reactionDetail.array() }),
+      `/api/messages/${segment(key)}/reactions`,
+    );
+  }
   conversationPins(peerId: string) {
     return this.json(
       z.object({ pins: pinnedMessage.array() }),
@@ -670,7 +741,72 @@ export class ApiClient {
       shared.markReadRequestSchema.parse({ messageIds }),
     );
   }
-  upload(body: Blob | ReadableStream<Uint8Array>) {
+  upload(
+    body: Blob | ReadableStream<Uint8Array>,
+    opts?: { onProgress?: (pct: number) => void; signal?: AbortSignal },
+  ) {
+    if (
+      body instanceof Blob &&
+      (opts?.onProgress || opts?.signal) &&
+      typeof XMLHttpRequest !== 'undefined'
+    ) {
+      return new Promise<{ id: string; size: number }>((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        const onAbort = () => {
+          xhr.abort();
+          reject(new ApiError('ABORTED', '已取消上传'));
+        };
+        if (opts.signal?.aborted) {
+          onAbort();
+          return;
+        }
+        opts.signal?.addEventListener('abort', onAbort, { once: true });
+        xhr.open('POST', '/api/attachments');
+        xhr.withCredentials = true;
+        xhr.setRequestHeader(shared.CLIENT_HEADER, shared.CLIENT_HEADER_VALUE);
+        if (this.deviceId) xhr.setRequestHeader(shared.DEVICE_HEADER, this.deviceId);
+        xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+        xhr.upload.onprogress = (ev) => {
+          if (ev.lengthComputable && ev.total > 0) {
+            opts.onProgress?.(Math.min(99, Math.round((ev.loaded / ev.total) * 100)));
+          }
+        };
+        xhr.onerror = () => {
+          opts.signal?.removeEventListener('abort', onAbort);
+          reject(new ApiError('NETWORK_ERROR', '网络请求失败'));
+        };
+        xhr.onabort = () => {
+          opts.signal?.removeEventListener('abort', onAbort);
+          reject(new ApiError('ABORTED', '已取消上传'));
+        };
+        xhr.onload = () => {
+          opts.signal?.removeEventListener('abort', onAbort);
+          let parsedJson: unknown = null;
+          try {
+            parsedJson = JSON.parse(xhr.responseText);
+          } catch {
+            parsedJson = null;
+          }
+          if (xhr.status < 200 || xhr.status >= 300) {
+            const err = z
+              .object({ error: z.object({ code: id, message: id }) })
+              .safeParse(parsedJson).data?.error;
+            reject(
+              new ApiError(err?.code ?? 'HTTP_ERROR', err?.message ?? '服务请求失败', xhr.status),
+            );
+            return;
+          }
+          const ok = z.object({ id, size: z.number().int().positive() }).safeParse(parsedJson);
+          if (!ok.success) {
+            reject(new ApiError('INVALID_RESPONSE', '响应格式错误', xhr.status));
+            return;
+          }
+          opts.onProgress?.(100);
+          resolve(ok.data);
+        };
+        xhr.send(body);
+      });
+    }
     return this.json(
       z.object({ id, size: z.number().int().positive() }),
       '/api/attachments',
@@ -701,6 +837,7 @@ const events = z.discriminatedUnion('type', [
     }),
   ),
   frame('group.deleted', z.object({ groupId: id, id })),
+  frame('group.event', groupSystemEvent),
   frame('group.session_key', z.object({ groupId: id, sessionId: id, senderDeviceId: id })),
   frame('group.message.new', groupMeta),
   frame(
@@ -780,26 +917,43 @@ export function parseWsEvent(text: string): WsEvent | null {
     return null;
   }
 }
+export type WsConnectionStatus = 'connecting' | 'connected' | 'reconnecting' | 'offline';
 // 原生 ping/pong 由浏览器响应；应用层心跳额外检测半开连接。
 export function connectWebSocket(
   deviceId: string,
   onEvent: (event: WsEvent) => void,
   onOpen?: () => void,
+  onStatus?: (status: WsConnectionStatus) => void,
 ) {
   const url = new URL('/ws', location.href);
   url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
   url.searchParams.set('deviceId', deviceId);
   let socket: WebSocket,
     closed = false,
+    hasOpened = false,
     retries = 0,
     retry: ReturnType<typeof setTimeout>,
     pulse: ReturnType<typeof setInterval>;
+
+  function setStatus(next: WsConnectionStatus) {
+    if (!closed) onStatus?.(next);
+  }
+
   function open() {
+    if (closed) return;
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      setStatus('offline');
+      return;
+    }
+    setStatus(hasOpened ? 'reconnecting' : 'connecting');
     const ws = (socket = new WebSocket(url));
     let last = Date.now();
     ws.onopen = () => {
       if (closed) return;
+      hasOpened = true;
       last = Date.now();
+      retries = 0;
+      setStatus('connected');
       pulse = setInterval(() => {
         if (Date.now() - last > 60000) ws.close();
         else if (ws.readyState === 1) ws.send(JSON.stringify({ type: 'ping', data: {} }));
@@ -815,24 +969,51 @@ export function connectWebSocket(
     };
     ws.onclose = () => {
       clearInterval(pulse);
-      if (!closed) retry = setTimeout(open, Math.min(30000, 500 * 2 ** retries++));
+      if (closed) return;
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        setStatus('offline');
+        return;
+      }
+      setStatus('reconnecting');
+      retry = setTimeout(open, Math.min(30000, 500 * 2 ** retries++));
     };
   }
+
+  const handleOffline = () => {
+    clearTimeout(retry);
+    setStatus('offline');
+  };
+  const handleOnline = () => {
+    clearTimeout(retry);
+    retries = 0;
+    if (!socket || socket.readyState === WebSocket.CLOSED || socket.readyState === WebSocket.CLOSING) {
+      open();
+    }
+  };
+  if (typeof window !== 'undefined') {
+    window.addEventListener('offline', handleOffline);
+    window.addEventListener('online', handleOnline);
+  }
+
   open();
   return {
     typing(toUserId: string) {
-      if (socket.readyState === 1)
+      if (socket?.readyState === 1)
         socket.send(JSON.stringify({ type: 'typing', data: { toUserId } }));
     },
     groupTyping(groupId: string) {
-      if (socket.readyState === 1)
+      if (socket?.readyState === 1)
         socket.send(JSON.stringify({ type: 'group.typing', data: { groupId } }));
     },
     close() {
       closed = true;
       clearTimeout(retry);
       clearInterval(pulse);
-      socket.close();
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('offline', handleOffline);
+        window.removeEventListener('online', handleOnline);
+      }
+      socket?.close();
     },
   };
 }

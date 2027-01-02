@@ -27,8 +27,10 @@ import {
   SESSION_DAYS_MIN,
   WS_EVENTS,
   adminFilesQuerySchema,
+  adminResetPasswordRequestSchema,
   adminSettingsSchema,
   burnPolicySchema,
+  changePasswordRequestSchema,
   claimKeysRequestSchema,
   createDeviceRequestSchema,
   createInviteRequestSchema,
@@ -60,6 +62,8 @@ import {
   type MessageReactionSummary,
   type PinnedMessageInfo,
   type PrivateMessageEditItem,
+  type ReactionDetailItem,
+  type ReactionDetailUser,
   type RetentionPolicy,
 } from '@seplex/shared';
 import { defaultConfig, type ServerConfig } from './config.js';
@@ -1480,6 +1484,44 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     };
   });
 
+  app.post('/api/users/me/password', async (req) => {
+    const sess = getSession(req);
+    if (!sess) throw new AppError(401, API_ERROR_CODES.UNAUTHORIZED, '请先登录');
+    const body = parseBody(changePasswordRequestSchema, req.body);
+    const ok = await argon2Verify({
+      password: body.currentPassword,
+      hash: sess.user.password_hash,
+    });
+    if (!ok) {
+      throw new AppError(400, API_ERROR_CODES.VALIDATION_ERROR, '当前密码不正确');
+    }
+    const nextHash = await hashPassword(body.newPassword);
+    db.transaction(() => {
+      db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(nextHash, sess.user.id);
+      // 保留当前会话，使该账号在其他设备的旧登录会话立即失效
+      db.prepare('DELETE FROM sessions WHERE user_id = ? AND id != ?').run(
+        sess.user.id,
+        sess.sessionId,
+      );
+    })();
+    return { ok: true };
+  });
+
+  app.post<{ Params: { id: string } }>('/api/admin/users/:id/reset-password', async (req) => {
+    requireAdmin(req);
+    const body = parseBody(adminResetPasswordRequestSchema, req.body);
+    const target = db.prepare('SELECT id FROM users WHERE id = ?').get(req.params.id) as
+      | { id: string }
+      | undefined;
+    if (!target) throw new AppError(404, API_ERROR_CODES.NOT_FOUND, '用户不存在');
+    const nextHash = await hashPassword(body.newPassword);
+    db.transaction(() => {
+      db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(nextHash, target.id);
+      db.prepare('DELETE FROM sessions WHERE user_id = ?').run(target.id);
+    })();
+    return { ok: true };
+  });
+
   app.get('/api/presence', async (req) => {
     requireUser(req);
     return { onlineUserIds: hub.onlineUserIds() };
@@ -1939,15 +1981,22 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       if (new Set(deviceIds).size !== deviceIds.length) {
         throw new AppError(400, API_ERROR_CODES.VALIDATION_ERROR, '收件设备不能重复');
       }
+      let peerEnvelopeCount = 0;
       for (const did of deviceIds) {
-        if (isSelf && did === senderDeviceId) {
+        if (did === senderDeviceId) {
           throw new AppError(400, API_ERROR_CODES.VALIDATION_ERROR, '不能为当前发送设备重复封装信封');
         }
-        const own = db
-          .prepare('SELECT 1 FROM devices WHERE id = ? AND user_id = ?')
-          .get(did, body.toUserId);
-        if (!own)
-          throw new AppError(400, API_ERROR_CODES.VALIDATION_ERROR, '存在不属于收件人的设备');
+        const devRow = db.prepare('SELECT user_id FROM devices WHERE id = ?').get(did) as
+          | { user_id: string }
+          | undefined;
+        // 允许同时封装给对方设备与发送者自己的其他活跃设备（多端同步）
+        if (!devRow || (devRow.user_id !== body.toUserId && devRow.user_id !== user.id)) {
+          throw new AppError(400, API_ERROR_CODES.VALIDATION_ERROR, '存在不属于收件人或本账号的设备');
+        }
+        if (devRow.user_id === body.toUserId) peerEnvelopeCount++;
+      }
+      if (!isSelf && peerEnvelopeCount === 0) {
+        throw new AppError(400, API_ERROR_CODES.VALIDATION_ERROR, '至少需要一个收件人设备信封');
       }
 
       const attIds = [...new Set(body.attachmentIds ?? [])];
@@ -2023,6 +2072,9 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         recipientDeviceIds: deviceIds,
       };
       hub.sendToUser(body.toUserId, WS_EVENTS.MESSAGE_NEW, notifyData);
+      if (!isSelf) {
+        hub.sendToUser(user.id, WS_EVENTS.MESSAGE_NEW, notifyData);
+      }
 
       reply.code(201);
       return { message: meta };
@@ -2140,10 +2192,10 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
           const meta = messageMeta(row, user.id);
           let envelope: { olmType: 0 | 1; ciphertext: string } | null = null;
           if (
-            direction === 'in' &&
             row.burn_mode === 'off' &&
             row.status !== 'destroyed' &&
-            row.status !== 'recalled'
+            row.status !== 'recalled' &&
+            (direction === 'in' || row.sender_device_id !== deviceId)
           ) {
             const env = db
               .prepare(
@@ -2405,16 +2457,21 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       if (new Set(deviceIds).size !== deviceIds.length) {
         throw new AppError(400, API_ERROR_CODES.VALIDATION_ERROR, '收件设备不能重复');
       }
+      let peerEnvelopeCount = 0;
       for (const did of deviceIds) {
-        if (isSelfEdit && did === senderDeviceId) {
+        if (did === senderDeviceId) {
           throw new AppError(400, API_ERROR_CODES.VALIDATION_ERROR, '不能为当前发送设备重复封装信封');
         }
-        const own = db
-          .prepare('SELECT 1 FROM devices WHERE id = ? AND user_id = ?')
-          .get(did, row.recipient_id);
-        if (!own) {
-          throw new AppError(400, API_ERROR_CODES.VALIDATION_ERROR, '存在不属于收件人的设备');
+        const devRow = db.prepare('SELECT user_id FROM devices WHERE id = ?').get(did) as
+          | { user_id: string }
+          | undefined;
+        if (!devRow || (devRow.user_id !== row.recipient_id && devRow.user_id !== user.id)) {
+          throw new AppError(400, API_ERROR_CODES.VALIDATION_ERROR, '存在不属于收件人或本账号的设备');
         }
+        if (devRow.user_id === row.recipient_id) peerEnvelopeCount++;
+      }
+      if (!isSelfEdit && peerEnvelopeCount === 0) {
+        throw new AppError(400, API_ERROR_CODES.VALIDATION_ERROR, '至少需要一个收件人设备信封');
       }
       const editedAt = toIso(nowMs());
       const nextCount = row.edit_count + 1;
@@ -2532,6 +2589,39 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     hub.sendToUser(row.sender_id, WS_EVENTS.MESSAGE_REACTION, payload);
     hub.sendToUser(row.recipient_id, WS_EVENTS.MESSAGE_REACTION, payload);
     return { reactions: readPrivateReactions(row.id, user.id), active };
+  });
+
+  app.get<{ Params: { id: string } }>('/api/messages/:id/reactions', async (req) => {
+    const user = requireUser(req);
+    const row = db.prepare('SELECT * FROM messages WHERE id = ?').get(req.params.id) as
+      | MessageRow
+      | undefined;
+    if (!row || (row.sender_id !== user.id && row.recipient_id !== user.id)) {
+      throw new AppError(404, API_ERROR_CODES.NOT_FOUND, '消息不存在');
+    }
+    const rows = db
+      .prepare(
+        `SELECT r.emoji, u.id AS userId, u.username, u.display_name AS displayName, u.avatar_id AS avatarId
+         FROM message_reactions r JOIN users u ON u.id = r.user_id
+         WHERE r.message_id = ? ORDER BY r.created_at ASC`,
+      )
+      .all(row.id) as Array<{ emoji: string } & ReactionDetailUser>;
+    const byEmoji = new Map<string, ReactionDetailUser[]>();
+    for (const r of rows) {
+      const list = byEmoji.get(r.emoji) ?? [];
+      list.push({
+        userId: r.userId,
+        username: r.username,
+        displayName: r.displayName ?? null,
+        avatarId: r.avatarId ?? null,
+      });
+      byEmoji.set(r.emoji, list);
+    }
+    const reactions: ReactionDetailItem[] = [...byEmoji.entries()].map(([emoji, users]) => ({
+      emoji,
+      users,
+    }));
+    return { reactions };
   });
 
   // ---------- 私聊 / 收藏夹置顶消息 ----------

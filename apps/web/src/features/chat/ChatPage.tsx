@@ -16,6 +16,7 @@ import {
   Search,
   Trash2,
   Users,
+  WifiOff,
   X,
 } from 'lucide-react';
 import { BrandLogo } from '@/components/ui/brand-logo';
@@ -24,14 +25,17 @@ import { EntityAvatar } from '@/components/ui/entity-avatar';
 import { Input } from '@/components/ui/input';
 import { Toast } from '@/components/ui/toast';
 import { openMessaging } from '@/core/messaging';
-import { connectWebSocket } from '@/core/api';
+import { connectWebSocket, type WsConnectionStatus } from '@/core/api';
 import { api, type Session } from '@/lib/device';
 import { deviceName, explain, userDisplayName } from '@/lib/account';
 import {
   getDraft,
+  getRoomMentions,
   getRoomPreview,
+  searchLocalMessages,
   triggerIncomingNotification,
   useLocalRoomMeta,
+  type LocalSearchEntry,
 } from '@/lib/chat-prefs';
 import { cn } from '@/lib/utils';
 import { listGroups } from './groups';
@@ -66,13 +70,16 @@ function SessionChat({
   onSelfChange,
   onUnreadTotalChange,
 }: ChatProps) {
-  const [hubBase, setHubBase] = useState<Omit<Hub, 'onlineIds' | 'typingMap'>>(),
+  const [hubBase, setHubBase] = useState<
+      Omit<Hub, 'onlineIds' | 'typingMap' | 'connectionStatus'>
+    >(),
     [attempt, retry] = useState(0),
     [failure, fail] = useState(''),
     [notice, notify] = useState('');
   const [version, update] = useState(0);
   const [onlineIds, setOnlineIds] = useState<Set<string>>(() => new Set());
   const [typingMap, setTypingMap] = useState<Map<string, Set<string>>>(() => new Map());
+  const [connectionStatus, setConnectionStatus] = useState<WsConnectionStatus>('connecting');
   const typingTimers = useRef(new Map<string, number>());
 
   useEffect(() => {
@@ -236,7 +243,8 @@ function SessionChat({
                 event.type !== 'group.message.reaction' &&
                 event.type !== 'message.edited' &&
                 event.type !== 'group.message.edited' &&
-                event.type !== 'pin.updated'
+                event.type !== 'pin.updated' &&
+                event.type !== 'group.event'
               ) {
                 refresh();
               }
@@ -250,6 +258,9 @@ function SessionChat({
                 .catch(() => undefined);
               refresh();
               emit({ type: 'refresh' });
+            },
+            (st) => {
+              if (live) setConnectionStatus(st);
             },
           );
         }
@@ -275,8 +286,8 @@ function SessionChat({
   }, [session.deviceId, attempt]);
 
   const hub: Hub | undefined = useMemo(
-    () => (hubBase ? { ...hubBase, onlineIds, typingMap } : undefined),
-    [hubBase, onlineIds, typingMap],
+    () => (hubBase ? { ...hubBase, onlineIds, typingMap, connectionStatus } : undefined),
+    [hubBase, onlineIds, typingMap, connectionStatus],
   );
 
   if (!hub)
@@ -367,8 +378,59 @@ function Directory({
 
   const [items, setItems] = useState<Entry[]>(),
     [room, select] = useState<Room>(),
+    [jumpMsgId, setJumpMsgId] = useState<string>(),
     [dialog, show] = useState<'create' | 'direct'>(),
     [error, setError] = useState('');
+  const [globalHits, setGlobalHits] = useState<LocalSearchEntry[]>([]);
+
+  // 跨会话本地已解密消息搜索（合并 localStorage 群+私聊索引与 IndexedDB 私聊缓存）
+  useEffect(() => {
+    const q = query.trim();
+    if (!q) {
+      setGlobalHits([]);
+      return;
+    }
+    let live = true;
+    const fromIndex = searchLocalMessages(q, 20);
+    const seen = new Set(fromIndex.map((x) => x.id));
+    setGlobalHits(fromIndex);
+    void hub.chat.store
+      .allMessages()
+      .then((cached) => {
+        if (!live) return;
+        const ql = q.toLowerCase();
+        const extra: LocalSearchEntry[] = [];
+        for (const c of cached) {
+          if (seen.has(c.meta.id)) continue;
+          const p = c.payload;
+          const text =
+            p.type === 'file'
+              ? `${p.attachment.filename} ${p.text ?? ''}`
+              : 'text' in p && p.text
+                ? p.text
+                : '';
+          if (text.toLowerCase().includes(ql)) {
+            extra.push({
+              id: c.meta.id,
+              roomKey: c.peerId,
+              sender: c.meta.senderId === self ? '我' : '',
+              text: text.slice(0, 140),
+              at: c.meta.createdAt,
+            });
+          }
+        }
+        if (extra.length > 0) {
+          const merged = [...fromIndex, ...extra]
+            .sort((a, b) => Date.parse(b.at) - Date.parse(a.at))
+            .slice(0, 20);
+          setGlobalHits(merged);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      live = false;
+    };
+  }, [query, hub.chat.store, self]);
 
   const activeRoomRef = useRef<Room | undefined>(room);
   activeRoomRef.current = room;
@@ -611,8 +673,9 @@ function Directory({
   const directCount = items?.filter((i) => !i.group).length ?? 0;
   const groupCount = items?.filter((i) => i.group).length ?? 0;
 
-  function openRoom(r: Entry) {
+  function openRoom(r: Entry, targetMsg?: string) {
     select(r);
+    setJumpMsgId(targetMsg);
     if ((r.unreadCount ?? 0) > 0 || r.manualUnread) {
       setItems((prev) =>
         prev?.map((item) =>
@@ -729,6 +792,28 @@ function Directory({
             </Button>
           </div>
         </header>
+
+        {/* 网络连接状态条（断网/重连时出现） */}
+        {hub.connectionStatus !== 'connected' && (
+          <div
+            role="status"
+            className={cn(
+              'mx-3 mb-2 flex items-center gap-2 rounded-xl px-3 py-1.5 text-xs font-medium',
+              hub.connectionStatus === 'offline'
+                ? 'bg-destructive/12 text-destructive'
+                : 'bg-amber-500/14 text-amber-700 dark:text-amber-300',
+            )}
+          >
+            <WifiOff size={13.5} className="shrink-0" />
+            <span>
+              {hub.connectionStatus === 'offline'
+                ? '网络已断开，等待恢复…'
+                : hub.connectionStatus === 'reconnecting'
+                  ? '连接中断，正在重新连接…'
+                  : '正在建立实时连接…'}
+            </span>
+          </div>
+        )}
 
         {/* 浅灰平涂搜索框 */}
         <div className="px-3 pb-2">
@@ -884,7 +969,7 @@ function Directory({
                 </div>
               ))}
             </div>
-          ) : visible && visible.length === 0 ? (
+          ) : visible && visible.length === 0 && globalHits.length === 0 ? (
             <div className="flex flex-col items-center justify-center px-4 py-12 text-center">
               <div className="grid size-12 place-items-center rounded-2xl bg-muted text-muted-foreground">
                 <MessagesSquare size={22} />
@@ -1061,6 +1146,15 @@ function Directory({
                         </span>
 
                         <span className="flex shrink-0 items-center gap-1">
+                          {getRoomMentions(rk).length > 0 && (
+                            <span
+                              title="有新的 @提及"
+                              aria-label="有新的提及"
+                              className="inline-flex size-[19px] items-center justify-center rounded-full bg-primary text-[11px] font-bold text-primary-foreground"
+                            >
+                              @
+                            </span>
+                          )}
                           {r.pinnedAt && !showUnread && (
                             <Pin
                               size={12}
@@ -1086,6 +1180,45 @@ function Directory({
                   </button>
                 );
               })}
+
+              {/* 跨会话本地已解密聊天记录搜索结果 */}
+              {query.trim() && globalHits.length > 0 && (
+                <div className="mt-3 border-t border-border/70 pt-2.5">
+                  <p className="px-2.5 pb-1.5 text-[11.5px] font-semibold text-muted-foreground">
+                    本地聊天记录（{globalHits.length}）
+                  </p>
+                  <div className="space-y-0.5">
+                    {globalHits.map((hit) => {
+                      const targetEntry = items?.find((e) => roomKey(e) === hit.roomKey);
+                      return (
+                        <button
+                          key={`${hit.roomKey}-${hit.id}`}
+                          type="button"
+                          onClick={() => {
+                            if (targetEntry) {
+                              openRoom(targetEntry, hit.id);
+                            }
+                          }}
+                          className="flex w-full flex-col gap-0.5 rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-[var(--chat-hover)]"
+                        >
+                          <span className="flex items-center justify-between gap-2 text-xs">
+                            <span className="truncate font-medium text-foreground">
+                              {targetEntry?.name ?? '历史会话'}
+                            </span>
+                            <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">
+                              {stamp(hit.at)}
+                            </span>
+                          </span>
+                          <span className="truncate text-xs text-muted-foreground">
+                            {hit.sender ? `${hit.sender}: ` : ''}
+                            {hit.text}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -1099,7 +1232,14 @@ function Directory({
           hub={hub}
           selfUser={selfUser}
           permissions={permissions}
-          targetMessageId={targetRoom === roomKey(room) ? targetMessageId : undefined}
+          targetMessageId={
+            jumpMsgId ?? (targetRoom === roomKey(room) ? targetMessageId : undefined)
+          }
+          onOpenDirect={(peer) => {
+            const existing = items?.find((e) => !e.group && e.id === peer.id);
+            if (existing) openRoom(existing);
+            else enter({ ...peer, group: false });
+          }}
           back={() => select(undefined)}
         />
       ) : (

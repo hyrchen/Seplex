@@ -19,6 +19,7 @@ import {
   CircleAlert,
   Clock,
   Database,
+  KeyRound,
   RefreshCw,
   Search,
   Trash2,
@@ -723,6 +724,8 @@ export function AdminUsers({ selfId }: { selfId: string }) {
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [removing, setRemoving] = useState<AdminUserInfo>();
+  const [resetting, setResetting] = useState<AdminUserInfo>();
+  const [resetPwd, setResetPwd] = useState('');
 
   useEffect(() => {
     let active = true;
@@ -776,6 +779,27 @@ export function AdminUsers({ selfId }: { selfId: string }) {
       setRemoving(undefined);
     } catch (e) {
       setError(explain(e));
+    } finally {
+      setBusyId('');
+    }
+  }
+
+  async function confirmResetPassword(e: FormEvent) {
+    e.preventDefault();
+    if (!resetting || busyId) return;
+    if (resetPwd.length < 10) {
+      setError('新密码长度至少 10 位');
+      return;
+    }
+    setBusyId(resetting.id);
+    setError('');
+    try {
+      await api.adminResetUserPassword(resetting.id, { newPassword: resetPwd });
+      setNotice(`已重置成员「${resetting.username}」的登录密码并使其旧会话失效`);
+      setResetting(undefined);
+      setResetPwd('');
+    } catch (err) {
+      setError(explain(err));
     } finally {
       setBusyId('');
     }
@@ -910,6 +934,20 @@ export function AdminUsers({ selfId }: { selfId: string }) {
                       <Button
                         variant="outline"
                         disabled={!!busyId}
+                        aria-label={`重置 ${u.username} 密码`}
+                        className="h-10 rounded-xl px-3 text-xs"
+                        onClick={() => {
+                          setError('');
+                          setResetPwd('');
+                          setResetting(u);
+                        }}
+                      >
+                        <KeyRound size={14} />
+                        重置密码
+                      </Button>
+                      <Button
+                        variant="outline"
+                        disabled={!!busyId}
                         aria-label={`移除成员 ${u.username}`}
                         className="h-10 rounded-xl border-destructive/35 px-3.5 text-xs text-destructive hover:bg-destructive/10"
                         onClick={() => {
@@ -991,6 +1029,20 @@ export function AdminUsers({ selfId }: { selfId: string }) {
                         <Button
                           variant="ghost"
                           disabled={isSelf || !!busyId}
+                          aria-label={`重置 ${u.username} 密码`}
+                          title="重置登录密码"
+                          className="size-8 min-h-0 min-w-0 rounded-lg p-0 text-muted-foreground hover:bg-muted hover:text-foreground"
+                          onClick={() => {
+                            setError('');
+                            setResetPwd('');
+                            setResetting(u);
+                          }}
+                        >
+                          <KeyRound size={14.5} />
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          disabled={isSelf || !!busyId}
                           aria-label={`移除成员 ${u.username}`}
                           title={`移除成员 ${u.username}`}
                           className="size-8 min-h-0 min-w-0 rounded-lg p-0 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
@@ -1011,6 +1063,55 @@ export function AdminUsers({ selfId }: { selfId: string }) {
           </div>
         </>
       )}
+
+      <Sheet
+        open={!!resetting}
+        onOpenChange={(open) => {
+          if (!open && !busyId) {
+            setResetting(undefined);
+            setResetPwd('');
+            setError('');
+          }
+        }}
+      >
+        <SheetContent>
+          <SheetTitle>重置「{resetting?.username}」的登录密码</SheetTitle>
+          <SheetDescription className="text-pretty">
+            重置后该成员当前所有登录会话将立即失效，需要使用新密码重新登录。
+          </SheetDescription>
+          <form onSubmit={(e) => void confirmResetPassword(e)} className="mt-4 space-y-4">
+            <div className="space-y-1.5">
+              <Label htmlFor="admin-reset-pwd">新密码（至少 10 位）</Label>
+              <Input
+                id="admin-reset-pwd"
+                type="password"
+                autoFocus
+                minLength={10}
+                required
+                disabled={!!busyId}
+                value={resetPwd}
+                onChange={(e) => setResetPwd(e.target.value)}
+                placeholder="输入临时新密码"
+              />
+            </div>
+            {error && (
+              <p role="alert" className="rounded-xl bg-destructive/10 p-3 text-sm text-destructive">
+                {error}
+              </p>
+            )}
+            <div className="flex justify-end gap-2">
+              <SheetClose asChild>
+                <Button type="button" variant="outline" disabled={!!busyId}>
+                  取消
+                </Button>
+              </SheetClose>
+              <Button type="submit" disabled={!!busyId || resetPwd.length < 10}>
+                {busyId ? '正在重置…' : '确认重置'}
+              </Button>
+            </div>
+          </form>
+        </SheetContent>
+      </Sheet>
 
       <Sheet
         open={!!removing}

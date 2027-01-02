@@ -72,13 +72,15 @@ export function useLocalRoomMeta(): number {
   return tick;
 }
 
-// ---------- 2. 聊天壁纸与气泡主题色 ----------
+// ---------- 2. 聊天壁纸、气泡主题色与字号 ----------
 export type WallpaperId = 'linen' | 'mint' | 'ocean' | 'lavender' | 'sunset' | 'minimal' | 'custom';
 export type AccentId = 'cobalt' | 'telegram' | 'emerald' | 'violet' | 'rose';
+export type FontSizeId = 'sm' | 'md' | 'lg';
 
 export interface AppearancePrefs {
   wallpaper: WallpaperId;
   accent: AccentId;
+  fontSize: FontSizeId;
   customWallpaper: string;
   soundEnabled: boolean;
   desktopNotify: boolean;
@@ -88,9 +90,16 @@ const APPEARANCE_KEY = 'seplex_appearance';
 const DEFAULT_APPEARANCE: AppearancePrefs = {
   wallpaper: 'linen',
   accent: 'cobalt',
+  fontSize: 'md',
   customWallpaper: '',
   soundEnabled: true,
   desktopNotify: true,
+};
+
+export const FONT_SIZE_PRESETS: Record<FontSizeId, { label: string; px: string }> = {
+  sm: { label: '小', px: '13.5px' },
+  md: { label: '标准', px: '15px' },
+  lg: { label: '大', px: '16.5px' },
 };
 
 export const ACCENT_PRESETS: Record<
@@ -167,6 +176,8 @@ export function applyAppearance(prefs: AppearancePrefs) {
   root.style.setProperty('--accent-light-hover', preset.lightHover);
   root.style.setProperty('--accent-dark', preset.dark);
   root.style.setProperty('--accent-dark-hover', preset.darkHover);
+  const fsPreset = FONT_SIZE_PRESETS[prefs.fontSize] ?? FONT_SIZE_PRESETS.md;
+  root.style.setProperty('--chat-font-size', fsPreset.px);
   if (prefs.wallpaper === 'custom' && prefs.customWallpaper) {
     root.style.setProperty('--custom-wallpaper', `url("${prefs.customWallpaper}")`);
   } else {
@@ -282,4 +293,157 @@ export function triggerIncomingNotification(opts: {
   } catch {
     // ignore
   }
+}
+
+// ---------- 4. 最近使用表情 ----------
+const RECENT_EMOJI_KEY = 'seplex_recent_emojis';
+export function getRecentEmojis(): string[] {
+  try {
+    const raw = localStorage.getItem(RECENT_EMOJI_KEY);
+    if (!raw) return [];
+    const arr = JSON.parse(raw);
+    return Array.isArray(arr) ? arr.filter((x): x is string => typeof x === 'string').slice(0, 18) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function recordRecentEmoji(emoji: string): string[] {
+  const next = [emoji, ...getRecentEmojis().filter((e) => e !== emoji)].slice(0, 18);
+  try {
+    localStorage.setItem(RECENT_EMOJI_KEY, JSON.stringify(next));
+  } catch {
+    // ignore
+  }
+  return next;
+}
+
+// ---------- 5. 未读 @提及 追踪（按房间） ----------
+const MENTION_PREFIX = 'seplex_mentions:';
+export function getRoomMentions(roomKey: string): string[] {
+  try {
+    const raw = localStorage.getItem(MENTION_PREFIX + roomKey);
+    if (!raw) return [];
+    const arr = JSON.parse(raw);
+    return Array.isArray(arr) ? arr.filter((x): x is string => typeof x === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+export function addRoomMention(roomKey: string, messageId: string) {
+  const cur = getRoomMentions(roomKey);
+  if (cur.includes(messageId)) return;
+  const next = [...cur, messageId].slice(-50);
+  try {
+    localStorage.setItem(MENTION_PREFIX + roomKey, JSON.stringify(next));
+    notifyLocalChange();
+  } catch {
+    // ignore
+  }
+}
+
+export function removeRoomMention(roomKey: string, messageId: string) {
+  const cur = getRoomMentions(roomKey);
+  if (!cur.includes(messageId)) return;
+  const next = cur.filter((id) => id !== messageId);
+  try {
+    if (next.length > 0) localStorage.setItem(MENTION_PREFIX + roomKey, JSON.stringify(next));
+    else localStorage.removeItem(MENTION_PREFIX + roomKey);
+    notifyLocalChange();
+  } catch {
+    // ignore
+  }
+}
+
+export function clearRoomMentions(roomKey: string) {
+  try {
+    if (localStorage.getItem(MENTION_PREFIX + roomKey)) {
+      localStorage.removeItem(MENTION_PREFIX + roomKey);
+      notifyLocalChange();
+    }
+  } catch {
+    // ignore
+  }
+}
+
+// ---------- 6. 跨会话本地已解密消息索引（纯本地存储，零服务端明文） ----------
+export interface LocalSearchEntry {
+  id: string;
+  roomKey: string;
+  sender: string;
+  text: string;
+  at: string;
+}
+
+const SEARCH_INDEX_KEY = 'seplex_search_index_v1';
+const SEARCH_INDEX_MAX = 600;
+let searchIndexCache: Map<string, LocalSearchEntry> | null = null;
+
+function loadSearchIndex(): Map<string, LocalSearchEntry> {
+  if (searchIndexCache) return searchIndexCache;
+  const map = new Map<string, LocalSearchEntry>();
+  try {
+    const raw = localStorage.getItem(SEARCH_INDEX_KEY);
+    if (raw) {
+      const arr = JSON.parse(raw) as LocalSearchEntry[];
+      if (Array.isArray(arr)) {
+        for (const item of arr) {
+          if (item && typeof item.id === 'string' && typeof item.text === 'string') {
+            map.set(item.id, item);
+          }
+        }
+      }
+    }
+  } catch {
+    // ignore
+  }
+  searchIndexCache = map;
+  return map;
+}
+
+let searchFlushTimer: number | null = null;
+function scheduleSearchFlush() {
+  if (searchFlushTimer !== null) return;
+  searchFlushTimer = window.setTimeout(() => {
+    searchFlushTimer = null;
+    if (!searchIndexCache) return;
+    try {
+      const sorted = [...searchIndexCache.values()]
+        .sort((a, b) => Date.parse(b.at) - Date.parse(a.at))
+        .slice(0, SEARCH_INDEX_MAX);
+      searchIndexCache = new Map(sorted.map((x) => [x.id, x]));
+      localStorage.setItem(SEARCH_INDEX_KEY, JSON.stringify(sorted));
+    } catch {
+      // ignore
+    }
+  }, 400);
+}
+
+export function indexLocalMessage(entry: LocalSearchEntry) {
+  if (!entry.text.trim()) return;
+  const map = loadSearchIndex();
+  const prev = map.get(entry.id);
+  if (prev && prev.text === entry.text && prev.sender === entry.sender) return;
+  map.set(entry.id, { ...entry, text: entry.text.slice(0, 400) });
+  scheduleSearchFlush();
+}
+
+export function removeLocalIndexedMessage(id: string) {
+  const map = loadSearchIndex();
+  if (!map.has(id)) return;
+  map.delete(id);
+  scheduleSearchFlush();
+}
+
+export function searchLocalMessages(query: string, limit = 25): LocalSearchEntry[] {
+  const q = query.trim().toLowerCase();
+  if (!q) return [];
+  const map = loadSearchIndex();
+  const hits: LocalSearchEntry[] = [];
+  for (const item of map.values()) {
+    if (item.text.toLowerCase().includes(q)) hits.push(item);
+  }
+  hits.sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
+  return hits.slice(0, limit);
 }
