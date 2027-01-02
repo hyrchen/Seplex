@@ -166,6 +166,7 @@ export function Conversation({
     [error, fail] = useState(''),
     [verify, show] = useState(false),
     [infoOpen, setInfoOpen] = useState(false),
+    [infoModalOpen, setInfoModalOpen] = useState(false),
     [showJump, setShowJump] = useState(false);
   const [revision, keys] = useState(0),
     [ready, loaded] = useState(false),
@@ -1362,11 +1363,7 @@ export function Conversation({
           >
             <ArrowLeft size={20} />
           </Button>
-          <button
-            type="button"
-            onClick={() => setInfoOpen((v) => !v)}
-            className="flex min-w-0 flex-1 items-center gap-2.5 rounded-2xl px-1.5 py-1 text-left transition-colors hover:bg-muted/70"
-          >
+          <div className="flex min-w-0 flex-1 items-center gap-2.5 px-1.5 py-1 text-left">
             <span className="relative shrink-0">
               {room.saved ? (
                 <span className="grid size-9 place-items-center rounded-full bg-gradient-to-br from-sky-500 to-blue-600 text-white shadow-xs">
@@ -1443,7 +1440,7 @@ export function Conversation({
                 )}
               </p>
             </div>
-          </button>
+          </div>
 
           <div className="flex shrink-0 items-center gap-0.5">
             <Button
@@ -1500,7 +1497,7 @@ export function Conversation({
                 hub={hub}
                 self={self}
                 group={group}
-                onOpenInfo={() => setInfoOpen(true)}
+                onOpenInfo={() => setInfoModalOpen(true)}
                 updated={() => {
                   updateGroup();
                   hub.refresh();
@@ -1832,7 +1829,7 @@ export function Conversation({
                   </div>
                 )}
 
-                {!messages.length && !pendingMsgs.length && !visibleError && (
+                {!timeline.length && !pendingMsgs.length && !visibleError && (
                   <div className="flex flex-col items-center justify-center py-16 text-center">
                     <div className="tg-glass rounded-3xl border border-border/50 px-6 py-5 shadow-sm">
                       <MessageSquare size={22} className="mx-auto text-primary" />
@@ -1861,9 +1858,16 @@ export function Conversation({
                           </div>
                         )}
                         <div className="my-2 flex justify-center">
-                          <span className="rounded-full bg-[var(--bubble-system)] px-3 py-1 text-[11.5px] text-[var(--bubble-system-text)] backdrop-blur-md">
-                            {formatGroupEvent(item.event)}
-                          </span>
+                          <div className="inline-flex items-center gap-2 rounded-full bg-[var(--bubble-system)] px-3.5 py-1 text-xs text-[var(--bubble-system-text)] backdrop-blur-md">
+                            <span>{formatGroupEvent(item.event)}</span>
+                            <time
+                              className="text-[11px] opacity-80 tabular-nums"
+                              dateTime={item.event.createdAt}
+                              title={formatDateTime(item.event.createdAt)}
+                            >
+                              {timeOnly(item.event.createdAt)}
+                            </time>
+                          </div>
                         </div>
                       </div>
                     );
@@ -2207,6 +2211,7 @@ export function Conversation({
                 hasMoreHistory={!!cursor}
                 loadingHistory={loading}
                 onLoadMoreHistory={() => cursor && void load(cursor)}
+                onJumpToMessage={(id) => void jumpToMessage(id)}
                 back={back}
                 updated={() => {
                   updateGroup();
@@ -2217,6 +2222,30 @@ export function Conversation({
             </div>
           </div>
         </>
+      )}
+
+      {/* 群聊信息居中弹窗（与侧边栏内容一致，由三点菜单打开） */}
+      {infoModalOpen && (
+        <RoomInfoPanel
+          variant="modal"
+          room={room}
+          group={group}
+          hub={hub}
+          self={self}
+          selfRole={selfUser.role}
+          messages={messages}
+          payloads={resolvedPayloads}
+          hasMoreHistory={!!cursor}
+          loadingHistory={loading}
+          onLoadMoreHistory={() => cursor && void load(cursor)}
+          onJumpToMessage={(id) => void jumpToMessage(id)}
+          back={back}
+          updated={() => {
+            updateGroup();
+            hub.refresh();
+          }}
+          close={() => setInfoModalOpen(false)}
+        />
       )}
 
       {/* Telegram 风格二级菜单 */}

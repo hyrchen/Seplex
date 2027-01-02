@@ -1,4 +1,5 @@
 import { useState, useEffect, useMemo, useRef } from 'react';
+import { Dialog as DialogPrimitive } from 'radix-ui';
 import {
   GROUP_AUTO_CLEAR_DAYS_MAX,
   GROUP_AUTO_CLEAR_DAYS_MIN,
@@ -543,6 +544,7 @@ export function RoomInfoPanel({
   back,
   updated,
   close,
+  variant = 'sidebar',
 }: {
   room: Room;
   group?: GroupDetail;
@@ -558,6 +560,7 @@ export function RoomInfoPanel({
   back: () => void;
   updated: () => void;
   close: () => void;
+  variant?: 'sidebar' | 'modal';
 }) {
   const [panel, show] = useState<
       | 'rename'
@@ -588,7 +591,7 @@ export function RoomInfoPanel({
   function jumpToOriginal(messageId: string) {
     if (!onJumpToMessage) return;
     onJumpToMessage(messageId);
-    if (typeof window !== 'undefined' && window.innerWidth < 1280) close();
+    if (variant === 'modal' || (typeof window !== 'undefined' && window.innerWidth < 1280)) close();
   }
 
   const owner = !!group && group.ownerId === self;
@@ -855,40 +858,7 @@ export function RoomInfoPanel({
     burns: `阅后即焚（${shared.burns.length}）`,
   };
 
-  return (
-    <aside aria-label="会话详情" className="flex h-full w-full flex-col bg-card">
-      <header className="flex h-15 shrink-0 items-center justify-between gap-2 border-b border-border/80 px-3">
-        <div className="flex min-w-0 items-center gap-1.5">
-          {activeCategory && (
-            <Button
-              variant="ghost"
-              aria-label="返回会话信息"
-              className="size-8 min-h-0 min-w-0 rounded-full p-0 text-muted-foreground"
-              onClick={() => setActiveCategory(null)}
-            >
-              <ArrowLeft size={17} />
-            </Button>
-          )}
-          <h3 className="truncate px-1 text-[15px] font-semibold">
-            {activeCategory
-              ? categoryTitles[activeCategory]
-              : room.group
-                ? '群聊信息'
-                : '联系人信息'}
-          </h3>
-        </div>
-        <Button
-          variant="ghost"
-          aria-label="关闭详情栏"
-          className="size-9 min-h-0 min-w-0 rounded-full p-0 text-muted-foreground"
-          onClick={close}
-        >
-          <X size={18} />
-        </Button>
-      </header>
-
-      {/* 二级分类详情视图 */}
-      {activeCategory ? (
+  const body = activeCategory ? (
         <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-3">
           {hasMoreHistory && (
             <div className="mb-3 flex justify-center">
@@ -1233,9 +1203,24 @@ export function RoomInfoPanel({
                 </>
               )}
             </div>
-            <h4 className="mt-3.5 max-w-full truncate text-lg font-bold">
-              {group?.name ?? room.name}
-            </h4>
+            <div className="group/name mt-3 flex w-full items-center justify-center py-0.5">
+              <div className="relative inline-flex max-w-[calc(100%-3rem)] items-center">
+                <h4 className="truncate text-lg font-bold" title={group?.name ?? room.name}>
+                  {group?.name ?? room.name}
+                </h4>
+                {isManager && (
+                  <button
+                    type="button"
+                    onClick={editName}
+                    title="修改群名"
+                    aria-label="修改群名"
+                    className="absolute top-1/2 left-full ml-1 grid size-7 -translate-y-1/2 shrink-0 place-items-center rounded-full text-muted-foreground opacity-0 transition-opacity group-hover/name:opacity-100 hover:bg-muted hover:text-foreground focus-visible:opacity-100 [@media(hover:none)]:opacity-100"
+                  >
+                    <Pencil size={14} />
+                  </button>
+                )}
+              </div>
+            </div>
             <p className="mt-1 text-xs text-muted-foreground">
               {room.saved
                 ? '个人加密备忘录'
@@ -1286,15 +1271,26 @@ export function RoomInfoPanel({
               </Button>
             )}
 
-            {isManager && (
-              <div className="mt-4 grid w-full grid-cols-2 gap-2">
-                <Button variant="outline" className="h-9 rounded-xl text-xs" onClick={editName}>
-                  <Pencil size={14} />
-                  修改群名
-                </Button>
-                <Button className="h-9 rounded-xl text-xs" onClick={() => show('add')}>
-                  <UserPlus size={14} />
-                  添加成员
+            {room.group && group && (
+              <div
+                className={cn(
+                  'mt-4 grid w-full gap-2',
+                  isManager ? 'grid-cols-2' : 'grid-cols-1',
+                )}
+              >
+                {isManager && (
+                  <Button className="h-9 rounded-xl text-xs" onClick={() => show('add')}>
+                    <UserPlus size={14} />
+                    添加成员
+                  </Button>
+                )}
+                <Button
+                  variant="outline"
+                  className="h-9 rounded-xl border-destructive/30 text-xs text-destructive hover:border-destructive/50 hover:bg-destructive/10 hover:text-destructive"
+                  onClick={() => show('leave')}
+                >
+                  <LogOut size={14} />
+                  退出群聊
                 </Button>
               </div>
             )}
@@ -1637,20 +1633,10 @@ export function RoomInfoPanel({
             </div>
           )}
         </div>
-      )}
+      );
 
-      {!activeCategory && room.group && group && (
-        <div className="shrink-0 border-t border-border/70 p-3">
-          <Button
-            variant="ghost"
-            className="w-full rounded-xl text-destructive hover:bg-destructive/10 hover:text-destructive"
-            onClick={() => show('leave')}
-          >
-            <LogOut size={16} />
-            退出群聊
-          </Button>
-        </div>
-      )}
+  const subModals = (
+    <>
 
       {panel === 'verify' && (
         <Verify
@@ -1809,6 +1795,97 @@ export function RoomInfoPanel({
           }}
         />
       )}
+    </>
+  );
+
+  if (variant === 'modal') {
+    return (
+      <>
+        <DialogPrimitive.Root
+          open
+          onOpenChange={(open) => {
+            if (!open && !panel) close();
+          }}
+        >
+          <DialogPrimitive.Portal>
+            <DialogPrimitive.Overlay className="fixed inset-0 z-30 bg-black/42 backdrop-blur-[3px]" />
+            <DialogPrimitive.Content
+              aria-label="会话详情"
+              className="tg-animate-pop tg-dialog-shadow fixed top-1/2 left-1/2 z-40 flex max-h-[85dvh] w-[min(25rem,92vw)] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-[24px] border border-border/70 bg-card outline-none"
+            >
+              <DialogPrimitive.Title className="sr-only">
+                {activeCategory
+                  ? categoryTitles[activeCategory]
+                  : room.group
+                    ? '群聊信息'
+                    : '联系人信息'}
+              </DialogPrimitive.Title>
+              <DialogPrimitive.Description className="sr-only">
+                {room.group ? '查看群聊信息、共享内容与成员列表' : '查看联系人信息与共享内容'}
+              </DialogPrimitive.Description>
+              {activeCategory && (
+                <header className="flex h-14 shrink-0 items-center gap-1.5 border-b border-border/80 px-3 pr-12">
+                  <Button
+                    variant="ghost"
+                    aria-label="返回会话信息"
+                    className="size-8 min-h-0 min-w-0 rounded-full p-0 text-muted-foreground"
+                    onClick={() => setActiveCategory(null)}
+                  >
+                    <ArrowLeft size={17} />
+                  </Button>
+                  <h3 className="truncate px-1 text-[15px] font-semibold">
+                    {categoryTitles[activeCategory]}
+                  </h3>
+                </header>
+              )}
+              <DialogPrimitive.Close
+                aria-label="关闭会话信息"
+                className="absolute top-3 right-3 z-10 grid size-8 place-items-center rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+              >
+                <X size={18} />
+              </DialogPrimitive.Close>
+              {body}
+            </DialogPrimitive.Content>
+          </DialogPrimitive.Portal>
+        </DialogPrimitive.Root>
+        {subModals}
+      </>
+    );
+  }
+
+  return (
+    <aside aria-label="会话详情" className="flex h-full w-full flex-col bg-card">
+      <header className="flex h-15 shrink-0 items-center justify-between gap-2 border-b border-border/80 px-3">
+        <div className="flex min-w-0 items-center gap-1.5">
+          {activeCategory && (
+            <Button
+              variant="ghost"
+              aria-label="返回会话信息"
+              className="size-8 min-h-0 min-w-0 rounded-full p-0 text-muted-foreground"
+              onClick={() => setActiveCategory(null)}
+            >
+              <ArrowLeft size={17} />
+            </Button>
+          )}
+          <h3 className="truncate px-1 text-[15px] font-semibold">
+            {activeCategory
+              ? categoryTitles[activeCategory]
+              : room.group
+                ? '群聊信息'
+                : '联系人信息'}
+          </h3>
+        </div>
+        <Button
+          variant="ghost"
+          aria-label="关闭详情栏"
+          className="size-9 min-h-0 min-w-0 rounded-full p-0 text-muted-foreground"
+          onClick={close}
+        >
+          <X size={18} />
+        </Button>
+      </header>
+      {body}
+      {subModals}
     </aside>
   );
 }
@@ -1855,7 +1932,7 @@ export function Management({
         <DropdownMenuContent align="end">
           <DropdownMenuItem onSelect={onOpenInfo}>
             <Users size={16} />
-            查看成员与共享内容
+            查看群聊信息
           </DropdownMenuItem>
           {isManager && (
             <>
