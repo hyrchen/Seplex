@@ -18,6 +18,7 @@ import {
   ChevronUp,
   Clock,
   Copy,
+  Ellipsis,
   Forward,
   Info,
   List,
@@ -66,7 +67,7 @@ import {
   type Hub,
   type Signal,
 } from './model';
-import { Management, RoomInfoPanel } from './People';
+import { RoomInfoPanel } from './People';
 import { Verify } from './Verify';
 import { MessageBubble } from './MessageBubble';
 import { Composer } from './Composer';
@@ -1493,17 +1494,20 @@ export function Conversation({
               <Info size={19} className="xl:hidden" />
             </Button>
             {group && (
-              <Management
-                hub={hub}
-                self={self}
-                group={group}
-                onOpenInfo={() => setInfoModalOpen(true)}
-                updated={() => {
-                  updateGroup();
-                  hub.refresh();
-                }}
-                back={back}
-              />
+              <Button
+                aria-label="查看群聊信息"
+                title="查看群聊信息"
+                variant="ghost"
+                className={cn(
+                  'size-11 min-h-0 min-w-0 rounded-full p-0 md:size-9',
+                  infoModalOpen
+                    ? 'bg-accent text-primary'
+                    : 'text-muted-foreground hover:text-foreground',
+                )}
+                onClick={() => setInfoModalOpen(true)}
+              >
+                <Ellipsis size={19} />
+              </Button>
             )}
           </div>
         </header>
@@ -2224,7 +2228,7 @@ export function Conversation({
         </>
       )}
 
-      {/* 群聊信息居中弹窗（与侧边栏内容一致，由三点菜单打开） */}
+      {/* 群聊信息居中弹窗（与侧边栏内容一致，由三点按钮打开） */}
       {infoModalOpen && (
         <RoomInfoPanel
           variant="modal"
