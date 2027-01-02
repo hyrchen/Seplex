@@ -102,6 +102,12 @@ export function Composer({
       return;
     }
     const url = URL.createObjectURL(draftFile);
+    // 对象 URL 不应包含 HTML 元字符；发现异常时放弃预览，避免 DOM 来源文本被解释为 HTML
+    if (/["'&<>]/.test(url)) {
+      URL.revokeObjectURL(url);
+      setDraftPreview('');
+      return;
+    }
     setDraftPreview(url);
     return () => URL.revokeObjectURL(url);
   }, [draftFile]);
