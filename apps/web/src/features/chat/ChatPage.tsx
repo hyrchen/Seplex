@@ -208,7 +208,8 @@ function SessionChat({
               if (event.type === 'user.updated') {
                 if (event.data.userId === session.user.id) {
                   onSelfChange?.({
-                    ...session.user,
+                    id: event.data.userId,
+                    username: event.data.username,
                     avatarId: event.data.avatarId,
                     displayName: event.data.displayName,
                     bio: event.data.bio,

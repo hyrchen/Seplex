@@ -52,6 +52,7 @@ import {
   toggleReactionRequestSchema,
   updateAdminGroupRequestSchema,
   updateAdminUserRoleRequestSchema,
+  updateAdminUserUsernameRequestSchema,
   updateProfileRequestSchema,
   updateRoomPreferenceRequestSchema,
   type AdminFileInfo,
@@ -1175,10 +1176,47 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     db.prepare('UPDATE users SET role = ? WHERE id = ?').run(role, target.id);
     hub.broadcastAll(WS_EVENTS.USER_UPDATED, {
       userId: target.id,
+      username: target.username,
       displayName: target.display_name ?? null,
       bio: target.bio ?? null,
       avatarId: target.avatar_id ?? null,
       role,
+    });
+    const updatedUser = db
+      .prepare(
+        `SELECT u.id, u.username, u.role, u.avatar_id AS avatarId, u.created_at AS createdAt,
+          (SELECT COUNT(*) FROM devices WHERE user_id = u.id) AS deviceCount,
+          (SELECT COUNT(*) FROM group_members WHERE user_id = u.id) AS groupCount,
+          (SELECT COUNT(*) FROM messages WHERE sender_id = u.id) +
+            (SELECT COUNT(*) FROM group_messages WHERE sender_id = u.id) AS messageCount
+         FROM users u WHERE u.id = ?`,
+      )
+      .get(target.id) as AdminUserInfo;
+    return { user: updatedUser };
+  });
+
+  app.patch<{ Params: { id: string } }>('/api/admin/users/:id/username', async (req) => {
+    requireAdmin(req);
+    const { username } = parseBody(updateAdminUserUsernameRequestSchema, req.body);
+    const target = db
+      .prepare('SELECT id, username, display_name, bio, role, avatar_id, created_at FROM users WHERE id = ?')
+      .get(req.params.id) as UserRow | undefined;
+    if (!target) throw new AppError(404, API_ERROR_CODES.NOT_FOUND, '成员不存在');
+    try {
+      db.prepare('UPDATE users SET username = ? WHERE id = ?').run(username, target.id);
+    } catch (err) {
+      if ((err as { code?: string }).code === 'SQLITE_CONSTRAINT_UNIQUE') {
+        throw new AppError(409, API_ERROR_CODES.USERNAME_TAKEN, '用户名已存在');
+      }
+      throw err;
+    }
+    hub.broadcastAll(WS_EVENTS.USER_UPDATED, {
+      userId: target.id,
+      username,
+      displayName: target.display_name ?? null,
+      bio: target.bio ?? null,
+      avatarId: target.avatar_id ?? null,
+      role: target.role,
     });
     const updatedUser = db
       .prepare(
@@ -1472,6 +1510,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     unlinkAvatar(user.avatar_id ?? null);
     hub.broadcastAll(WS_EVENTS.USER_UPDATED, {
       userId: user.id,
+      username: user.username,
       displayName: user.display_name,
       bio: user.bio,
       avatarId,
@@ -1486,6 +1525,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     unlinkAvatar(user.avatar_id ?? null);
     hub.broadcastAll(WS_EVENTS.USER_UPDATED, {
       userId: user.id,
+      username: user.username,
       displayName: user.display_name,
       bio: user.bio,
       avatarId: null,
@@ -1497,6 +1537,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   app.patch('/api/users/me/profile', async (req) => {
     const user = requireUser(req);
     const body = parseBody(updateProfileRequestSchema, req.body);
+    const nextUsername = body.username === undefined ? user.username : body.username;
     const nextDisplayName =
       body.displayName === undefined
         ? user.display_name
@@ -1509,20 +1550,34 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         : body.bio && body.bio.trim()
           ? body.bio.trim()
           : null;
-    db.prepare('UPDATE users SET display_name = ?, bio = ? WHERE id = ?').run(
-      nextDisplayName,
-      nextBio,
-      user.id,
-    );
+    try {
+      db.prepare('UPDATE users SET username = ?, display_name = ?, bio = ? WHERE id = ?').run(
+        nextUsername,
+        nextDisplayName,
+        nextBio,
+        user.id,
+      );
+    } catch (err) {
+      if ((err as { code?: string }).code === 'SQLITE_CONSTRAINT_UNIQUE') {
+        throw new AppError(409, API_ERROR_CODES.USERNAME_TAKEN, '用户名已存在');
+      }
+      throw err;
+    }
     hub.broadcastAll(WS_EVENTS.USER_UPDATED, {
       userId: user.id,
+      username: nextUsername,
       displayName: nextDisplayName,
       bio: nextBio,
       avatarId: user.avatar_id,
       role: user.role,
     });
     return {
-      user: publicUser({ ...user, display_name: nextDisplayName, bio: nextBio }),
+      user: publicUser({
+        ...user,
+        username: nextUsername,
+        display_name: nextDisplayName,
+        bio: nextBio,
+      }),
     };
   });
 

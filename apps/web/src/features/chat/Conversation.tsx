@@ -458,6 +458,7 @@ export function Conversation({
           break;
         case 'user.updated':
           loadDirectory();
+          updateGroup();
           break;
         case 'group.deleted':
           if (room.group && e.data.groupId === room.id) leave();

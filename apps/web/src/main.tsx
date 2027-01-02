@@ -186,6 +186,7 @@ function Shell({
             session={session}
             onTitleChange={onTitleChange}
             onPermissionsChange={onPermissionsChange}
+            onUserChange={onUserChange}
           />
         ) : (
           <ChatPage

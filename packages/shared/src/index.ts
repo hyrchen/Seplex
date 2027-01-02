@@ -138,12 +138,16 @@ export type PublicUser = z.infer<typeof publicUserSchema>;
 
 export const updateProfileRequestSchema = z
   .object({
+    username: usernameSchema.optional(),
     displayName: z.string().trim().max(48).nullable().optional(),
     bio: z.string().trim().max(200).nullable().optional(),
   })
-  .refine((v) => v.displayName !== undefined || v.bio !== undefined, {
-    message: '请至少修改一项个人资料',
-  });
+  .refine(
+    (v) => v.username !== undefined || v.displayName !== undefined || v.bio !== undefined,
+    {
+      message: '请至少修改一项个人资料',
+    },
+  );
 export type UpdateProfileRequest = z.infer<typeof updateProfileRequestSchema>;
 
 export const updateRoomPreferenceRequestSchema = z
@@ -409,6 +413,11 @@ export const updateAdminUserRoleRequestSchema = z.object({
   role: userRoleSchema,
 });
 export type UpdateAdminUserRoleRequest = z.infer<typeof updateAdminUserRoleRequestSchema>;
+
+export const updateAdminUserUsernameRequestSchema = z.object({
+  username: usernameSchema,
+});
+export type UpdateAdminUserUsernameRequest = z.infer<typeof updateAdminUserUsernameRequestSchema>;
 
 export const changePasswordRequestSchema = z.object({
   currentPassword: z.string().min(1),
@@ -864,6 +873,7 @@ export interface WsEventData {
   };
   'user.updated': {
     userId: string;
+    username: string;
     displayName: string | null;
     bio: string | null;
     avatarId: string | null;

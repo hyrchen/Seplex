@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import type { MemberPermissions, PublicUser } from '@seplex/shared';
+import { usernameSchema, type MemberPermissions, type PublicUser } from '@seplex/shared';
 import {
   Bell,
   Camera,
@@ -117,6 +117,7 @@ export function UserProfilePage({
   const avatarPicker = useRef<HTMLInputElement>(null);
   const wallpaperPicker = useRef<HTMLInputElement>(null);
 
+  const [username, setUsername] = useState(user.username);
   const [displayName, setDisplayName] = useState(user.displayName ?? '');
   const [bio, setBio] = useState(user.bio ?? '');
   const [profileBusy, setProfileBusy] = useState(false);
@@ -126,9 +127,10 @@ export function UserProfilePage({
   const [pwdBusy, setPwdBusy] = useState(false);
 
   useEffect(() => {
+    setUsername(user.username);
     setDisplayName(user.displayName ?? '');
     setBio(user.bio ?? '');
-  }, [user.displayName, user.bio]);
+  }, [user.username, user.displayName, user.bio]);
 
   const sections = [
     { id: 'account' as const, label: '个人资料与偏好', Icon: UserRound },
@@ -214,10 +216,19 @@ export function UserProfilePage({
   async function saveProfile(e: React.FormEvent) {
     e.preventDefault();
     if (profileBusy) return;
+    const nextUsername = username.trim();
+    if (nextUsername !== user.username) {
+      const parsed = usernameSchema.safeParse(nextUsername);
+      if (!parsed.success) {
+        setError(parsed.error.issues[0]?.message ?? '用户名格式不正确');
+        return;
+      }
+    }
     setProfileBusy(true);
     setError('');
     try {
       const { user: updated } = await api.updateMyProfile({
+        ...(nextUsername !== user.username ? { username: nextUsername } : {}),
         displayName: displayName.trim() || null,
         bio: bio.trim() || null,
       });
@@ -491,9 +502,27 @@ export function UserProfilePage({
                 </div>
               </div>
 
-              {/* 个人昵称与简介 */}
+              {/* 用户名、显示昵称与简介 */}
               <form onSubmit={(e) => void saveProfile(e)} className="grid gap-4 py-6">
                 <div className="grid gap-4 sm:grid-cols-2">
+                  <div className="space-y-1.5">
+                    <Label htmlFor="profile-username" className="text-sm font-medium">
+                      登录用户名
+                    </Label>
+                    <Input
+                      id="profile-username"
+                      minLength={3}
+                      maxLength={32}
+                      required
+                      autoComplete="username"
+                      disabled={profileBusy}
+                      value={username}
+                      onChange={(e) => setUsername(e.target.value)}
+                    />
+                    <p className="text-xs text-muted-foreground">
+                      3–32 位字母、数字或下划线，用于登录与 @提及。
+                    </p>
+                  </div>
                   <div className="space-y-1.5">
                     <Label htmlFor="profile-display-name" className="text-sm font-medium">
                       显示昵称
@@ -501,38 +530,39 @@ export function UserProfilePage({
                     <Input
                       id="profile-display-name"
                       maxLength={48}
-                      placeholder={user.username}
+                      placeholder={username.trim() || user.username}
                       disabled={profileBusy}
                       value={displayName}
                       onChange={(e) => setDisplayName(e.target.value)}
                     />
                     <p className="text-xs text-muted-foreground">
-                      留空则显示登录用户名 @{user.username}。
+                      留空则显示登录用户名 @{username.trim() || user.username}。
                     </p>
                   </div>
-                  <div className="space-y-1.5">
-                    <Label htmlFor="profile-bio" className="text-sm font-medium">
-                      个人简介
-                    </Label>
-                    <Input
-                      id="profile-bio"
-                      maxLength={200}
-                      placeholder="写一句签名或简介…"
-                      disabled={profileBusy}
-                      value={bio}
-                      onChange={(e) => setBio(e.target.value)}
-                    />
-                    <p className="text-xs text-muted-foreground">
-                      展示在联系人与群成员详情栏中。
-                    </p>
-                  </div>
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="profile-bio" className="text-sm font-medium">
+                    个人简介
+                  </Label>
+                  <Input
+                    id="profile-bio"
+                    maxLength={200}
+                    placeholder="写一句签名或简介…"
+                    disabled={profileBusy}
+                    value={bio}
+                    onChange={(e) => setBio(e.target.value)}
+                  />
+                  <p className="text-xs text-muted-foreground">
+                    展示在联系人与群成员详情栏中。
+                  </p>
                 </div>
                 <div className="flex justify-end">
                   <Button
                     type="submit"
                     disabled={
                       profileBusy ||
-                      (displayName.trim() === (user.displayName ?? '') &&
+                      (username.trim() === user.username &&
+                        displayName.trim() === (user.displayName ?? '') &&
                         bio.trim() === (user.bio ?? ''))
                     }
                     className="h-9 min-h-0 rounded-xl px-4 text-xs"
@@ -1122,10 +1152,12 @@ export function AdminConsolePage({
   session,
   onTitleChange,
   onPermissionsChange,
+  onUserChange,
 }: {
   session: Session;
   onTitleChange?: (title: string) => void;
   onPermissionsChange?: (perms: MemberPermissions) => void;
+  onUserChange?: (user: PublicUser) => void;
 }) {
   const { user } = session;
   const [section, setSection] = useState('overview');
@@ -1194,7 +1226,14 @@ export function AdminConsolePage({
               onShowFiles={() => setSection('files')}
             />
           )}
-          {section === 'users' && <AdminUsers selfId={user.id} />}
+          {section === 'users' && (
+            <AdminUsers
+              selfId={user.id}
+              onSelfUsernameChange={(nextUsername) =>
+                onUserChange?.({ ...user, username: nextUsername })
+              }
+            />
+          )}
           {section === 'groups' && <AdminGroups />}
           {section === 'permissions' && (
             <AdminPermissions onPermissionsChange={onPermissionsChange} />

@@ -423,6 +423,14 @@ export class ApiClient {
       shared.updateAdminUserRoleRequestSchema.parse({ role }),
     );
   }
+  updateAdminUserUsername(userId: string, username: string) {
+    return this.json(
+      z.object({ user: adminUser }),
+      `/api/admin/users/${segment(userId)}/username`,
+      'PATCH',
+      shared.updateAdminUserUsernameRequestSchema.parse({ username }),
+    );
+  }
   deleteAdminUser(userId: string) {
     return this.empty(`/api/admin/users/${segment(userId)}`, 'DELETE');
   }
@@ -974,6 +982,7 @@ const events = z.discriminatedUnion('type', [
     'user.updated',
     z.object({
       userId: id,
+      username: id,
       displayName: z.string().nullable(),
       bio: z.string().nullable(),
       avatarId: id.nullable(),

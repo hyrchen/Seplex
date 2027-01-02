@@ -6,6 +6,7 @@ import {
   MAX_UPLOAD_MB_MIN,
   SESSION_DAYS_MAX,
   SESSION_DAYS_MIN,
+  usernameSchema,
   type AdminFileScope,
   type AdminFileStatus,
   type AdminGroupInfo,
@@ -21,6 +22,7 @@ import {
   Database,
   Eraser,
   KeyRound,
+  Pencil,
   RefreshCw,
   Search,
   Trash2,
@@ -716,7 +718,13 @@ export function AdminSystemSettings({ onTitleChange }: { onTitleChange?: (title:
   );
 }
 
-export function AdminUsers({ selfId }: { selfId: string }) {
+export function AdminUsers({
+  selfId,
+  onSelfUsernameChange,
+}: {
+  selfId: string;
+  onSelfUsernameChange?: (username: string) => void;
+}) {
   const [users, setUsers] = useState<AdminUserInfo[]>();
   const [query, setQuery] = useState('');
   const [reload, setReload] = useState(0);
@@ -727,6 +735,8 @@ export function AdminUsers({ selfId }: { selfId: string }) {
   const [removing, setRemoving] = useState<AdminUserInfo>();
   const [resetting, setResetting] = useState<AdminUserInfo>();
   const [resetPwd, setResetPwd] = useState('');
+  const [renaming, setRenaming] = useState<AdminUserInfo>();
+  const [renameUsername, setRenameUsername] = useState('');
 
   useEffect(() => {
     let active = true;
@@ -806,6 +816,36 @@ export function AdminUsers({ selfId }: { selfId: string }) {
     }
   }
 
+  async function confirmRenameUsername(e: FormEvent) {
+    e.preventDefault();
+    if (!renaming || busyId) return;
+    const nextUsername = renameUsername.trim();
+    const parsed = usernameSchema.safeParse(nextUsername);
+    if (!parsed.success) {
+      setError(parsed.error.issues[0]?.message ?? '用户名格式不正确');
+      return;
+    }
+    if (nextUsername === renaming.username) {
+      setRenaming(undefined);
+      setRenameUsername('');
+      return;
+    }
+    setBusyId(renaming.id);
+    setError('');
+    try {
+      const { user: updated } = await api.updateAdminUserUsername(renaming.id, nextUsername);
+      setUsers((list) => list?.map((item) => (item.id === updated.id ? updated : item)));
+      if (updated.id === selfId) onSelfUsernameChange?.(updated.username);
+      setNotice(`已将用户名修改为「${updated.username}」`);
+      setRenaming(undefined);
+      setRenameUsername('');
+    } catch (err) {
+      setError(explain(err));
+    } finally {
+      setBusyId('');
+    }
+  }
+
   return (
     <div className="grid min-w-0 gap-6">
       {/* 裸落画布的水平指标带 */}
@@ -864,7 +904,7 @@ export function AdminUsers({ selfId }: { selfId: string }) {
         </Button>
       </div>
 
-      {error && !removing && (
+      {error && !removing && !resetting && !renaming && (
         <p role="alert" className="rounded-xl bg-destructive/10 p-3 text-sm text-destructive">
           {error}
           {!users && (
@@ -921,46 +961,62 @@ export function AdminUsers({ selfId }: { selfId: string }) {
                     <span>群聊 {u.groupCount}</span>
                     <span>消息 {u.messageCount}</span>
                   </div>
-                  {!isSelf && (
-                    <div className="flex items-center gap-2">
-                      <Button
-                        variant="outline"
-                        disabled={!!busyId}
-                        className="h-10 flex-1 rounded-xl text-xs"
-                        onClick={() => void toggleRole(u)}
-                      >
-                        <UserCog size={14} />
-                        {busy ? '处理中…' : u.role === 'admin' ? '降为成员' : '设为管理员'}
-                      </Button>
-                      <Button
-                        variant="outline"
-                        disabled={!!busyId}
-                        aria-label={`重置 ${u.username} 密码`}
-                        className="h-10 rounded-xl px-3 text-xs"
-                        onClick={() => {
-                          setError('');
-                          setResetPwd('');
-                          setResetting(u);
-                        }}
-                      >
-                        <KeyRound size={14} />
-                        重置密码
-                      </Button>
-                      <Button
-                        variant="outline"
-                        disabled={!!busyId}
-                        aria-label={`移除成员 ${u.username}`}
-                        className="h-10 rounded-xl border-destructive/35 px-3.5 text-xs text-destructive hover:bg-destructive/10"
-                        onClick={() => {
-                          setError('');
-                          setRemoving(u);
-                        }}
-                      >
-                        <Trash2 size={14} />
-                        移除
-                      </Button>
-                    </div>
-                  )}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button
+                      variant="outline"
+                      disabled={!!busyId}
+                      aria-label={`修改 ${u.username} 用户名`}
+                      className="h-10 rounded-xl px-3 text-xs"
+                      onClick={() => {
+                        setError('');
+                        setRenameUsername(u.username);
+                        setRenaming(u);
+                      }}
+                    >
+                      <Pencil size={14} />
+                      改用户名
+                    </Button>
+                    {!isSelf && (
+                      <>
+                        <Button
+                          variant="outline"
+                          disabled={!!busyId}
+                          className="h-10 flex-1 rounded-xl text-xs"
+                          onClick={() => void toggleRole(u)}
+                        >
+                          <UserCog size={14} />
+                          {busy ? '处理中…' : u.role === 'admin' ? '降为成员' : '设为管理员'}
+                        </Button>
+                        <Button
+                          variant="outline"
+                          disabled={!!busyId}
+                          aria-label={`重置 ${u.username} 密码`}
+                          className="h-10 rounded-xl px-3 text-xs"
+                          onClick={() => {
+                            setError('');
+                            setResetPwd('');
+                            setResetting(u);
+                          }}
+                        >
+                          <KeyRound size={14} />
+                          重置密码
+                        </Button>
+                        <Button
+                          variant="outline"
+                          disabled={!!busyId}
+                          aria-label={`移除成员 ${u.username}`}
+                          className="h-10 rounded-xl border-destructive/35 px-3.5 text-xs text-destructive hover:bg-destructive/10"
+                          onClick={() => {
+                            setError('');
+                            setRemoving(u);
+                          }}
+                        >
+                          <Trash2 size={14} />
+                          移除
+                        </Button>
+                      </>
+                    )}
+                  </div>
                 </li>
               );
             })}
@@ -1029,6 +1085,20 @@ export function AdminUsers({ selfId }: { selfId: string }) {
                         </Button>
                         <Button
                           variant="ghost"
+                          disabled={!!busyId}
+                          aria-label={`修改 ${u.username} 用户名`}
+                          title="修改用户名"
+                          className="size-8 min-h-0 min-w-0 rounded-lg p-0 text-muted-foreground hover:bg-muted hover:text-foreground"
+                          onClick={() => {
+                            setError('');
+                            setRenameUsername(u.username);
+                            setRenaming(u);
+                          }}
+                        >
+                          <Pencil size={14.5} />
+                        </Button>
+                        <Button
+                          variant="ghost"
                           disabled={isSelf || !!busyId}
                           aria-label={`重置 ${u.username} 密码`}
                           title="重置登录密码"
@@ -1064,6 +1134,58 @@ export function AdminUsers({ selfId }: { selfId: string }) {
           </div>
         </>
       )}
+
+      <Sheet
+        open={!!renaming}
+        onOpenChange={(open) => {
+          if (!open && !busyId) {
+            setRenaming(undefined);
+            setRenameUsername('');
+            setError('');
+          }
+        }}
+      >
+        <SheetContent>
+          <SheetTitle>修改「{renaming?.username}」的用户名</SheetTitle>
+          <SheetDescription className="text-pretty">
+            用户名须为 3–32 位字母、数字或下划线，修改后该成员下次登录需使用新用户名。
+          </SheetDescription>
+          <form onSubmit={(e) => void confirmRenameUsername(e)} className="mt-4 space-y-4">
+            <div className="space-y-1.5">
+              <Label htmlFor="admin-rename-username">新用户名</Label>
+              <Input
+                id="admin-rename-username"
+                autoFocus
+                required
+                minLength={3}
+                maxLength={32}
+                disabled={!!busyId}
+                value={renameUsername}
+                onChange={(e) => setRenameUsername(e.target.value)}
+                placeholder="输入新用户名"
+              />
+            </div>
+            {error && (
+              <p role="alert" className="rounded-xl bg-destructive/10 p-3 text-sm text-destructive">
+                {error}
+              </p>
+            )}
+            <div className="flex justify-end gap-2">
+              <SheetClose asChild>
+                <Button type="button" variant="outline" disabled={!!busyId}>
+                  取消
+                </Button>
+              </SheetClose>
+              <Button
+                type="submit"
+                disabled={!!busyId || !renameUsername.trim() || renameUsername.trim() === renaming?.username}
+              >
+                {busyId ? '正在保存…' : '确认修改'}
+              </Button>
+            </div>
+          </form>
+        </SheetContent>
+      </Sheet>
 
       <Sheet
         open={!!resetting}

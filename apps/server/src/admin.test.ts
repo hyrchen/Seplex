@@ -560,4 +560,104 @@ describe('管理员概览与服务器文件', () => {
     expect((await admin.request('DELETE', `/api/groups/${gid}/avatar`)).status).toBe(200);
     expect(fs.existsSync(path.join(s.dataDir, 'avatars', groupAvatarId))).toBe(false);
   });
+
+  it('用户与管理员均可自由更改用户名并校验格式与唯一性', async () => {
+    const { admin, bob } = await setup();
+    const list = (await admin.request('GET', '/api/admin/users')).data as {
+      users: Array<{ id: string; username: string }>;
+    };
+    const adminRow = list.users.find((u) => u.username === ADMIN.username)!;
+    const bobRow = list.users.find((u) => u.username === BOB.username)!;
+
+    // 1. 用户自助修改用户名：非法格式 400、重名 409、合法 200
+    expect((await bob.request('PATCH', '/api/users/me/profile', { username: 'ab' })).status).toBe(
+      400,
+    );
+    const conflictSelf = await bob.request('PATCH', '/api/users/me/profile', {
+      username: ADMIN.username,
+    });
+    expect(conflictSelf.status).toBe(409);
+    expect((conflictSelf.data as { error: { code: string } }).error.code).toBe('USERNAME_TAKEN');
+
+    const selfUpdated = await bob.request('PATCH', '/api/users/me/profile', {
+      username: 'bob_renamed',
+      displayName: 'Bob New',
+    });
+    expect(selfUpdated.status).toBe(200);
+    expect((selfUpdated.data as { user: { username: string; displayName: string } }).user).toMatchObject({
+      username: 'bob_renamed',
+      displayName: 'Bob New',
+    });
+
+    // 保持为自身当前用户名同样允许
+    expect(
+      (await bob.request('PATCH', '/api/users/me/profile', { username: 'bob_renamed' })).status,
+    ).toBe(200);
+
+    // 旧用户名无法登录，新用户名可正常登录
+    const loginClient = createApiClient(s.baseUrl);
+    expect(
+      (await loginClient.request('POST', '/api/auth/login', {
+        username: BOB.username,
+        password: BOB.password,
+      })).status,
+    ).toBe(401);
+    expect(
+      (await loginClient.request('POST', '/api/auth/login', {
+        username: 'bob_renamed',
+        password: BOB.password,
+      })).status,
+    ).toBe(200);
+
+    // 2. 管理员修改他人与自己的用户名：普通用户无权 403、重名 409、不存在 404、合法 200
+    expect(
+      (
+        await bob.request('PATCH', `/api/admin/users/${adminRow.id}/username`, {
+          username: 'hijack_admin',
+        })
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await admin.request('PATCH', '/api/admin/users/nonexistent/username', {
+          username: 'nobody_123',
+        })
+      ).status,
+    ).toBe(404);
+    expect(
+      (
+        await admin.request('PATCH', `/api/admin/users/${bobRow.id}/username`, {
+          username: ADMIN.username,
+        })
+      ).status,
+    ).toBe(409);
+
+    const adminRenameBob = await admin.request('PATCH', `/api/admin/users/${bobRow.id}/username`, {
+      username: 'bob_by_admin',
+    });
+    expect(adminRenameBob.status).toBe(200);
+    expect((adminRenameBob.data as { user: { username: string } }).user.username).toBe(
+      'bob_by_admin',
+    );
+
+    const adminRenameSelf = await admin.request(
+      'PATCH',
+      `/api/admin/users/${adminRow.id}/username`,
+      { username: 'root_admin' },
+    );
+    expect(adminRenameSelf.status).toBe(200);
+    expect((adminRenameSelf.data as { user: { username: string } }).user.username).toBe(
+      'root_admin',
+    );
+
+    const adminLogin = createApiClient(s.baseUrl);
+    expect(
+      (
+        await adminLogin.request('POST', '/api/auth/login', {
+          username: 'root_admin',
+          password: ADMIN.password,
+        })
+      ).status,
+    ).toBe(200);
+  });
 });
