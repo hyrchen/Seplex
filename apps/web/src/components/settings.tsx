@@ -244,8 +244,8 @@ export function UserProfilePage({
   async function changePassword(e: React.FormEvent) {
     e.preventDefault();
     if (pwdBusy) return;
-    if (newPwd.length < 10) {
-      setError('新密码长度至少 10 位');
+    if (!newPwd) {
+      setError('请输入新密码');
       return;
     }
     if (newPwd !== confirmPwd) {
@@ -727,7 +727,7 @@ export function UserProfilePage({
                   </div>
                   <div className="space-y-1">
                     <Label htmlFor="pwd-new" className="text-xs font-medium text-muted-foreground">
-                      新密码（至少 10 位）
+                      新密码
                     </Label>
                     <Input
                       id="pwd-new"

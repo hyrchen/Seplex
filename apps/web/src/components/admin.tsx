@@ -798,8 +798,8 @@ export function AdminUsers({
   async function confirmResetPassword(e: FormEvent) {
     e.preventDefault();
     if (!resetting || busyId) return;
-    if (resetPwd.length < 10) {
-      setError('新密码长度至少 10 位');
+    if (!resetPwd) {
+      setError('请输入新密码');
       return;
     }
     setBusyId(resetting.id);
@@ -1204,12 +1204,11 @@ export function AdminUsers({
           </SheetDescription>
           <form onSubmit={(e) => void confirmResetPassword(e)} className="mt-4 space-y-4">
             <div className="space-y-1.5">
-              <Label htmlFor="admin-reset-pwd">新密码（至少 10 位）</Label>
+              <Label htmlFor="admin-reset-pwd">新密码</Label>
               <Input
                 id="admin-reset-pwd"
                 type="password"
                 autoFocus
-                minLength={10}
                 required
                 disabled={!!busyId}
                 value={resetPwd}
@@ -1228,7 +1227,7 @@ export function AdminUsers({
                   取消
                 </Button>
               </SheetClose>
-              <Button type="submit" disabled={!!busyId || resetPwd.length < 10}>
+              <Button type="submit" disabled={!!busyId || !resetPwd}>
                 {busyId ? '正在重置…' : '确认重置'}
               </Button>
             </div>
