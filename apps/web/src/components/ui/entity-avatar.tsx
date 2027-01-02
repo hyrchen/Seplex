@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react';
 import { Users } from 'lucide-react';
 import { cn } from '@/lib/utils';
 
@@ -31,7 +32,47 @@ function hashIndex(seed: string, length: number): number {
 }
 
 export function senderNameColor(seed: string): string {
-  return SENDER_NAME_COLORS[hashIndex(seed || 'u', SENDER_NAME_COLORS.length)] ?? SENDER_NAME_COLORS[0];
+  return (
+    SENDER_NAME_COLORS[hashIndex(seed || 'u', SENDER_NAME_COLORS.length)] ?? SENDER_NAME_COLORS[0]
+  );
+}
+
+export function avatarUrl(avatarId?: string | null): string | undefined {
+  return avatarId ? `/api/avatars/${encodeURIComponent(avatarId)}` : undefined;
+}
+
+/**
+ * 居中裁切并压缩头像为 256×256 正方形图片（通过 Canvas 重绘自动剥离 EXIF）。
+ */
+export async function prepareAvatarBlob(file: File): Promise<Blob> {
+  if (!file.type.startsWith('image/') || file.type === 'image/svg+xml') {
+    throw new Error('请选择 PNG、JPEG 或 WebP 格式的图片');
+  }
+  const bmp = await createImageBitmap(file).catch(() => {
+    throw new Error('浏览器无法解析该图片');
+  });
+  try {
+    const size = 256;
+    const side = Math.min(bmp.width, bmp.height);
+    const sx = Math.floor((bmp.width - side) / 2);
+    const sy = Math.floor((bmp.height - side) / 2);
+    const canvas = document.createElement('canvas');
+    canvas.width = size;
+    canvas.height = size;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('无法处理头像图片');
+    ctx.drawImage(bmp, sx, sy, side, side, 0, 0, size, size);
+    const mime = file.type === 'image/png' ? 'image/png' : 'image/jpeg';
+    return await new Promise<Blob>((resolve, reject) =>
+      canvas.toBlob(
+        (blob) => (blob ? resolve(blob) : reject(new Error('头像编码失败'))),
+        mime,
+        0.86,
+      ),
+    );
+  } finally {
+    bmp.close();
+  }
 }
 
 const SIZE_CLASSES = {
@@ -53,30 +94,50 @@ const ICON_SIZES = {
 export function EntityAvatar({
   seed,
   name,
+  avatarId,
   group = false,
   size = 'md',
   className,
 }: {
   seed: string;
   name: string;
+  avatarId?: string | null;
   group?: boolean;
   size?: keyof typeof SIZE_CLASSES;
   className?: string;
 }) {
-  const gradient = AVATAR_GRADIENTS[hashIndex(seed || name, AVATAR_GRADIENTS.length)] ?? AVATAR_GRADIENTS[0];
+  const [broken, setBroken] = useState(false);
+  useEffect(() => {
+    setBroken(false);
+  }, [avatarId]);
+
+  const src = broken ? undefined : avatarUrl(avatarId);
+  const gradient =
+    AVATAR_GRADIENTS[hashIndex(seed || name, AVATAR_GRADIENTS.length)] ?? AVATAR_GRADIENTS[0];
   const initial = (Array.from(name.trim())[0] ?? '?').toUpperCase();
 
   return (
     <span
       aria-hidden="true"
       className={cn(
-        'relative inline-grid shrink-0 select-none place-items-center rounded-full bg-gradient-to-br font-semibold text-white shadow-xs',
+        'relative inline-grid shrink-0 select-none place-items-center overflow-hidden rounded-full bg-gradient-to-br font-semibold text-white shadow-xs',
         gradient,
         SIZE_CLASSES[size],
         className,
       )}
     >
-      {group ? <Users size={ICON_SIZES[size]} strokeWidth={2.1} /> : initial}
+      {src ? (
+        <img
+          src={src}
+          alt=""
+          className="size-full object-cover"
+          onError={() => setBroken(true)}
+        />
+      ) : group ? (
+        <Users size={ICON_SIZES[size]} strokeWidth={2.1} />
+      ) : (
+        initial
+      )}
     </span>
   );
 }

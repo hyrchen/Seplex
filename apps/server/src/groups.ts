@@ -7,13 +7,18 @@ import {
   updateGroupRequestSchema,
   postGroupSessionKeysRequestSchema,
   createGroupMessageRequestSchema,
+  editGroupMessageRequestSchema,
+  toggleReactionRequestSchema,
   historyQuerySchema,
   markReadRequestSchema,
   type BurnPolicy,
   type RetentionPolicy,
   type GroupDetail,
   type GroupMemberInfo,
+  type GroupMessageEditItem,
   type GroupMessageMeta,
+  type MessageReactionSummary,
+  type PinnedMessageInfo,
   type WsEventData,
 } from '@seplex/shared';
 import type { Db, GroupMessageRow } from './db.js';
@@ -31,6 +36,9 @@ interface Context<User> {
   nowMs(): number;
   requireUser(req: FastifyRequest): User;
   requireDevice(user: User, req: FastifyRequest): string;
+  canCreateGroup(): boolean;
+  saveAvatar(req: FastifyRequest): string;
+  unlinkAvatar(id: string | null): void;
   parseBody<S extends z.ZodTypeAny>(schema: S, body: unknown): z.infer<S>;
   rowToBurn(row: GroupMessageRow): BurnPolicy;
   rowToRetention(row: GroupMessageRow): RetentionPolicy;
@@ -44,7 +52,7 @@ const missing = () => new AppError(404, 'NOT_FOUND', '群组或资源不存在')
 const gone = () => new AppError(409, 'MESSAGE_GONE', '消息已销毁、撤回或过期');
 const invalid = (message: string) => new AppError(400, 'VALIDATION_ERROR', message);
 
-export function registerGroups<User extends { id: string }>(
+export function registerGroups<User extends { id: string; role: 'admin' | 'user' }>(
   app: FastifyInstance,
   ctx: Context<User>,
 ) {
@@ -87,12 +95,12 @@ export function registerGroups<User extends { id: string }>(
   function detail(id: string): GroupDetail {
     const group = db
       .prepare(
-        'SELECT id,name,owner_id AS ownerId,auto_clear_days AS autoClearDays,created_at AS createdAt FROM groups WHERE id=?',
+        'SELECT id,name,description,owner_id AS ownerId,avatar_id AS avatarId,auto_clear_days AS autoClearDays,created_at AS createdAt FROM groups WHERE id=?',
       )
       .get(id) as Omit<GroupDetail, 'members'>;
     const rows = db
       .prepare(
-        `SELECT gm.user_id AS userId,u.username,gm.role,gm.joined_at AS joinedAt
+        `SELECT gm.user_id AS userId,u.username,u.display_name AS displayName,u.bio,u.avatar_id AS avatarId,gm.role,gm.joined_at AS joinedAt
       FROM group_members gm JOIN users u ON u.id=gm.user_id WHERE gm.group_id=? ORDER BY gm.joined_at,gm.rowid`,
       )
       .all(id) as Omit<GroupMemberInfo, 'devices'>[];
@@ -111,7 +119,9 @@ export function registerGroups<User extends { id: string }>(
       groupId: id,
       id,
       name: group.name,
+      description: group.description,
       ownerId: group.ownerId,
+      avatarId: group.avatarId,
       memberIds: ids,
     });
     return { group };
@@ -131,7 +141,11 @@ export function registerGroups<User extends { id: string }>(
     }
   }
   app.post(root, async (req, reply) => {
-    const owner = requireUser(req).id;
+    const actor = requireUser(req);
+    if (actor.role !== 'admin' && !ctx.canCreateGroup()) {
+      throw new AppError(403, 'FORBIDDEN', '管理员已关闭普通成员创建群聊权限');
+    }
+    const owner = actor.id;
     const {
       name,
       memberIds = [],
@@ -151,17 +165,91 @@ export function registerGroups<User extends { id: string }>(
   app.get(root, async (req) => {
     const user = requireUser(req);
     sweepExpired();
-    return {
-      groups: db
-        .prepare(
-          `SELECT g.id,g.name,g.owner_id AS ownerId,g.auto_clear_days AS autoClearDays,g.created_at AS createdAt,
+    const rows = db
+      .prepare(
+        `SELECT g.id,g.name,g.description,g.owner_id AS ownerId,g.avatar_id AS avatarId,g.auto_clear_days AS autoClearDays,g.created_at AS createdAt,
       (SELECT count(*) FROM group_members WHERE group_id=g.id) AS memberCount,
-      (SELECT max(created_at) FROM group_messages WHERE group_id=g.id) AS lastMessageAt
-      FROM groups g JOIN group_members gm ON gm.group_id=g.id WHERE gm.user_id=?
-      ORDER BY lastMessageAt DESC,g.created_at DESC,g.rowid DESC`,
-        )
-        .all(user.id),
+      (SELECT max(created_at) FROM group_messages WHERE group_id=g.id) AS lastMessageAt,
+      (SELECT count(*) FROM group_messages m
+        WHERE m.group_id=g.id AND m.sender_id!=? AND m.status IN ('active','viewed')
+          AND m.burn_mode='off'
+          AND NOT EXISTS (SELECT 1 FROM group_message_reads r WHERE r.message_id=m.id AND r.user_id=?)) AS unreadCount,
+      rp.pinned_at AS pinnedAt,
+      COALESCE(rp.muted, 0) AS muted,
+      COALESCE(rp.manual_unread, 0) AS manualUnread
+      FROM groups g
+      JOIN group_members gm ON gm.group_id=g.id
+      LEFT JOIN room_preferences rp ON rp.user_id=? AND rp.room_key=('group:' || g.id)
+      WHERE gm.user_id=?
+      ORDER BY (rp.pinned_at IS NULL) ASC, rp.pinned_at DESC, lastMessageAt DESC,g.created_at DESC,g.rowid DESC`,
+      )
+      .all(user.id, user.id, user.id, user.id) as Array<{
+      id: string;
+      name: string;
+      description: string | null;
+      ownerId: string;
+      avatarId: string | null;
+      autoClearDays: number | null;
+      createdAt: string;
+      memberCount: number;
+      lastMessageAt: string | null;
+      unreadCount: number;
+      pinnedAt: string | null;
+      muted: number;
+      manualUnread: number;
+    }>;
+    return {
+      groups: rows.map((r) => ({
+        ...r,
+        unreadCount: Number(r.unreadCount),
+        muted: r.muted === 1,
+        manualUnread: r.manualUnread === 1,
+      })),
     };
+  });
+  app.put<GroupRoute>(groupPath + '/avatar', async (req) => {
+    const user = member(req);
+    const isOwner =
+      db
+        .prepare('SELECT role FROM group_members WHERE group_id=? AND user_id=?')
+        .pluck()
+        .get(req.params.id, user.id) === 'owner';
+    if (!isOwner && user.role !== 'admin') {
+      throw new AppError(403, 'FORBIDDEN', '仅群主或管理员可修改群头像');
+    }
+    const oldAvatar = db
+      .prepare('SELECT avatar_id FROM groups WHERE id=?')
+      .pluck()
+      .get(req.params.id) as string | null | undefined;
+    const avatarId = ctx.saveAvatar(req);
+    db.prepare('UPDATE groups SET avatar_id=?,updated_at=? WHERE id=?').run(
+      avatarId,
+      iso(nowMs()),
+      req.params.id,
+    );
+    ctx.unlinkAvatar(oldAvatar ?? null);
+    return updated(req.params.id);
+  });
+  app.delete<GroupRoute>(groupPath + '/avatar', async (req) => {
+    const user = member(req);
+    const isOwner =
+      db
+        .prepare('SELECT role FROM group_members WHERE group_id=? AND user_id=?')
+        .pluck()
+        .get(req.params.id, user.id) === 'owner';
+    if (!isOwner && user.role !== 'admin') {
+      throw new AppError(403, 'FORBIDDEN', '仅群主或管理员可移除群头像');
+    }
+    const oldAvatar = db
+      .prepare('SELECT avatar_id FROM groups WHERE id=?')
+      .pluck()
+      .get(req.params.id) as string | null | undefined;
+    db.prepare('UPDATE groups SET avatar_id=NULL,updated_at=? WHERE id=?').run(
+      iso(nowMs()),
+      req.params.id,
+    );
+    ctx.unlinkAvatar(oldAvatar ?? null);
+    return updated(req.params.id);
   });
   app.get<GroupRoute>(groupPath, async (req) => {
     member(req);
@@ -169,12 +257,23 @@ export function registerGroups<User extends { id: string }>(
   });
   app.patch<GroupRoute>(groupPath, async (req) => {
     member(req, true);
-    const { name, autoClearDays, applyToExisting } = parseBody(updateGroupRequestSchema, req.body);
+    const { name, description, autoClearDays, applyToExisting } = parseBody(
+      updateGroupRequestSchema,
+      req.body,
+    );
     const time = iso(nowMs());
     db.transaction(() => {
       if (name !== undefined) {
         db.prepare('UPDATE groups SET name=?,updated_at=? WHERE id=?').run(
           name,
+          time,
+          req.params.id,
+        );
+      }
+      if (description !== undefined) {
+        const cleanDesc = description && description.trim() ? description.trim() : null;
+        db.prepare('UPDATE groups SET description=?,updated_at=? WHERE id=?').run(
+          cleanDesc,
           time,
           req.params.id,
         );
@@ -233,6 +332,7 @@ export function registerGroups<User extends { id: string }>(
       time,
       messageId,
     );
+    db.prepare('DELETE FROM pinned_messages WHERE message_id=?').run(messageId);
     removeAttachments(messageId);
   }
   const pending = db.prepare(
@@ -267,14 +367,21 @@ export function registerGroups<User extends { id: string }>(
         ).run(id, userId);
         const next = members(id)[0];
         if (!next) {
+          const oldAvatar = db
+            .prepare('SELECT avatar_id FROM groups WHERE id=?')
+            .pluck()
+            .get(id) as string | null | undefined;
           const files = db
             .prepare(
               `DELETE FROM attachments WHERE group_message_id IN (SELECT id FROM group_messages WHERE group_id=?) RETURNING id`,
             )
             .pluck()
             .all(id) as string[];
+          db.prepare('DELETE FROM pinned_messages WHERE room_key=?').run('group:' + id);
+          db.prepare('DELETE FROM room_preferences WHERE room_key=?').run('group:' + id);
           db.prepare('DELETE FROM groups WHERE id=?').run(id);
           for (const file of files) ctx.unlinkBlob(file);
+          ctx.unlinkAvatar(oldAvatar ?? null);
           return true;
         }
         const outstanding = db
@@ -363,15 +470,37 @@ export function registerGroups<User extends { id: string }>(
   const groupReadCountStmt = db.prepare(
     'SELECT COUNT(*) FROM group_message_reads WHERE message_id=? AND user_id!=?',
   );
-  function metadata(m: GroupMessageRow): GroupMessageMeta {
+  const groupReplyCountStmt = db.prepare(
+    'SELECT COUNT(*) FROM group_messages WHERE reply_to_id=?',
+  );
+  const groupReactionsStmt = db.prepare(
+    `SELECT emoji, COUNT(*) AS count, MAX(CASE WHEN user_id=? THEN 1 ELSE 0 END) AS reacted
+     FROM group_message_reactions WHERE message_id=?
+     GROUP BY emoji ORDER BY count DESC, MIN(created_at) ASC`,
+  );
+  function readReactions(messageId: string, viewerId: string): MessageReactionSummary[] {
+    return (
+      groupReactionsStmt.all(viewerId, messageId) as Array<{
+        emoji: string;
+        count: number;
+        reacted: number;
+      }>
+    ).map((r) => ({ emoji: r.emoji, count: Number(r.count), reacted: r.reacted === 1 }));
+  }
+  function metadata(m: GroupMessageRow, viewerId?: string): GroupMessageMeta {
     const others = Number(groupReadCountStmt.pluck().get(m.id, m.sender_id) ?? 0);
+    const replyCount = Number(groupReplyCountStmt.pluck().get(m.id) ?? 0);
     return {
       id: m.id,
       groupId: m.group_id,
       senderId: m.sender_id,
       senderDeviceId: m.sender_device_id,
       sessionId: m.session_id,
+      replyToId: m.reply_to_id,
+      replyCount,
       createdAt: m.created_at,
+      editedAt: m.edited_at,
+      editCount: m.edit_count,
       expiresAt: m.expires_at,
       burn: ctx.rowToBurn(m),
       retention: ctx.rowToRetention(m),
@@ -381,6 +510,7 @@ export function registerGroups<User extends { id: string }>(
       recalledAt: m.recalled_at,
       hasAttachments: !m.destroyed_at && !m.recalled_at && Boolean(attachment.get(m.id)),
       readCount: 1 + others,
+      reactions: viewerId ? readReactions(m.id, viewerId) : [],
     };
   }
   const read = db.prepare('SELECT * FROM group_messages WHERE group_id=? AND id=?');
@@ -390,6 +520,11 @@ export function registerGroups<User extends { id: string }>(
     const body = parseBody(createGroupMessageRequestSchema, req.body);
     checkSender(deviceId, body.senderDeviceId);
     const { retention, burn } = body;
+    const replyToId = body.replyToId ?? null;
+    if (replyToId) {
+      const target = read.get(groupId, replyToId) as GroupMessageRow | undefined;
+      if (!target) throw invalid('被引用的消息不存在');
+    }
     const now = nowMs();
     const id = randomUUID();
     const requestedExpiry =
@@ -412,8 +547,8 @@ export function registerGroups<User extends { id: string }>(
         : (requestedExpiry ?? groupExpiry);
     db.transaction(() => {
       db.prepare(
-        `INSERT INTO group_messages(id,group_id,sender_id,sender_device_id,session_id,ciphertext,created_at,expires_at,
-        retention_mode,retention_seconds,retention_at,burn_mode,burn_seconds) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        `INSERT INTO group_messages(id,group_id,sender_id,sender_device_id,session_id,ciphertext,reply_to_id,created_at,expires_at,
+        retention_mode,retention_seconds,retention_at,burn_mode,burn_seconds) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       ).run(
         id,
         groupId,
@@ -421,6 +556,7 @@ export function registerGroups<User extends { id: string }>(
         deviceId,
         body.sessionId,
         body.ciphertext,
+        replyToId,
         iso(now),
         expiry === null ? null : iso(expiry),
         retention.mode,
@@ -447,7 +583,7 @@ export function registerGroups<User extends { id: string }>(
         ).run(id, aid);
       }
     })();
-    const message = metadata(read.get(groupId, id) as GroupMessageRow);
+    const message = metadata(read.get(groupId, id) as GroupMessageRow, user.id);
     notify(members(groupId), 'group.message.new', message);
     reply.code(201);
     return { message };
@@ -478,7 +614,7 @@ export function registerGroups<User extends { id: string }>(
           else if (m.viewed) m.status = 'viewed';
         }
         return {
-          ...metadata(m),
+          ...metadata(m, user.id),
           ciphertext: m.status === 'active' && m.burn_mode === 'off' ? m.ciphertext : null,
         };
       }),
@@ -510,6 +646,10 @@ export function registerGroups<User extends { id: string }>(
           updatedItems.push({ id: row.id, messageId: row.id, readCount: 1 + others });
         }
       }
+      db.prepare('UPDATE room_preferences SET manual_unread=0 WHERE user_id=? AND room_key=?').run(
+        user.id,
+        'group:' + groupId,
+      );
     })();
     if (updatedItems.length > 0) {
       notify(members(groupId), 'group.message.read', {
@@ -599,6 +739,136 @@ export function registerGroups<User extends { id: string }>(
   app.delete<MessageRoute>(item, async (req, reply) => {
     clearMessage(req, 'recalled');
     return reply.code(204).send();
+  });
+
+  app.patch<MessageRoute>(item, async (req) => {
+    const { user, deviceId, groupId } = device(req);
+    sweepExpired();
+    const body = parseBody(editGroupMessageRequestSchema, req.body);
+    checkSender(deviceId, body.senderDeviceId);
+    const m = read.get(groupId, req.params.messageId) as GroupMessageRow | undefined;
+    if (!m) throw missing();
+    if (m.sender_id !== user.id) throw new AppError(403, 'FORBIDDEN', '仅发送者可编辑消息');
+    if (m.burn_mode !== 'off') throw invalid('阅后即焚消息不支持编辑');
+    if (m.status !== 'active' || !m.ciphertext) throw gone();
+    const nowIso = iso(nowMs());
+    const nextCount = m.edit_count + 1;
+    db.transaction(() => {
+      db.prepare(
+        `INSERT INTO group_message_edits(id,message_id,version,sender_device_id,session_id,ciphertext,edited_at)
+         VALUES (?,?,?,?,?,?,?)`,
+      ).run(randomUUID(), m.id, nextCount, m.sender_device_id, m.session_id, m.ciphertext, nowIso);
+      db.prepare(
+        `UPDATE group_messages SET sender_device_id=?,session_id=?,ciphertext=?,edited_at=?,edit_count=? WHERE id=?`,
+      ).run(deviceId, body.sessionId, body.ciphertext, nowIso, nextCount, m.id);
+    })();
+    const updatedRow = read.get(groupId, m.id) as GroupMessageRow;
+    notify(members(groupId), 'group.message.edited', {
+      groupId,
+      id: m.id,
+      messageId: m.id,
+      senderDeviceId: deviceId,
+      sessionId: body.sessionId,
+      editedAt: nowIso,
+      editCount: nextCount,
+    });
+    return { message: metadata(updatedRow, user.id) };
+  });
+
+  app.get<MessageRoute>(item + '/edits', async (req) => {
+    const user = member(req);
+    if (user.role !== 'admin') throw new AppError(403, 'FORBIDDEN', '仅管理员可查看编辑历史');
+    const m = read.get(req.params.id, req.params.messageId) as GroupMessageRow | undefined;
+    if (!m) throw missing();
+    const edits = db
+      .prepare(
+        `SELECT id,version,sender_device_id AS senderDeviceId,session_id AS sessionId,ciphertext,edited_at AS editedAt
+         FROM group_message_edits WHERE message_id=? ORDER BY version ASC`,
+      )
+      .all(m.id) as GroupMessageEditItem[];
+    return { edits };
+  });
+
+  app.post<MessageRoute>(item + '/reactions', async (req) => {
+    const user = member(req);
+    sweepExpired();
+    const { emoji } = parseBody(toggleReactionRequestSchema, req.body);
+    const { id: groupId, messageId } = req.params;
+    const m = read.get(groupId, messageId) as GroupMessageRow | undefined;
+    if (!m) throw missing();
+    if (m.status === 'recalled' || m.status === 'destroyed') throw gone();
+    const exists = db
+      .prepare('SELECT 1 FROM group_message_reactions WHERE message_id=? AND user_id=? AND emoji=?')
+      .get(messageId, user.id, emoji);
+    let active = false;
+    if (exists) {
+      db.prepare(
+        'DELETE FROM group_message_reactions WHERE message_id=? AND user_id=? AND emoji=?',
+      ).run(messageId, user.id, emoji);
+    } else {
+      db.prepare(
+        'INSERT INTO group_message_reactions(message_id,user_id,emoji,created_at) VALUES (?,?,?,?)',
+      ).run(messageId, user.id, emoji, iso(nowMs()));
+      active = true;
+    }
+    notify(members(groupId), 'group.message.reaction', {
+      groupId,
+      id: messageId,
+      messageId,
+      userId: user.id,
+      emoji,
+      active,
+    });
+    return { reactions: readReactions(messageId, user.id), active };
+  });
+
+  const listGroupPins = (groupId: string): PinnedMessageInfo[] =>
+    db
+      .prepare(
+        `SELECT message_id AS messageId, pinned_by AS pinnedBy, pinned_at AS pinnedAt
+         FROM pinned_messages WHERE room_key=? ORDER BY pinned_at DESC`,
+      )
+      .all('group:' + groupId) as PinnedMessageInfo[];
+
+  app.get<GroupRoute>(groupPath + '/pins', async (req) => {
+    member(req);
+    return { pins: listGroupPins(req.params.id) };
+  });
+
+  app.post<MessageRoute>(item + '/pin', async (req) => {
+    const user = member(req);
+    const { id: groupId, messageId } = req.params;
+    const m = read.get(groupId, messageId) as GroupMessageRow | undefined;
+    if (!m) throw missing();
+    if (m.status === 'recalled' || m.status === 'destroyed') throw gone();
+    const rk = 'group:' + groupId;
+    const pinnedAt = iso(nowMs());
+    db.prepare(
+      'INSERT OR REPLACE INTO pinned_messages(room_key,message_id,pinned_by,pinned_at) VALUES (?,?,?,?)',
+    ).run(rk, messageId, user.id, pinnedAt);
+    notify(members(groupId), 'pin.updated', {
+      roomKey: rk,
+      messageId,
+      pinned: true,
+      pinnedBy: user.id,
+      pinnedAt,
+    });
+    return { pins: listGroupPins(groupId) };
+  });
+
+  app.delete<MessageRoute>(item + '/pin', async (req) => {
+    const user = member(req);
+    const { id: groupId, messageId } = req.params;
+    const rk = 'group:' + groupId;
+    db.prepare('DELETE FROM pinned_messages WHERE room_key=? AND message_id=?').run(rk, messageId);
+    notify(members(groupId), 'pin.updated', {
+      roomKey: rk,
+      messageId,
+      pinned: false,
+      pinnedBy: user.id,
+      pinnedAt: null,
+    });
+    return { pins: listGroupPins(groupId) };
   });
 
   // 清扫只读取计时信息，避免将大批群密文加载到内存。

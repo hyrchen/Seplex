@@ -1,20 +1,38 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import type { ChatFolder, MemberPermissions, PublicUser } from '@seplex/shared';
 import {
+  Bell,
+  BellOff,
+  Bookmark,
+  CheckCheck,
+  FolderPlus,
+  MailOpen,
   MessageCirclePlus,
   MessagesSquare,
+  Pencil,
+  Pin,
+  PinOff,
   RefreshCw,
   Search,
+  Trash2,
   Users,
   X,
 } from 'lucide-react';
 import { BrandLogo } from '@/components/ui/brand-logo';
 import { Button } from '@/components/ui/button';
 import { EntityAvatar } from '@/components/ui/entity-avatar';
+import { Input } from '@/components/ui/input';
 import { Toast } from '@/components/ui/toast';
 import { openMessaging } from '@/core/messaging';
 import { connectWebSocket } from '@/core/api';
 import { api, type Session } from '@/lib/device';
-import { deviceName, explain } from '@/lib/account';
+import { deviceName, explain, userDisplayName } from '@/lib/account';
+import {
+  getDraft,
+  getRoomPreview,
+  triggerIncomingNotification,
+  useLocalRoomMeta,
+} from '@/lib/chat-prefs';
 import { cn } from '@/lib/utils';
 import { listGroups } from './groups';
 import { filterRooms, roomKey, stamp, type Hub, type Room, type Signal } from './model';
@@ -23,18 +41,52 @@ import { Conversation } from './Conversation';
 
 // 快速切换设置页时，先等旧实例释放棘轮，再读最新快照。
 let released = Promise.resolve();
-type ChatProps = { session: Session; title: string };
+type ChatProps = {
+  session: Session;
+  title: string;
+  permissions: MemberPermissions;
+  targetRoom?: string;
+  targetMessageId?: string;
+  onPermissionsChange?: (perms: MemberPermissions) => void;
+  onSelfChange?: (user: PublicUser) => void;
+  onUnreadTotalChange?: (count: number) => void;
+};
 
 export function ChatPage(props: ChatProps) {
   return <SessionChat key={props.session.deviceId} {...props} />;
 }
 
-function SessionChat({ session, title }: ChatProps) {
-  const [hub, setHub] = useState<Hub>(),
+function SessionChat({
+  session,
+  title,
+  permissions,
+  targetRoom,
+  targetMessageId,
+  onPermissionsChange,
+  onSelfChange,
+  onUnreadTotalChange,
+}: ChatProps) {
+  const [hubBase, setHubBase] = useState<Omit<Hub, 'onlineIds' | 'typingMap'>>(),
     [attempt, retry] = useState(0),
     [failure, fail] = useState(''),
     [notice, notify] = useState('');
   const [version, update] = useState(0);
+  const [onlineIds, setOnlineIds] = useState<Set<string>>(() => new Set());
+  const [typingMap, setTypingMap] = useState<Map<string, Set<string>>>(() => new Map());
+  const typingTimers = useRef(new Map<string, number>());
+
+  useEffect(() => {
+    let live = true;
+    void api
+      .presence()
+      .then(({ onlineUserIds }) => {
+        if (live) setOnlineIds(new Set(onlineUserIds));
+      })
+      .catch(() => undefined);
+    return () => {
+      live = false;
+    };
+  }, [session.deviceId, attempt]);
 
   useEffect(() => {
     let live = true,
@@ -49,6 +101,53 @@ function SessionChat({ session, title }: ChatProps) {
     const refresh = () => {
       if (live) update((v) => v + 1);
     };
+    const markTyping = (rk: string, userId: string) => {
+      const timerKey = `${rk}|${userId}`;
+      const existing = typingTimers.current.get(timerKey);
+      if (existing) window.clearTimeout(existing);
+      setTypingMap((prev) => {
+        const next = new Map(prev);
+        const set = new Set(next.get(rk) ?? []);
+        set.add(userId);
+        next.set(rk, set);
+        return next;
+      });
+      typingTimers.current.set(
+        timerKey,
+        window.setTimeout(() => {
+          typingTimers.current.delete(timerKey);
+          setTypingMap((prev) => {
+            const cur = prev.get(rk);
+            if (!cur || !cur.has(userId)) return prev;
+            const next = new Map(prev);
+            const updated = new Set(cur);
+            updated.delete(userId);
+            if (updated.size === 0) next.delete(rk);
+            else next.set(rk, updated);
+            return next;
+          });
+        }, 4200),
+      );
+    };
+    const clearTyping = (rk: string, userId: string) => {
+      const timerKey = `${rk}|${userId}`;
+      const existing = typingTimers.current.get(timerKey);
+      if (existing) {
+        window.clearTimeout(existing);
+        typingTimers.current.delete(timerKey);
+      }
+      setTypingMap((prev) => {
+        const cur = prev.get(rk);
+        if (!cur || !cur.has(userId)) return prev;
+        const next = new Map(prev);
+        const updated = new Set(cur);
+        updated.delete(userId);
+        if (updated.size === 0) next.delete(rk);
+        else next.set(rk, updated);
+        return next;
+      });
+    };
+
     // Shell 持有连接；只借用存储方法，并在 api 单例上隔离 dispose 写入的 deviceId。
     const client: typeof api = Object.create(api);
     const opening = released
@@ -63,12 +162,67 @@ function SessionChat({ session, title }: ChatProps) {
           { ...session.storage, close: () => undefined },
         );
         if (live) {
-          setHub({ chat, listeners, notify, refresh });
+          setHubBase({
+            chat,
+            listeners,
+            notify,
+            refresh,
+            sendTyping: (toUserId) => socket?.typing(toUserId),
+            sendGroupTyping: (groupId) => socket?.groupTyping(groupId),
+          });
           socket = connectWebSocket(
             session.deviceId,
             (event) => {
               void chat.handleEvent(event).catch(report);
               emit(event);
+              if (event.type === 'system.permissions') {
+                onPermissionsChange?.(event.data);
+                return;
+              }
+              if (event.type === 'user.updated') {
+                if (event.data.userId === session.user.id) {
+                  onSelfChange?.({
+                    ...session.user,
+                    avatarId: event.data.avatarId,
+                    displayName: event.data.displayName,
+                    bio: event.data.bio,
+                    role: event.data.role,
+                  });
+                }
+                refresh();
+                return;
+              }
+              if (event.type === 'presence') {
+                setOnlineIds((prev) => {
+                  const next = new Set(prev);
+                  if (event.data.online) next.add(event.data.userId);
+                  else next.delete(event.data.userId);
+                  return next;
+                });
+                return;
+              }
+              if (event.type === 'typing') {
+                if (event.data.fromUserId !== session.user.id) {
+                  markTyping(event.data.fromUserId, event.data.fromUserId);
+                }
+                return;
+              }
+              if (event.type === 'group.typing') {
+                if (event.data.fromUserId !== session.user.id) {
+                  markTyping(`group:${event.data.groupId}`, event.data.fromUserId);
+                }
+                return;
+              }
+              if (event.type === 'message.new') {
+                clearTyping(event.data.senderId, event.data.senderId);
+                refresh();
+                return;
+              }
+              if (event.type === 'group.message.new') {
+                clearTyping(`group:${event.data.groupId}`, event.data.senderId);
+                refresh();
+                return;
+              }
               if (event.type === 'group.session_key') {
                 const id = event.data.groupId;
                 void chat.groups
@@ -78,14 +232,22 @@ function SessionChat({ session, title }: ChatProps) {
               } else if (event.type === 'device.key_changed')
                 notify('设备密钥已变化，请与对方重新核验安全码');
               else if (
-                event.type !== 'typing' &&
-                event.type !== 'presence' &&
-                event.type !== 'message.read' &&
-                event.type !== 'group.message.read'
-              )
+                event.type !== 'message.reaction' &&
+                event.type !== 'group.message.reaction' &&
+                event.type !== 'message.edited' &&
+                event.type !== 'group.message.edited' &&
+                event.type !== 'pin.updated'
+              ) {
                 refresh();
+              }
             },
             () => {
+              void api
+                .presence()
+                .then(({ onlineUserIds }) => {
+                  if (live) setOnlineIds(new Set(onlineUserIds));
+                })
+                .catch(() => undefined);
               refresh();
               emit({ type: 'refresh' });
             },
@@ -100,6 +262,8 @@ function SessionChat({ session, title }: ChatProps) {
       live = false;
       socket?.close();
       listeners.clear();
+      for (const timer of typingTimers.current.values()) window.clearTimeout(timer);
+      typingTimers.current.clear();
       released = opening
         .then(async (chat) => {
           if (chat) await chat.dispose();
@@ -108,7 +272,12 @@ function SessionChat({ session, title }: ChatProps) {
           console.error('聊天实例释放失败');
         });
     };
-  }, [session, attempt]);
+  }, [session.deviceId, attempt]);
+
+  const hub: Hub | undefined = useMemo(
+    () => (hubBase ? { ...hubBase, onlineIds, typingMap } : undefined),
+    [hubBase, onlineIds, typingMap],
+  );
 
   if (!hub)
     return (
@@ -133,30 +302,59 @@ function SessionChat({ session, title }: ChatProps) {
 
   return (
     <>
-      <Directory hub={hub} version={version} self={session.user.id} title={title} />
+      <Directory
+        hub={hub}
+        version={version}
+        selfUser={session.user}
+        title={title}
+        permissions={permissions}
+        targetRoom={targetRoom}
+        targetMessageId={targetMessageId}
+        onUnreadTotalChange={onUnreadTotalChange}
+      />
       {notice && <Toast key={notice} message={notice} onClose={() => notify('')} />}
     </>
   );
 }
 
 type Entry = Room & { count?: number; autoClearDays?: number | null; time: string | null };
-type Tab = 'all' | 'direct' | 'group';
+type BuiltinTab = 'all' | 'direct' | 'group';
 
 function Directory({
   hub,
-  self,
+  selfUser,
   version,
   title,
+  permissions,
+  targetRoom,
+  targetMessageId,
+  onUnreadTotalChange,
 }: {
   hub: Hub;
-  self: string;
+  selfUser: PublicUser;
   version: number;
   title: string;
+  permissions: MemberPermissions;
+  targetRoom?: string;
+  targetMessageId?: string;
+  onUnreadTotalChange?: (count: number) => void;
 }) {
+  const self = selfUser.id;
+  const isAdmin = selfUser.role === 'admin';
+  const canCreateGroup = isAdmin || permissions.allowGroupCreate;
+  const canStartDirect =
+    isAdmin || permissions.allowMemberPrivateChat || permissions.allowMemberAdminChat;
+
+  useLocalRoomMeta();
+
+  const searchInputRef = useRef<HTMLInputElement>(null);
   const [query, setQuery] = useState(
     () => new URLSearchParams(location.hash.split('?')[1] ?? '').get('q') ?? '',
   );
-  const [tab, setTab] = useState<Tab>('all');
+  const [tab, setTab] = useState<BuiltinTab | string>('all');
+  const [folders, setFolders] = useState<ChatFolder[]>([]);
+  const [editingFolder, setEditingFolder] = useState<ChatFolder | 'new' | null>(null);
+  const [roomMenu, setRoomMenu] = useState<{ room: Entry; x: number; y: number } | null>(null);
 
   function search(value: string) {
     setQuery(value);
@@ -172,35 +370,112 @@ function Directory({
     [dialog, show] = useState<'create' | 'direct'>(),
     [error, setError] = useState('');
 
+  const activeRoomRef = useRef<Room | undefined>(room);
+  activeRoomRef.current = room;
+  const itemsRef = useRef<Entry[] | undefined>(items);
+  itemsRef.current = items;
+
+  useEffect(() => {
+    let live = true;
+    void api
+      .folders()
+      .then(({ folders: list }) => {
+        if (live) setFolders(list);
+      })
+      .catch(() => undefined);
+    return () => {
+      live = false;
+    };
+  }, [version]);
+
   useEffect(() => {
     let live = true;
     Promise.all([listGroups(), api.conversations()])
       .then(([groups, { conversations }]) => {
         if (!live) return;
         setError('');
+        const selfConv = conversations.find((c) => c.peer.id === self);
+        const savedEntry: Entry = {
+          group: false,
+          id: self,
+          name: '收藏夹',
+          displayName: '收藏夹',
+          bio: '仅自己可见的端到端加密备忘录',
+          avatarId: selfUser.avatarId,
+          peerRole: selfUser.role,
+          saved: true,
+          time: selfConv?.lastMessageAt ?? null,
+          unreadCount: 0,
+          pinnedAt: selfConv?.pinnedAt ?? null,
+          muted: selfConv?.muted ?? false,
+          manualUnread: selfConv?.manualUnread ?? false,
+        };
         const merged: Entry[] = [
+          savedEntry,
           ...groups.map((g) => ({
             group: true,
             id: g.id,
             name: g.name,
+            description: g.description,
+            avatarId: g.avatarId,
             count: g.memberCount,
             autoClearDays: g.autoClearDays,
             time: g.lastMessageAt,
+            unreadCount: g.unreadCount,
+            pinnedAt: g.pinnedAt,
+            muted: g.muted,
+            manualUnread: g.manualUnread,
           })),
-          ...conversations.map((c) => ({
-            group: false,
-            id: c.peer.id,
-            name: c.peer.username,
-            time: c.lastMessageAt,
-          })),
+          ...conversations
+            .filter((c) => c.peer.id !== self)
+            .map((c) => ({
+              group: false,
+              id: c.peer.id,
+              name: userDisplayName(c.peer),
+              displayName: c.peer.displayName,
+              bio: c.peer.bio,
+              avatarId: c.peer.avatarId,
+              peerRole: c.peer.role,
+              time: c.lastMessageAt,
+              unreadCount: c.unreadCount,
+              pinnedAt: c.pinnedAt,
+              muted: c.muted,
+              manualUnread: c.manualUnread,
+            })),
         ];
         merged.sort((a, b) => {
+          const pa = a.pinnedAt ? Date.parse(a.pinnedAt) : 0;
+          const pb = b.pinnedAt ? Date.parse(b.pinnedAt) : 0;
+          if (pb !== pa) return pb - pa;
           const ta = a.time ? Date.parse(a.time) : 0;
           const tb = b.time ? Date.parse(b.time) : 0;
           if (tb !== ta) return tb - ta;
+          if (a.saved && !b.saved) return -1;
+          if (!a.saved && b.saved) return 1;
           return a.name.localeCompare(b.name, 'zh-CN');
         });
         setItems(merged);
+        // 同步当前选中会话的最新资料与未读状态
+        select((prev) => {
+          if (!prev) return prev;
+          const found = merged.find((e) => roomKey(e) === roomKey(prev));
+          return found
+            ? {
+                ...prev,
+                name: found.name,
+                displayName: found.displayName,
+                bio: found.bio,
+                description: found.description,
+                avatarId: found.avatarId,
+                peerRole: found.peerRole,
+                saved: found.saved,
+                pinnedAt: found.pinnedAt,
+                muted: found.muted,
+                manualUnread: found.manualUnread,
+                unreadCount: found.unreadCount,
+              }
+            : prev;
+        });
       })
       .catch((e) => {
         if (live) setError(explain(e));
@@ -208,19 +483,200 @@ function Directory({
     return () => {
       live = false;
     };
-  }, [version]);
+  }, [version, self, selfUser.avatarId, selfUser.role]);
 
+  // 上报全局未读数用于动态更新浏览器标签标题 `(N) Seplex`
+  useEffect(() => {
+    if (!items) return;
+    let total = 0;
+    for (const item of items) {
+      if (item.muted) continue;
+      const count = item.unreadCount ?? 0;
+      total += count > 0 ? count : item.manualUnread ? 1 : 0;
+    }
+    onUnreadTotalChange?.(total);
+  }, [items, onUnreadTotalChange]);
+
+  // 收到后台/非当前会话的新消息时播放轻柔提示音并弹出桌面通知
+  useEffect(() => {
+    const onSignal = (event: Signal) => {
+      if (event.type === 'message.new') {
+        if (event.data.senderId === self) return;
+        const rk = event.data.senderId;
+        const isCurrentFocused =
+          activeRoomRef.current &&
+          roomKey(activeRoomRef.current) === rk &&
+          document.visibilityState === 'visible' &&
+          document.hasFocus();
+        if (isCurrentFocused) return;
+        const entry = itemsRef.current?.find((e) => roomKey(e) === rk);
+        triggerIncomingNotification({
+          title: entry?.name ?? '新私聊消息',
+          body: '收到一条新的加密消息',
+          muted: entry?.muted,
+          onFocus: () => {
+            if (entry) select(entry);
+          },
+        });
+      } else if (event.type === 'group.message.new') {
+        if (event.data.senderId === self) return;
+        const rk = `group:${event.data.groupId}`;
+        const isCurrentFocused =
+          activeRoomRef.current &&
+          roomKey(activeRoomRef.current) === rk &&
+          document.visibilityState === 'visible' &&
+          document.hasFocus();
+        if (isCurrentFocused) return;
+        const entry = itemsRef.current?.find((e) => roomKey(e) === rk);
+        triggerIncomingNotification({
+          title: entry?.name ?? '新群聊消息',
+          body: '群聊收到一条新的加密消息',
+          muted: entry?.muted,
+          onFocus: () => {
+            if (entry) select(entry);
+          },
+        });
+      }
+    };
+    hub.listeners.add(onSignal);
+    return () => {
+      hub.listeners.delete(onSignal);
+    };
+  }, [hub, self]);
+
+  // 支持通过拷贝的消息链接（#/chat?room=...&msg=...）自动进入目标会话
+  useEffect(() => {
+    if (!targetRoom || !items) return;
+    const hit = items.find((e) => roomKey(e) === targetRoom);
+    if (hit) select(hit);
+  }, [targetRoom, items]);
+
+  const activeFolder = folders.find((f) => f.id === tab);
   const matches = items && filterRooms(items, query);
-  const visible = matches?.filter((item) =>
-    tab === 'all' ? true : tab === 'group' ? item.group : !item.group,
-  );
+  const visible = useMemo(() => {
+    if (!matches) return undefined;
+    if (tab === 'all') return matches;
+    if (tab === 'direct') return matches.filter((item) => !item.group);
+    if (tab === 'group') return matches.filter((item) => item.group);
+    if (activeFolder) {
+      const set = new Set(activeFolder.roomKeys);
+      return matches.filter((item) => set.has(roomKey(item)));
+    }
+    return matches;
+  }, [matches, tab, activeFolder]);
+
+  // 全局快捷键：Ctrl/Cmd+K 聚焦会话搜索，Alt+↑/↓ 切换会话
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
+        return;
+      }
+      if (e.altKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
+        if (!visible || visible.length === 0) return;
+        e.preventDefault();
+        const curIdx = room ? visible.findIndex((r) => roomKey(r) === roomKey(room)) : -1;
+        const delta = e.key === 'ArrowDown' ? 1 : -1;
+        const nextIdx =
+          curIdx < 0
+            ? delta > 0
+              ? 0
+              : visible.length - 1
+            : (curIdx + delta + visible.length) % visible.length;
+        const nextRoom = visible[nextIdx];
+        if (nextRoom) select(nextRoom);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [visible, room]);
+
+  // 关闭右键菜单
+  useEffect(() => {
+    if (!roomMenu) return;
+    const close = () => setRoomMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') close();
+    };
+    window.addEventListener('click', close);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('click', close);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [roomMenu]);
+
   const directCount = items?.filter((i) => !i.group).length ?? 0;
   const groupCount = items?.filter((i) => i.group).length ?? 0;
+
+  function openRoom(r: Entry) {
+    select(r);
+    if ((r.unreadCount ?? 0) > 0 || r.manualUnread) {
+      setItems((prev) =>
+        prev?.map((item) =>
+          roomKey(item) === roomKey(r) ? { ...item, unreadCount: 0, manualUnread: false } : item,
+        ),
+      );
+      if (r.manualUnread) {
+        void api.updateRoomPreference(roomKey(r), { manualUnread: false }).catch(() => undefined);
+      }
+    }
+  }
 
   function enter(r: Room) {
     select(r);
     show(undefined);
     hub.refresh();
+  }
+
+  async function togglePinRoom(r: Entry) {
+    setRoomMenu(null);
+    try {
+      await api.updateRoomPreference(roomKey(r), { pinned: !r.pinnedAt });
+      hub.notify(r.pinnedAt ? '已取消置顶会话' : '已置顶会话');
+      hub.refresh();
+    } catch (err) {
+      hub.notify(explain(err));
+    }
+  }
+
+  async function toggleMuteRoom(r: Entry) {
+    setRoomMenu(null);
+    try {
+      await api.updateRoomPreference(roomKey(r), { muted: !r.muted });
+      hub.notify(r.muted ? '已恢复消息提醒' : '已开启免打扰');
+      hub.refresh();
+    } catch (err) {
+      hub.notify(explain(err));
+    }
+  }
+
+  async function toggleReadRoom(r: Entry) {
+    setRoomMenu(null);
+    const hasUnread = (r.unreadCount ?? 0) > 0 || !!r.manualUnread;
+    try {
+      if (hasUnread) {
+        await api.updateRoomPreference(roomKey(r), { manualUnread: false });
+        if ((r.unreadCount ?? 0) > 0) {
+          if (r.group) {
+            const { messages } = await api.groupMessages(r.id, { limit: 1 });
+            if (messages[0]) await api.markGroupMessagesRead(r.id, [messages[0].id]);
+          } else {
+            const { messages } = await api.messages(r.id, { limit: 1 });
+            if (messages[0]) await api.markMessagesRead(r.id, [messages[0].id]);
+          }
+        }
+        hub.notify('已标为已读');
+      } else {
+        await api.updateRoomPreference(roomKey(r), { manualUnread: true });
+        hub.notify('已标为未读');
+      }
+      hub.refresh();
+    } catch (err) {
+      hub.notify(explain(err));
+    }
   }
 
   return (
@@ -231,7 +687,7 @@ function Directory({
           room && 'hidden md:flex',
         )}
       >
-        {/* 顶栏：标题 + 新建入口 */}
+        {/* 顶栏：标题 + 新建入口（受权限管理开关控制） */}
         <header className="flex h-15 shrink-0 items-center justify-between gap-2 px-4 pt-1">
           <div className="flex min-w-0 items-center gap-2.5">
             <BrandLogo size={28} className="md:hidden" />
@@ -240,23 +696,36 @@ function Directory({
             </h1>
           </div>
           <div className="flex items-center gap-0.5">
+            {canStartDirect && (
+              <Button
+                variant="ghost"
+                className="size-11 min-h-0 min-w-0 rounded-full p-0 text-muted-foreground hover:text-foreground md:size-9"
+                aria-label="发起私聊"
+                title="发起私聊"
+                onClick={() => show('direct')}
+              >
+                <MessageCirclePlus size={19} />
+              </Button>
+            )}
+            {canCreateGroup && (
+              <Button
+                variant="ghost"
+                className="size-11 min-h-0 min-w-0 rounded-full p-0 text-muted-foreground hover:text-foreground md:size-9"
+                aria-label="创建群聊"
+                title="创建群聊"
+                onClick={() => show('create')}
+              >
+                <Users size={19} />
+              </Button>
+            )}
             <Button
               variant="ghost"
               className="size-11 min-h-0 min-w-0 rounded-full p-0 text-muted-foreground hover:text-foreground md:size-9"
-              aria-label="发起私聊"
-              title="发起私聊"
-              onClick={() => show('direct')}
+              aria-label="新建会话分组"
+              title="新建会话分组"
+              onClick={() => setEditingFolder('new')}
             >
-              <MessageCirclePlus size={19} />
-            </Button>
-            <Button
-              variant="ghost"
-              className="size-11 min-h-0 min-w-0 rounded-full p-0 text-muted-foreground hover:text-foreground md:size-9"
-              aria-label="创建群聊"
-              title="创建群聊"
-              onClick={() => show('create')}
-            >
-              <Users size={19} />
+              <FolderPlus size={18} />
             </Button>
           </div>
         </header>
@@ -266,13 +735,17 @@ function Directory({
           <div className="flex items-center gap-2 rounded-xl border border-transparent bg-muted/80 px-3 text-muted-foreground transition-all focus-within:border-primary/50 focus-within:bg-background focus-within:ring-2 focus-within:ring-primary/14">
             <Search size={15} className="shrink-0" />
             <input
+              ref={searchInputRef}
               aria-label="搜索会话"
-              placeholder="搜索会话"
+              placeholder="搜索会话 (Ctrl+K)"
               className="h-9 min-w-0 flex-1 bg-transparent text-sm text-foreground outline-none placeholder:text-muted-foreground/75"
               value={query}
               onChange={(e) => search(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === 'Escape') search('');
+                if (e.key === 'Escape') {
+                  search('');
+                  e.currentTarget.blur();
+                }
               }}
             />
             {query && (
@@ -288,16 +761,16 @@ function Directory({
           </div>
         </div>
 
-        {/* 分类标签页（Telegram Folders 风格） */}
+        {/* 分类与自定义分组标签页 */}
         <div
           role="tablist"
           aria-label="会话分类"
-          className="flex shrink-0 items-center gap-1 border-b border-border/70 px-3"
+          className="no-scrollbar flex shrink-0 items-center gap-1 overflow-x-auto border-b border-border/70 px-3"
         >
           {[
-            { id: 'all' as const, label: '全部', count: items?.length ?? 0 },
-            { id: 'direct' as const, label: '私聊', count: directCount },
-            { id: 'group' as const, label: '群聊', count: groupCount },
+            { id: 'all', label: '全部', count: items?.length ?? 0 },
+            { id: 'direct', label: '私聊', count: directCount },
+            { id: 'group', label: '群聊', count: groupCount },
           ].map(({ id, label, count }) => {
             const active = tab === id;
             return (
@@ -308,7 +781,7 @@ function Directory({
                 aria-selected={active}
                 onClick={() => setTab(id)}
                 className={cn(
-                  'relative flex items-center gap-1.5 px-3 py-2.5 text-[13px] font-medium transition-colors',
+                  'relative flex shrink-0 items-center gap-1.5 px-2.5 py-2.5 text-[13px] font-medium transition-colors',
                   active ? 'text-primary' : 'text-muted-foreground hover:text-foreground',
                 )}
               >
@@ -324,9 +797,52 @@ function Directory({
                   </span>
                 )}
                 {active && (
-                  <span className="absolute inset-x-3 bottom-0 h-[2px] rounded-t-full bg-primary" />
+                  <span className="absolute inset-x-2.5 bottom-0 h-[2px] rounded-t-full bg-primary" />
                 )}
               </button>
+            );
+          })}
+          {folders.map((folder) => {
+            const active = tab === folder.id;
+            return (
+              <div key={folder.id} className="relative flex shrink-0 items-center">
+                <button
+                  role="tab"
+                  type="button"
+                  aria-selected={active}
+                  onClick={() => setTab(folder.id)}
+                  onDoubleClick={() => setEditingFolder(folder)}
+                  title={`${folder.name}（双击编辑分组）`}
+                  className={cn(
+                    'relative flex shrink-0 items-center gap-1.5 px-2.5 py-2.5 text-[13px] font-medium transition-colors',
+                    active ? 'text-primary' : 'text-muted-foreground hover:text-foreground',
+                  )}
+                >
+                  <span className="max-w-[96px] truncate">{folder.name}</span>
+                  <span
+                    className={cn(
+                      'text-[11.5px] tabular-nums',
+                      active ? 'text-primary/80' : 'text-muted-foreground/75',
+                    )}
+                  >
+                    {folder.roomKeys.length}
+                  </span>
+                  {active && (
+                    <span className="absolute inset-x-2.5 bottom-0 h-[2px] rounded-t-full bg-primary" />
+                  )}
+                </button>
+                {active && (
+                  <button
+                    type="button"
+                    aria-label={`编辑分组 ${folder.name}`}
+                    title="编辑分组"
+                    onClick={() => setEditingFolder(folder)}
+                    className="-ml-1 grid size-5 place-items-center rounded-full text-primary/75 hover:bg-primary/10 hover:text-primary"
+                  >
+                    <Pencil size={11} />
+                  </button>
+                )}
+              </div>
             );
           })}
         </div>
@@ -376,57 +892,123 @@ function Directory({
               <p role="status" className="mt-3 text-sm font-medium text-foreground">
                 {query.trim()
                   ? '没有匹配的会话'
-                  : tab === 'group'
-                    ? '还没有加入群聊'
-                    : tab === 'direct'
-                      ? '还没有私聊会话'
-                      : '暂无会话'}
+                  : activeFolder
+                    ? '该分组暂无会话'
+                    : tab === 'group'
+                      ? '还没有加入群聊'
+                      : tab === 'direct'
+                        ? '还没有私聊会话'
+                        : '暂无会话'}
               </p>
-              {!query.trim() && (
-                <div className="mt-4 flex flex-wrap justify-center gap-2">
-                  {tab !== 'group' && (
-                    <Button variant="outline" className="h-9 rounded-full px-4 text-xs" onClick={() => show('direct')}>
-                      <MessageCirclePlus size={15} />
-                      发起私聊
-                    </Button>
-                  )}
-                  {tab !== 'direct' && (
-                    <Button variant="outline" className="h-9 rounded-full px-4 text-xs" onClick={() => show('create')}>
-                      <Users size={15} />
-                      创建群聊
-                    </Button>
-                  )}
-                </div>
+              {activeFolder ? (
+                <Button
+                  variant="outline"
+                  className="mt-4 h-9 rounded-full px-4 text-xs"
+                  onClick={() => setEditingFolder(activeFolder)}
+                >
+                  <Pencil size={14} />
+                  管理分组会话
+                </Button>
+              ) : (
+                !query.trim() && (
+                  <div className="mt-4 flex flex-wrap justify-center gap-2">
+                    {tab !== 'group' && canStartDirect && (
+                      <Button
+                        variant="outline"
+                        className="h-9 rounded-full px-4 text-xs"
+                        onClick={() => show('direct')}
+                      >
+                        <MessageCirclePlus size={15} />
+                        发起私聊
+                      </Button>
+                    )}
+                    {tab !== 'direct' && canCreateGroup && (
+                      <Button
+                        variant="outline"
+                        className="h-9 rounded-full px-4 text-xs"
+                        onClick={() => show('create')}
+                      >
+                        <Users size={15} />
+                        创建群聊
+                      </Button>
+                    )}
+                  </div>
+                )
               )}
             </div>
           ) : (
             <div className="space-y-0.5">
               {visible?.map((r) => {
-                const active = !!room && roomKey(room) === roomKey(r);
+                const rk = roomKey(r);
+                const active = !!room && roomKey(room) === rk;
+                const online = !r.group && !r.saved && hub.onlineIds.has(r.id);
+                const typingUsers = hub.typingMap.get(rk);
+                const isTyping = !!typingUsers && typingUsers.size > 0;
+                const draft = getDraft(rk);
+                const preview = getRoomPreview(rk);
+                const unread = r.unreadCount ?? 0;
+                const showUnread = unread > 0 || !!r.manualUnread;
+
                 return (
                   <button
                     data-room
                     type="button"
-                    key={roomKey(r)}
+                    key={rk}
                     aria-current={active ? 'true' : undefined}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      const x = Math.min(e.clientX, window.innerWidth - 196);
+                      const y = Math.min(e.clientY, window.innerHeight - 168);
+                      setRoomMenu({ room: r, x: Math.max(8, x), y: Math.max(8, y) });
+                    }}
                     className={cn(
                       'relative flex w-full items-center gap-3 rounded-xl px-2.5 py-2.5 text-left transition-colors',
                       active
                         ? 'bg-[var(--chat-active)] text-[var(--chat-active-fg)] before:absolute before:top-2.5 before:bottom-2.5 before:left-0 before:w-[3px] before:rounded-r-full before:bg-primary'
                         : 'hover:bg-[var(--chat-hover)]',
                     )}
-                    onClick={() => select(r)}
+                    onClick={() => openRoom(r)}
                   >
-                    <EntityAvatar seed={r.id} name={r.name} group={r.group} size="md" />
-                    <span className="min-w-0 flex-1">
-                      <span className="flex items-baseline justify-between gap-2">
+                    <span className="relative shrink-0">
+                      {r.saved ? (
+                        <span className="grid size-11 place-items-center rounded-full bg-gradient-to-br from-sky-500 to-blue-600 text-white shadow-xs">
+                          <Bookmark size={20} strokeWidth={2.1} />
+                        </span>
+                      ) : (
+                        <EntityAvatar
+                          seed={r.id}
+                          name={r.name}
+                          avatarId={r.avatarId}
+                          group={r.group}
+                          size="md"
+                        />
+                      )}
+                      {online && (
                         <span
-                          className={cn(
-                            'truncate text-[14.5px]',
-                            active ? 'font-semibold' : 'font-medium',
+                          aria-label="在线"
+                          className="absolute right-0 bottom-0 size-3 rounded-full bg-emerald-500 ring-2 ring-card"
+                        />
+                      )}
+                    </span>
+
+                    <span className="min-w-0 flex-1">
+                      <span className="flex items-center justify-between gap-2">
+                        <span className="flex min-w-0 items-center gap-1">
+                          <span
+                            className={cn(
+                              'truncate text-[14.5px]',
+                              active ? 'font-semibold' : 'font-medium',
+                            )}
+                          >
+                            {r.name}
+                          </span>
+                          {r.muted && (
+                            <BellOff
+                              size={12}
+                              aria-label="已免打扰"
+                              className="shrink-0 text-muted-foreground/75"
+                            />
                           )}
-                        >
-                          {r.name}
                         </span>
                         <span
                           className={cn(
@@ -437,17 +1019,68 @@ function Directory({
                           {r.time ? stamp(r.time) : ''}
                         </span>
                       </span>
-                      <span
-                        className={cn(
-                          'mt-0.5 block truncate text-[12.5px]',
-                          active ? 'text-[var(--chat-active-sub)]' : 'text-muted-foreground',
-                        )}
-                      >
-                        {r.group
-                          ? `${r.count ?? 0} 名成员${r.autoClearDays ? ` · ${r.autoClearDays} 天清空` : ''}`
-                          : r.time
-                            ? '私聊对话'
-                            : '暂无消息'}
+
+                      <span className="mt-0.5 flex items-center justify-between gap-2">
+                        <span
+                          className={cn(
+                            'min-w-0 flex-1 truncate text-[12.5px]',
+                            isTyping
+                              ? 'font-medium text-primary'
+                              : active
+                                ? 'text-[var(--chat-active-sub)]'
+                                : 'text-muted-foreground',
+                          )}
+                        >
+                          {isTyping ? (
+                            r.group ? '有人正在输入…' : '正在输入…'
+                          ) : draft ? (
+                            <>
+                              <span className="font-medium text-destructive">草稿: </span>
+                              <span>{draft}</span>
+                            </>
+                          ) : preview ? (
+                            r.group && preview.sender ? (
+                              <>
+                                <span className="font-medium text-foreground/80">
+                                  {preview.sender}:{' '}
+                                </span>
+                                <span>{preview.text}</span>
+                              </>
+                            ) : (
+                              preview.text
+                            )
+                          ) : r.saved ? (
+                            '个人加密备忘录'
+                          ) : r.group ? (
+                            `${r.count ?? 0} 名成员${r.autoClearDays ? ` · ${r.autoClearDays} 天清空` : ''}`
+                          ) : r.time ? (
+                            '私聊对话'
+                          ) : (
+                            '暂无消息'
+                          )}
+                        </span>
+
+                        <span className="flex shrink-0 items-center gap-1">
+                          {r.pinnedAt && !showUnread && (
+                            <Pin
+                              size={12}
+                              aria-label="已置顶"
+                              className="rotate-45 text-muted-foreground/75"
+                            />
+                          )}
+                          {showUnread && (
+                            <span
+                              className={cn(
+                                'inline-flex h-[19px] min-w-[19px] items-center justify-center rounded-full px-1.5 text-[11px] font-semibold tabular-nums',
+                                r.muted
+                                  ? 'bg-muted-foreground/30 text-muted-foreground'
+                                  : 'bg-primary text-primary-foreground',
+                              )}
+                            >
+                              {unread > 0 ? (unread > 99 ? '99+' : unread) : ''}
+                            </span>
+                          )}
+                        </span>
                       </span>
                     </span>
                   </button>
@@ -462,8 +1095,11 @@ function Directory({
         <Conversation
           key={roomKey(room)}
           room={room}
+          rooms={items ?? []}
           hub={hub}
-          self={self}
+          selfUser={selfUser}
+          permissions={permissions}
+          targetMessageId={targetRoom === roomKey(room) ? targetMessageId : undefined}
           back={() => select(undefined)}
         />
       ) : (
@@ -474,23 +1110,302 @@ function Directory({
             </div>
             <h2 className="mt-4 text-lg font-semibold">选择一个会话开始聊天</h2>
             <p className="mt-1.5 text-sm leading-6 text-muted-foreground">
-              从左侧选择现有会话，或发起新的私聊与群聊对话。
+              从左侧选择现有会话、使用快捷键 Ctrl+K 搜索，或发起新的私聊与群聊对话。
             </p>
             <div className="mt-6 flex flex-wrap justify-center gap-2.5">
-              <Button className="rounded-full px-5" onClick={() => show('direct')}>
-                <MessageCirclePlus size={17} />
-                发起私聊
-              </Button>
-              <Button variant="outline" className="rounded-full px-5" onClick={() => show('create')}>
-                <Users size={17} />
-                创建群聊
-              </Button>
+              {canStartDirect && (
+                <Button className="rounded-full px-5" onClick={() => show('direct')}>
+                  <MessageCirclePlus size={17} />
+                  发起私聊
+                </Button>
+              )}
+              {canCreateGroup && (
+                <Button
+                  variant="outline"
+                  className="rounded-full px-5"
+                  onClick={() => show('create')}
+                >
+                  <Users size={17} />
+                  创建群聊
+                </Button>
+              )}
             </div>
           </div>
         </div>
       )}
 
-      {dialog && <People mode={dialog} self={self} close={() => show(undefined)} enter={enter} />}
+      {/* 会话列表右键菜单 */}
+      {roomMenu && (
+        <div
+          role="menu"
+          aria-label="会话操作菜单"
+          style={{ left: roomMenu.x, top: roomMenu.y }}
+          className="tg-animate-menu tg-menu-shadow fixed z-50 w-46 rounded-2xl border border-border/75 bg-popover/96 p-1.5 backdrop-blur-xl"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <button
+            type="button"
+            role="menuitem"
+            className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-[13.5px] transition-colors hover:bg-muted"
+            onClick={() => void togglePinRoom(roomMenu.room)}
+          >
+            {roomMenu.room.pinnedAt ? <PinOff size={15} /> : <Pin size={15} />}
+            <span>{roomMenu.room.pinnedAt ? '取消置顶' : '置顶会话'}</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-[13.5px] transition-colors hover:bg-muted"
+            onClick={() => void toggleMuteRoom(roomMenu.room)}
+          >
+            {roomMenu.room.muted ? <Bell size={15} /> : <BellOff size={15} />}
+            <span>{roomMenu.room.muted ? '取消免打扰' : '开启免打扰'}</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-[13.5px] transition-colors hover:bg-muted"
+            onClick={() => void toggleReadRoom(roomMenu.room)}
+          >
+            {(roomMenu.room.unreadCount ?? 0) > 0 || roomMenu.room.manualUnread ? (
+              <>
+                <CheckCheck size={15} />
+                <span>标为已读</span>
+              </>
+            ) : (
+              <>
+                <MailOpen size={15} />
+                <span>标为未读</span>
+              </>
+            )}
+          </button>
+        </div>
+      )}
+
+      {/* 自定义分组弹窗 */}
+      {editingFolder && (
+        <FolderModal
+          folder={editingFolder === 'new' ? undefined : editingFolder}
+          rooms={items ?? []}
+          onClose={() => setEditingFolder(null)}
+          onSaved={(saved) => {
+            setEditingFolder(null);
+            setFolders((prev) => {
+              const exists = prev.some((f) => f.id === saved.id);
+              return exists ? prev.map((f) => (f.id === saved.id ? saved : f)) : [...prev, saved];
+            });
+            setTab(saved.id);
+            hub.notify('会话分组已保存');
+          }}
+          onDeleted={(id) => {
+            setEditingFolder(null);
+            setFolders((prev) => prev.filter((f) => f.id !== id));
+            if (tab === id) setTab('all');
+            hub.notify('会话分组已删除');
+          }}
+        />
+      )}
+
+      {dialog && (
+        <People
+          mode={dialog}
+          self={self}
+          selfRole={selfUser.role}
+          permissions={permissions}
+          close={() => show(undefined)}
+          enter={enter}
+        />
+      )}
+    </div>
+  );
+}
+
+function FolderModal({
+  folder,
+  rooms,
+  onClose,
+  onSaved,
+  onDeleted,
+}: {
+  folder?: ChatFolder;
+  rooms: Entry[];
+  onClose: () => void;
+  onSaved: (folder: ChatFolder) => void;
+  onDeleted: (id: string) => void;
+}) {
+  const [name, setName] = useState(folder?.name ?? '');
+  const [selected, setSelected] = useState<Set<string>>(() => new Set(folder?.roomKeys ?? []));
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose]);
+
+  function toggle(rk: string) {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(rk)) next.delete(rk);
+      else next.add(rk);
+      return next;
+    });
+  }
+
+  async function submit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!name.trim() || busy) return;
+    setBusy(true);
+    setError('');
+    try {
+      const payload = { name: name.trim(), roomKeys: [...selected] };
+      const res = folder
+        ? await api.updateFolder(folder.id, payload)
+        : await api.createFolder(payload);
+      onSaved(res.folder);
+    } catch (err) {
+      setError(explain(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function remove() {
+    if (!folder || busy) return;
+    setBusy(true);
+    setError('');
+    try {
+      await api.deleteFolder(folder.id);
+      onDeleted(folder.id);
+    } catch (err) {
+      setError(explain(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={folder ? '编辑会话分组' : '新建会话分组'}
+      className="fixed inset-0 z-50 grid place-items-center bg-black/45 p-4 backdrop-blur-[2px]"
+      onClick={onClose}
+    >
+      <form
+        onSubmit={(e) => void submit(e)}
+        onClick={(e) => e.stopPropagation()}
+        className="tg-animate-pop tg-dialog-shadow flex max-h-[82dvh] w-full max-w-md flex-col overflow-hidden rounded-[22px] border border-border/75 bg-card"
+      >
+        <div className="flex items-center justify-between border-b border-border/75 px-5 py-3.5">
+          <h2 className="text-[15.5px] font-semibold">
+            {folder ? '编辑会话分组' : '新建会话分组'}
+          </h2>
+          <Button
+            type="button"
+            variant="ghost"
+            aria-label="关闭"
+            className="size-8 min-h-0 min-w-0 rounded-full p-0"
+            onClick={onClose}
+          >
+            <X size={16} />
+          </Button>
+        </div>
+
+        <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-5">
+          {error && (
+            <p role="alert" className="rounded-xl bg-destructive/10 px-3 py-2 text-xs text-destructive">
+              {error}
+            </p>
+          )}
+          <div className="space-y-1.5">
+            <label htmlFor="folder-name" className="text-xs font-medium text-muted-foreground">
+              分组名称
+            </label>
+            <Input
+              id="folder-name"
+              autoFocus
+              maxLength={32}
+              placeholder="例如：工作、项目、置顶关注"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <p className="text-xs font-medium text-muted-foreground">
+              包含的会话（已选 {selected.size}）
+            </p>
+            <div className="max-h-60 space-y-1 overflow-y-auto rounded-xl border border-border/70 p-2">
+              {rooms.length === 0 ? (
+                <p className="py-6 text-center text-xs text-muted-foreground">暂无可选会话</p>
+              ) : (
+                rooms.map((r) => {
+                  const rk = roomKey(r);
+                  const checked = selected.has(rk);
+                  return (
+                    <label
+                      key={rk}
+                      className={cn(
+                        'flex cursor-pointer items-center gap-2.5 rounded-lg px-2.5 py-2 text-sm transition-colors',
+                        checked ? 'bg-accent text-accent-foreground' : 'hover:bg-muted/70',
+                      )}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => toggle(rk)}
+                        className="size-4 accent-primary"
+                      />
+                      <span className="truncate font-medium">{r.name}</span>
+                      <span className="ml-auto text-[11px] text-muted-foreground">
+                        {r.saved ? '收藏夹' : r.group ? '群聊' : '私聊'}
+                      </span>
+                    </label>
+                  );
+                })
+              )}
+            </div>
+          </div>
+        </div>
+
+        <div className="flex items-center justify-between gap-2 border-t border-border/75 px-5 py-3">
+          {folder ? (
+            <Button
+              type="button"
+              variant="ghost"
+              disabled={busy}
+              className="h-9 min-h-0 rounded-xl px-3 text-xs text-destructive hover:bg-destructive/10"
+              onClick={() => void remove()}
+            >
+              <Trash2 size={14} />
+              删除分组
+            </Button>
+          ) : (
+            <span />
+          )}
+          <div className="flex items-center gap-2">
+            <Button
+              type="button"
+              variant="ghost"
+              className="h-9 min-h-0 rounded-xl px-3.5 text-xs"
+              onClick={onClose}
+            >
+              取消
+            </Button>
+            <Button
+              type="submit"
+              disabled={busy || !name.trim()}
+              className="h-9 min-h-0 rounded-xl px-4 text-xs"
+            >
+              {busy ? '保存中…' : '保存'}
+            </Button>
+          </div>
+        </div>
+      </form>
     </div>
   );
 }

@@ -209,13 +209,22 @@ describe('管理员概览与服务器文件', () => {
       maxUploadMb: 100,
       maxGroupMembers: 50,
       sessionDays: 30,
+      allowMemberPrivateChat: true,
+      allowMemberAdminChat: true,
+      allowGroupCreate: true,
     });
 
     // 非法范围拒绝
+    const validPerms = {
+      allowMemberPrivateChat: true,
+      allowMemberAdminChat: true,
+      allowGroupCreate: true,
+    };
     for (const invalid of [
-      { title: '   ', trustProxy: false, maxUploadMb: 100, maxGroupMembers: 50, sessionDays: 30 },
-      { title: 'Seplex', trustProxy: false, maxUploadMb: 0, maxGroupMembers: 50, sessionDays: 30 },
+      { ...validPerms, title: '   ', trustProxy: false, maxUploadMb: 100, maxGroupMembers: 50, sessionDays: 30 },
+      { ...validPerms, title: 'Seplex', trustProxy: false, maxUploadMb: 0, maxGroupMembers: 50, sessionDays: 30 },
       {
+        ...validPerms,
         title: 'Seplex',
         trustProxy: false,
         maxUploadMb: 100,
@@ -223,6 +232,7 @@ describe('管理员概览与服务器文件', () => {
         sessionDays: 30,
       },
       {
+        ...validPerms,
         title: 'Seplex',
         trustProxy: false,
         maxUploadMb: 100,
@@ -239,6 +249,9 @@ describe('管理员概览与服务器文件', () => {
       maxUploadMb: 256,
       maxGroupMembers: 1,
       sessionDays: 7,
+      allowMemberPrivateChat: false,
+      allowMemberAdminChat: true,
+      allowGroupCreate: false,
     };
     const put = await admin.request('PUT', '/api/admin/settings', updated);
     expect(put.status).toBe(200);
@@ -312,6 +325,9 @@ describe('管理员概览与服务器文件', () => {
           maxUploadMb: 100,
           maxGroupMembers: 50,
           sessionDays: 30,
+          allowMemberPrivateChat: true,
+          allowMemberAdminChat: true,
+          allowGroupCreate: true,
         })
       ).status,
     ).toBe(200);
@@ -472,5 +488,156 @@ describe('管理员概览与服务器文件', () => {
     expect(
       ((await admin.request('GET', '/api/admin/groups')).data as { groups: unknown[] }).groups,
     ).toHaveLength(0);
+  });
+
+  it('三项独立权限开关按角色实时生效，且支持个人与群头像上传、读取与清理', async () => {
+    const { admin, bob } = await setup();
+    bob.deviceId = (
+      (
+        await bob.request('POST', '/api/devices', {
+          name: 'BobPC',
+          identityKey: randomKeyB64(51),
+          oneTimeKeys: [{ keyId: 'k1', key: randomKeyB64(52) }],
+        })
+      ).data as { device: { id: string } }
+    ).device.id;
+    const inv = (await admin.request('POST', '/api/invites', {})).data as { invite: { code: string } };
+    const carol = createApiClient(s.baseUrl);
+    const carolReg = await carol.request('POST', '/api/auth/register', {
+      username: 'carol_perm',
+      password: 'CarolPassword99',
+      inviteCode: inv.invite.code,
+    });
+    expect(carolReg.status).toBe(201);
+    const carolId = (carolReg.data as { user: { id: string } }).user.id;
+    const carolDev = (
+      (
+        await carol.request('POST', '/api/devices', {
+          name: 'CarolPC',
+          identityKey: randomKeyB64(61),
+          oneTimeKeys: [{ keyId: 'k1', key: randomKeyB64(62) }],
+        })
+      ).data as { device: { id: string } }
+    ).device.id;
+    carol.deviceId = carolDev;
+
+    const users = (
+      (await admin.request('GET', '/api/users')).data as {
+        users: Array<{ id: string; username: string; devices: Array<{ id: string }> }>;
+      }
+    ).users;
+    const adminUser = users.find((u) => u.username === ADMIN.username)!;
+    const bobUser = users.find((u) => u.username === BOB.username)!;
+
+    // 1. 仅关闭普通成员互相私聊：bob -> carol 被拒 403，bob -> admin 仍允许，bob 建群仍允许
+    expect(
+      (
+        await admin.request('PUT', '/api/admin/settings', {
+          title: 'Seplex',
+          trustProxy: false,
+          maxUploadMb: 100,
+          maxGroupMembers: 50,
+          sessionDays: 30,
+          allowMemberPrivateChat: false,
+          allowMemberAdminChat: true,
+          allowGroupCreate: true,
+        })
+      ).status,
+    ).toBe(200);
+    const msgToCarol = await bob.request('POST', '/api/messages', {
+      toUserId: carolId,
+      senderDeviceId: bob.deviceId,
+      burn: { mode: 'off' },
+      retention: { mode: 'forever' },
+      envelopes: [{ recipientDeviceId: carolDev, olmType: 0, ciphertext: 'c2VjcmV0' }],
+    });
+    expect(msgToCarol.status).toBe(403);
+    const msgToAdmin = await bob.request('POST', '/api/messages', {
+      toUserId: adminUser.id,
+      senderDeviceId: bob.deviceId,
+      burn: { mode: 'off' },
+      retention: { mode: 'forever' },
+      envelopes: [
+        { recipientDeviceId: adminUser.devices[0]!.id, olmType: 0, ciphertext: 'c2VjcmV0' },
+      ],
+    });
+    expect(msgToAdmin.status).toBe(201);
+
+    // 2. 再关闭普通成员私聊管理员与建群：bob -> admin 被拒 403、bob 建群被拒 403；admin 仍可建群与私聊
+    expect(
+      (
+        await admin.request('PUT', '/api/admin/settings', {
+          title: 'Seplex',
+          trustProxy: false,
+          maxUploadMb: 100,
+          maxGroupMembers: 50,
+          sessionDays: 30,
+          allowMemberPrivateChat: false,
+          allowMemberAdminChat: false,
+          allowGroupCreate: false,
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await bob.request('POST', '/api/messages', {
+          toUserId: adminUser.id,
+          senderDeviceId: bob.deviceId,
+          burn: { mode: 'off' },
+          retention: { mode: 'forever' },
+          envelopes: [
+            { recipientDeviceId: adminUser.devices[0]!.id, olmType: 0, ciphertext: 'c2VjcmV0' },
+          ],
+        })
+      ).status,
+    ).toBe(403);
+    expect((await bob.request('POST', '/api/groups', { name: '禁止建群', memberIds: [] })).status).toBe(
+      403,
+    );
+    const adminGroup = await admin.request('POST', '/api/groups', {
+      name: '管理员群',
+      memberIds: [bobUser.id],
+    });
+    expect(adminGroup.status).toBe(201);
+    const gid = (adminGroup.data as { group: { id: string } }).group.id;
+
+    // 3. 个人头像与群头像上传、读取、魔数校验与旧文件清理
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01]);
+    expect(
+      (
+        await bob.request('PUT', '/api/users/me/avatar', Buffer.from('not-an-image'), {
+          'content-type': 'image/png',
+        })
+      ).status,
+    ).toBe(400);
+    const upUser = await bob.request('PUT', '/api/users/me/avatar', pngBytes, {
+      'content-type': 'image/png',
+    });
+    expect(upUser.status).toBe(200);
+    const userAvatarId = (upUser.data as { user: { avatarId: string } }).user.avatarId;
+    expect(userAvatarId).toMatch(/\.png$/);
+    expect(fs.existsSync(path.join(s.dataDir, 'avatars', userAvatarId))).toBe(true);
+    expect((await admin.request('GET', `/api/avatars/${userAvatarId}`)).status).toBe(200);
+
+    // 非群主非管理员不能改群头像
+    expect(
+      (
+        await bob.request('PUT', `/api/groups/${gid}/avatar`, pngBytes, {
+          'content-type': 'image/png',
+        })
+      ).status,
+    ).toBe(403);
+    const upGroup = await admin.request('PUT', `/api/groups/${gid}/avatar`, pngBytes, {
+      'content-type': 'image/png',
+    });
+    expect(upGroup.status).toBe(200);
+    const groupAvatarId = (upGroup.data as { group: { avatarId: string } }).group.avatarId;
+    expect(fs.existsSync(path.join(s.dataDir, 'avatars', groupAvatarId))).toBe(true);
+
+    // 移除头像清理磁盘文件
+    expect((await bob.request('DELETE', '/api/users/me/avatar')).status).toBe(200);
+    expect(fs.existsSync(path.join(s.dataDir, 'avatars', userAvatarId))).toBe(false);
+    expect((await admin.request('DELETE', `/api/groups/${gid}/avatar`)).status).toBe(200);
+    expect(fs.existsSync(path.join(s.dataDir, 'avatars', groupAvatarId))).toBe(false);
   });
 });

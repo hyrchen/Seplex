@@ -10,6 +10,7 @@ import { argon2id, argon2Verify } from 'hash-wasm';
 import type { z } from 'zod';
 import {
   API_ERROR_CODES,
+  AVATAR_MAX_BYTES,
   CLIENT_HEADER,
   CLIENT_HEADER_VALUE,
   DEVICE_HEADER,
@@ -32,6 +33,7 @@ import {
   createDeviceRequestSchema,
   createInviteRequestSchema,
   createMessageRequestSchema,
+  editMessageRequestSchema,
   historyQuerySchema,
   loginRequestSchema,
   markReadRequestSchema,
@@ -39,16 +41,25 @@ import {
   registrationSettingsSchema,
   replenishOneTimeKeysRequestSchema,
   retentionPolicySchema,
+  saveChatFolderRequestSchema,
   setupAdminRequestSchema,
+  toggleReactionRequestSchema,
   updateAdminGroupRequestSchema,
   updateAdminUserRoleRequestSchema,
+  updateProfileRequestSchema,
+  updateRoomPreferenceRequestSchema,
   type AdminFileInfo,
   type AdminGroupInfo,
   type AdminSettings,
   type AdminStorageFile,
   type AdminUserInfo,
   type BurnPolicy,
+  type ChatFolder,
+  type MemberPermissions,
   type MessageMeta,
+  type MessageReactionSummary,
+  type PinnedMessageInfo,
+  type PrivateMessageEditItem,
   type RetentionPolicy,
 } from '@seplex/shared';
 import { defaultConfig, type ServerConfig } from './config.js';
@@ -73,8 +84,11 @@ export interface BuildAppOptions {
 interface UserRow {
   id: string;
   username: string;
+  display_name: string | null;
+  bio: string | null;
   password_hash: string;
   role: 'admin' | 'user';
+  avatar_id: string | null;
   created_at: string;
 }
 
@@ -143,11 +157,18 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
   const blobsDir = path.join(dataDir, 'blobs');
   fs.mkdirSync(blobsDir, { recursive: true, mode: 0o700 });
+  const avatarsDir = path.join(dataDir, 'avatars');
+  fs.mkdirSync(avatarsDir, { recursive: true, mode: 0o700 });
 
   const nowMs = () => (options.clock ? options.clock() : Date.now());
   const db: Db = openDatabase(dataDir);
   const readSetting = db.prepare('SELECT value FROM meta WHERE key = ?').pluck();
   const writeSetting = db.prepare('INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)');
+  const readBoolSetting = (key: string, fallback: boolean): boolean => {
+    const raw = readSetting.get(key) as string | undefined;
+    if (raw === undefined) return fallback;
+    return raw === '1';
+  };
   const readIntSetting = (key: string, min: number, max: number, fallback: number): number => {
     const raw = readSetting.get(key) as string | undefined;
     if (raw === undefined) return fallback;
@@ -203,6 +224,14 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   app.addContentTypeParser('application/octet-stream', (_req, payload, done) => {
     done(null, payload);
   });
+  // 头像上传按二进制缓冲接收（限 2 MB）
+  app.addContentTypeParser(
+    ['image/png', 'image/jpeg', 'image/webp'],
+    { parseAs: 'buffer', bodyLimit: AVATAR_MAX_BYTES },
+    (_req, body, done) => {
+      done(null, body);
+    },
+  );
 
   // 安全响应头
   app.addHook('onSend', async (_req, reply, payload) => {
@@ -328,18 +357,31 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       user: {
         id: row.id,
         username: row.username,
+        display_name: row.display_name ?? null,
+        bio: row.bio ?? null,
         password_hash: row.password_hash,
         role: row.role,
+        avatar_id: row.avatar_id ?? null,
         created_at: row.created_at,
       },
       sessionId: row.session_id,
     };
   };
 
-  const publicUser = (u: { id: string; username: string; role: string }) => ({
+  const publicUser = (u: {
+    id: string;
+    username: string;
+    display_name?: string | null;
+    bio?: string | null;
+    role: string;
+    avatar_id?: string | null;
+  }) => ({
     id: u.id,
     username: u.username,
+    displayName: u.display_name ?? null,
+    bio: u.bio ?? null,
     role: u.role,
+    avatarId: u.avatar_id ?? null,
   });
 
   const requireUser = (req: FastifyRequest): UserRow => {
@@ -418,10 +460,60 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     }
   };
 
-  // ---------- 附件与消息清理 ----------
+  // ---------- 附件与头像清理 ----------
   const unlinkBlob = (id: string) => {
     const file = path.join(blobsDir, path.basename(id));
     fs.rmSync(file, { force: true });
+  };
+
+  const unlinkAvatar = (id: string | null) => {
+    if (!id) return;
+    const file = path.join(avatarsDir, path.basename(id));
+    fs.rmSync(file, { force: true });
+  };
+
+  const detectAvatarExt = (buf: Buffer): 'png' | 'jpg' | 'webp' | null => {
+    if (
+      buf.length >= 8 &&
+      buf[0] === 0x89 &&
+      buf[1] === 0x50 &&
+      buf[2] === 0x4e &&
+      buf[3] === 0x47
+    ) {
+      return 'png';
+    }
+    if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+      return 'jpg';
+    }
+    if (
+      buf.length >= 12 &&
+      buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+      buf.subarray(8, 12).toString('ascii') === 'WEBP'
+    ) {
+      return 'webp';
+    }
+    return null;
+  };
+
+  const saveAvatar = (req: FastifyRequest): string => {
+    const body = req.body;
+    if (!Buffer.isBuffer(body) || body.length === 0) {
+      throw new AppError(400, API_ERROR_CODES.VALIDATION_ERROR, '请上传有效的图片文件');
+    }
+    if (body.length > AVATAR_MAX_BYTES) {
+      throw new AppError(413, API_ERROR_CODES.PAYLOAD_TOO_LARGE, '头像文件不能超过 2 MB');
+    }
+    const ext = detectAvatarExt(body);
+    if (!ext) {
+      throw new AppError(
+        400,
+        API_ERROR_CODES.VALIDATION_ERROR,
+        '头像仅支持 PNG、JPEG 或 WebP 图片',
+      );
+    }
+    const id = `${crypto.randomUUID()}.${ext}`;
+    fs.writeFileSync(path.join(avatarsDir, id), body, { mode: 0o600 });
+    return id;
   };
 
   const deleteAttachmentsForMessage = (messageId: string) => {
@@ -483,6 +575,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       const tx = db.transaction(() => {
         deleteAttachmentsForMessage(row.id);
         db.prepare('DELETE FROM message_envelopes WHERE message_id=?').run(row.id);
+        db.prepare('DELETE FROM pinned_messages WHERE message_id=?').run(row.id);
         db.prepare("UPDATE messages SET status='destroyed',destroyed_at=? WHERE id=?").run(
           toIso(now),
           row.id,
@@ -513,17 +606,43 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   const privateReadCountStmt = db.prepare(
     'SELECT COUNT(*) FROM message_reads WHERE message_id = ? AND user_id != ?',
   );
-  const messageMeta = (row: MessageRow, hasAttachments?: boolean): MessageMeta => {
+  const privateReplyCountStmt = db.prepare(
+    'SELECT COUNT(*) FROM messages WHERE reply_to_id = ?',
+  );
+  const privateReactionsStmt = db.prepare(
+    `SELECT emoji, COUNT(*) AS count, MAX(CASE WHEN user_id = ? THEN 1 ELSE 0 END) AS reacted
+     FROM message_reactions WHERE message_id = ?
+     GROUP BY emoji ORDER BY count DESC, MIN(created_at) ASC`,
+  );
+  const readPrivateReactions = (messageId: string, viewerId: string): MessageReactionSummary[] =>
+    (
+      privateReactionsStmt.all(viewerId, messageId) as Array<{
+        emoji: string;
+        count: number;
+        reacted: number;
+      }>
+    ).map((r) => ({ emoji: r.emoji, count: Number(r.count), reacted: r.reacted === 1 }));
+
+  const messageMeta = (
+    row: MessageRow,
+    viewerId?: string,
+    hasAttachments?: boolean,
+  ): MessageMeta => {
     const att =
       hasAttachments ??
       Boolean(db.prepare('SELECT 1 FROM attachments WHERE message_id = ? LIMIT 1').get(row.id));
     const otherReads = Number(privateReadCountStmt.pluck().get(row.id, row.sender_id) ?? 0);
+    const replyCount = Number(privateReplyCountStmt.pluck().get(row.id) ?? 0);
     return {
       id: row.id,
       senderId: row.sender_id,
       senderDeviceId: row.sender_device_id,
       recipientId: row.recipient_id,
+      replyToId: row.reply_to_id,
+      replyCount,
       createdAt: row.created_at,
+      editedAt: row.edited_at,
+      editCount: row.edit_count,
       expiresAt: row.expires_at,
       burn: rowToBurn(row),
       retention: rowToRetention(row),
@@ -533,8 +652,15 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       destroyedAt: row.destroyed_at,
       hasAttachments: att,
       readCount: 1 + otherReads,
+      reactions: viewerId ? readPrivateReactions(row.id, viewerId) : [],
     };
   };
+
+  const currentPermissions = (): MemberPermissions => ({
+    allowMemberPrivateChat: readBoolSetting('perm_member_private_chat', true),
+    allowMemberAdminChat: readBoolSetting('perm_member_admin_chat', true),
+    allowGroupCreate: readBoolSetting('perm_group_create', true),
+  });
 
   const sweepGroups = registerGroups(app, {
     db,
@@ -546,6 +672,9 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     rowToRetention,
     requireUser,
     requireDevice,
+    canCreateGroup: () => currentPermissions().allowGroupCreate,
+    saveAvatar,
+    unlinkAvatar,
     sweepExpired,
     unlinkBlob,
     isMessageExpired,
@@ -563,11 +692,13 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     maxUploadMb: config.maxUploadMb,
     maxGroupMembers: config.maxGroupMembers,
     sessionDays: config.sessionDays,
+    ...currentPermissions(),
   });
   app.get('/api/setup/status', async () => ({
     needsSetup: !hasAdmin(),
     title: readSetting.get('system_title') ?? 'Seplex',
     publicRegistration: registrationOpen(),
+    ...currentPermissions(),
   }));
   app.put('/api/settings/registration', async (req) => {
     requireAdmin(req);
@@ -589,12 +720,16 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       writeSetting.run('setting_max_upload_mb', String(next.maxUploadMb));
       writeSetting.run('setting_max_group_members', String(next.maxGroupMembers));
       writeSetting.run('setting_session_days', String(next.sessionDays));
+      writeSetting.run('perm_member_private_chat', next.allowMemberPrivateChat ? '1' : '0');
+      writeSetting.run('perm_member_admin_chat', next.allowMemberAdminChat ? '1' : '0');
+      writeSetting.run('perm_group_create', next.allowGroupCreate ? '1' : '0');
     });
     tx();
     config.trustProxy = next.trustProxy;
     config.maxUploadMb = next.maxUploadMb;
     config.maxGroupMembers = next.maxGroupMembers;
     config.sessionDays = next.sessionDays;
+    hub.broadcastAll(WS_EVENTS.SYSTEM_PERMISSIONS, currentPermissions());
     return currentAdminSettings();
   });
 
@@ -623,7 +758,16 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       tx.immediate();
       createSession(id, reply);
       reply.code(201);
-      return { user: { id, username: body.username, role: 'admin' } };
+      return {
+        user: {
+          id,
+          username: body.username,
+          displayName: null,
+          bio: null,
+          role: 'admin',
+          avatarId: null,
+        },
+      };
     },
   );
 
@@ -709,7 +853,16 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       }
       createSession(id, reply);
       reply.code(201);
-      return { user: { id, username: body.username, role: 'user' } };
+      return {
+        user: {
+          id,
+          username: body.username,
+          displayName: null,
+          bio: null,
+          role: 'user',
+          avatarId: null,
+        },
+      };
     },
   );
 
@@ -958,7 +1111,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     requireAdmin(req);
     const rows = db
       .prepare(
-        `SELECT u.id, u.username, u.role, u.created_at AS createdAt,
+        `SELECT u.id, u.username, u.role, u.avatar_id AS avatarId, u.created_at AS createdAt,
           (SELECT COUNT(*) FROM devices WHERE user_id = u.id) AS deviceCount,
           (SELECT COUNT(*) FROM group_members WHERE user_id = u.id) AS groupCount,
           (SELECT COUNT(*) FROM messages WHERE sender_id = u.id) +
@@ -974,7 +1127,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     const actor = requireAdmin(req);
     const { role } = parseBody(updateAdminUserRoleRequestSchema, req.body);
     const target = db
-      .prepare('SELECT id, username, role, created_at FROM users WHERE id = ?')
+      .prepare('SELECT id, username, display_name, bio, role, avatar_id, created_at FROM users WHERE id = ?')
       .get(req.params.id) as UserRow | undefined;
     if (!target) throw new AppError(404, API_ERROR_CODES.NOT_FOUND, '成员不存在');
     if (target.id === actor.id) {
@@ -990,9 +1143,16 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       }
     }
     db.prepare('UPDATE users SET role = ? WHERE id = ?').run(role, target.id);
+    hub.broadcastAll(WS_EVENTS.USER_UPDATED, {
+      userId: target.id,
+      displayName: target.display_name ?? null,
+      bio: target.bio ?? null,
+      avatarId: target.avatar_id ?? null,
+      role,
+    });
     const updatedUser = db
       .prepare(
-        `SELECT u.id, u.username, u.role, u.created_at AS createdAt,
+        `SELECT u.id, u.username, u.role, u.avatar_id AS avatarId, u.created_at AS createdAt,
           (SELECT COUNT(*) FROM devices WHERE user_id = u.id) AS deviceCount,
           (SELECT COUNT(*) FROM group_members WHERE user_id = u.id) AS groupCount,
           (SELECT COUNT(*) FROM messages WHERE sender_id = u.id) +
@@ -1006,8 +1166,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   app.delete<{ Params: { id: string } }>('/api/admin/users/:id', async (req, reply) => {
     const actor = requireAdmin(req);
     const target = db
-      .prepare('SELECT id, username, role FROM users WHERE id = ?')
-      .get(req.params.id) as Pick<UserRow, 'id' | 'username' | 'role'> | undefined;
+      .prepare('SELECT id, username, role, avatar_id FROM users WHERE id = ?')
+      .get(req.params.id) as Pick<UserRow, 'id' | 'username' | 'role' | 'avatar_id'> | undefined;
     if (!target) throw new AppError(404, API_ERROR_CODES.NOT_FOUND, '成员不存在');
     if (target.id === actor.id) {
       throw new AppError(400, API_ERROR_CODES.VALIDATION_ERROR, '不能删除当前登录的管理员账号');
@@ -1023,18 +1183,26 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     }
     const nowIso = toIso(nowMs());
     const blobsToDelete: string[] = [];
+    const avatarsToDelete: string[] = target.avatar_id ? [target.avatar_id] : [];
     const updatedGroups: Array<{
       groupId: string;
       id: string;
       name: string;
+      description: string | null;
       ownerId: string;
+      avatarId: string | null;
       memberIds: string[];
     }> = [];
     db.transaction(() => {
       // 处理该用户创建的群聊：有其他成员则移交群主，否则随账号删除并清理附件
       const ownedGroups = db
-        .prepare('SELECT id, name FROM groups WHERE owner_id = ?')
-        .all(target.id) as Array<{ id: string; name: string }>;
+        .prepare('SELECT id, name, description, avatar_id FROM groups WHERE owner_id = ?')
+        .all(target.id) as Array<{
+        id: string;
+        name: string;
+        description: string | null;
+        avatar_id: string | null;
+      }>;
       for (const g of ownedGroups) {
         const others = db
           .prepare(
@@ -1050,6 +1218,9 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
             .pluck()
             .all(g.id) as string[];
           blobsToDelete.push(...gFiles);
+          if (g.avatar_id) avatarsToDelete.push(g.avatar_id);
+          db.prepare('DELETE FROM pinned_messages WHERE room_key = ?').run('group:' + g.id);
+          db.prepare('DELETE FROM room_preferences WHERE room_key = ?').run('group:' + g.id);
           db.prepare('DELETE FROM groups WHERE id = ?').run(g.id);
         } else {
           const nextOwner = others[0]!;
@@ -1066,7 +1237,9 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
             groupId: g.id,
             id: g.id,
             name: g.name,
+            description: g.description ?? null,
             ownerId: nextOwner,
+            avatarId: g.avatar_id ?? null,
             memberIds: others,
           });
         }
@@ -1080,6 +1253,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       db.prepare('DELETE FROM users WHERE id = ?').run(target.id);
     })();
     for (const blobId of new Set(blobsToDelete)) unlinkBlob(blobId);
+    for (const avatarId of new Set(avatarsToDelete)) unlinkAvatar(avatarId);
     for (const g of updatedGroups) {
       for (const uid of g.memberIds) hub.sendToUser(uid, WS_EVENTS.GROUP_UPDATED, g);
     }
@@ -1091,6 +1265,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       .prepare(
         `SELECT g.id, g.name, g.owner_id AS ownerId,
           COALESCE(u.username, '—') AS ownerName,
+          g.avatar_id AS avatarId,
           g.created_at AS createdAt,
           g.updated_at AS updatedAt,
           g.auto_clear_days AS autoClearDays,
@@ -1114,6 +1289,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       .prepare(
         `SELECT g.id, g.name, g.owner_id AS ownerId,
           COALESCE(u.username, '—') AS ownerName,
+          g.avatar_id AS avatarId,
           g.created_at AS createdAt,
           g.updated_at AS updatedAt,
           g.auto_clear_days AS autoClearDays,
@@ -1144,8 +1320,16 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     requireAdmin(req);
     const { autoClearDays, applyToExisting } = parseBody(updateAdminGroupRequestSchema, req.body);
     const existing = db
-      .prepare('SELECT id, name, owner_id FROM groups WHERE id = ?')
-      .get(req.params.id) as { id: string; name: string; owner_id: string } | undefined;
+      .prepare('SELECT id, name, description, owner_id, avatar_id FROM groups WHERE id = ?')
+      .get(req.params.id) as
+      | {
+          id: string;
+          name: string;
+          description: string | null;
+          owner_id: string;
+          avatar_id: string | null;
+        }
+      | undefined;
     if (!existing) throw new AppError(404, API_ERROR_CODES.NOT_FOUND, '群聊不存在');
     const time = toIso(nowMs());
     db.transaction(() => {
@@ -1181,7 +1365,9 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         groupId: existing.id,
         id: existing.id,
         name: existing.name,
+        description: existing.description ?? null,
         ownerId: existing.owner_id,
+        avatarId: existing.avatar_id ?? null,
         memberIds,
       });
     }
@@ -1190,9 +1376,9 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
 
   app.delete<{ Params: { id: string } }>('/api/admin/groups/:id', async (req, reply) => {
     requireAdmin(req);
-    const existing = db.prepare('SELECT id FROM groups WHERE id = ?').get(req.params.id) as
-      | { id: string }
-      | undefined;
+    const existing = db
+      .prepare('SELECT id, avatar_id FROM groups WHERE id = ?')
+      .get(req.params.id) as { id: string; avatar_id: string | null } | undefined;
     if (!existing) throw new AppError(404, API_ERROR_CODES.NOT_FOUND, '群聊不存在');
     const memberIds = db
       .prepare('SELECT user_id FROM group_members WHERE group_id = ?')
@@ -1205,13 +1391,228 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         )
         .pluck()
         .all(existing.id) as string[];
+      db.prepare('DELETE FROM pinned_messages WHERE room_key = ?').run('group:' + existing.id);
+      db.prepare('DELETE FROM room_preferences WHERE room_key = ?').run('group:' + existing.id);
       db.prepare('DELETE FROM groups WHERE id = ?').run(existing.id);
       return removedFiles;
     })();
     for (const f of files) unlinkBlob(f);
+    unlinkAvatar(existing.avatar_id ?? null);
     for (const uid of memberIds) {
       hub.sendToUser(uid, WS_EVENTS.GROUP_DELETED, { groupId: existing.id, id: existing.id });
     }
+    return reply.code(204).send();
+  });
+
+  // ---------- 头像管理 ----------
+  app.get<{ Params: { id: string } }>('/api/avatars/:id', async (req, reply) => {
+    requireUser(req);
+    const id = req.params.id;
+    const match = /^[a-f0-9-]{36}\.(png|jpg|webp)$/.exec(id);
+    if (!match) throw new AppError(404, API_ERROR_CODES.NOT_FOUND, '头像不存在');
+    const file = path.join(avatarsDir, id);
+    if (!fs.existsSync(file)) throw new AppError(404, API_ERROR_CODES.NOT_FOUND, '头像不存在');
+    const mime =
+      match[1] === 'png' ? 'image/png' : match[1] === 'webp' ? 'image/webp' : 'image/jpeg';
+    reply.header('Content-Type', mime);
+    reply.header('Cache-Control', 'private, max-age=31536000, immutable');
+    return reply.send(fs.createReadStream(file));
+  });
+
+  app.put('/api/users/me/avatar', async (req) => {
+    const user = requireUser(req);
+    const avatarId = saveAvatar(req);
+    db.prepare('UPDATE users SET avatar_id = ? WHERE id = ?').run(avatarId, user.id);
+    unlinkAvatar(user.avatar_id ?? null);
+    hub.broadcastAll(WS_EVENTS.USER_UPDATED, {
+      userId: user.id,
+      displayName: user.display_name,
+      bio: user.bio,
+      avatarId,
+      role: user.role,
+    });
+    return { user: publicUser({ ...user, avatar_id: avatarId }) };
+  });
+
+  app.delete('/api/users/me/avatar', async (req) => {
+    const user = requireUser(req);
+    db.prepare('UPDATE users SET avatar_id = NULL WHERE id = ?').run(user.id);
+    unlinkAvatar(user.avatar_id ?? null);
+    hub.broadcastAll(WS_EVENTS.USER_UPDATED, {
+      userId: user.id,
+      displayName: user.display_name,
+      bio: user.bio,
+      avatarId: null,
+      role: user.role,
+    });
+    return { user: publicUser({ ...user, avatar_id: null }) };
+  });
+
+  app.patch('/api/users/me/profile', async (req) => {
+    const user = requireUser(req);
+    const body = parseBody(updateProfileRequestSchema, req.body);
+    const nextDisplayName =
+      body.displayName === undefined
+        ? user.display_name
+        : body.displayName && body.displayName.trim()
+          ? body.displayName.trim()
+          : null;
+    const nextBio =
+      body.bio === undefined
+        ? user.bio
+        : body.bio && body.bio.trim()
+          ? body.bio.trim()
+          : null;
+    db.prepare('UPDATE users SET display_name = ?, bio = ? WHERE id = ?').run(
+      nextDisplayName,
+      nextBio,
+      user.id,
+    );
+    hub.broadcastAll(WS_EVENTS.USER_UPDATED, {
+      userId: user.id,
+      displayName: nextDisplayName,
+      bio: nextBio,
+      avatarId: user.avatar_id,
+      role: user.role,
+    });
+    return {
+      user: publicUser({ ...user, display_name: nextDisplayName, bio: nextBio }),
+    };
+  });
+
+  app.get('/api/presence', async (req) => {
+    requireUser(req);
+    return { onlineUserIds: hub.onlineUserIds() };
+  });
+
+  // ---------- 会话偏好（置顶 / 免打扰 / 手动未读）与自定义文件夹 ----------
+  app.put<{ Params: { roomKey: string } }>('/api/rooms/:roomKey/preference', async (req) => {
+    const user = requireUser(req);
+    const rk = decodeURIComponent(req.params.roomKey);
+    if (!rk || rk.length > 128) {
+      throw new AppError(400, API_ERROR_CODES.VALIDATION_ERROR, '会话标识无效');
+    }
+    const body = parseBody(updateRoomPreferenceRequestSchema, req.body);
+    const existing = db
+      .prepare('SELECT pinned_at, muted, manual_unread FROM room_preferences WHERE user_id = ? AND room_key = ?')
+      .get(user.id, rk) as
+      | { pinned_at: string | null; muted: number; manual_unread: number }
+      | undefined;
+    const pinnedAt =
+      body.pinned === undefined
+        ? (existing?.pinned_at ?? null)
+        : body.pinned
+          ? (existing?.pinned_at ?? toIso(nowMs()))
+          : null;
+    const muted = body.muted === undefined ? (existing?.muted ?? 0) : body.muted ? 1 : 0;
+    const manualUnread =
+      body.manualUnread === undefined
+        ? (existing?.manual_unread ?? 0)
+        : body.manualUnread
+          ? 1
+          : 0;
+    db.prepare(
+      `INSERT INTO room_preferences(user_id, room_key, pinned_at, muted, manual_unread)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(user_id, room_key) DO UPDATE SET
+         pinned_at = excluded.pinned_at,
+         muted = excluded.muted,
+         manual_unread = excluded.manual_unread`,
+    ).run(user.id, rk, pinnedAt, muted, manualUnread);
+    return {
+      preference: {
+        roomKey: rk,
+        pinnedAt,
+        muted: muted === 1,
+        manualUnread: manualUnread === 1,
+      },
+    };
+  });
+
+  const mapFolder = (row: {
+    id: string;
+    name: string;
+    room_keys: string;
+    sort_order: number;
+    created_at: string;
+  }): ChatFolder => {
+    let roomKeys: string[] = [];
+    try {
+      const parsed = JSON.parse(row.room_keys);
+      if (Array.isArray(parsed)) roomKeys = parsed.filter((x): x is string => typeof x === 'string');
+    } catch {
+      roomKeys = [];
+    }
+    return {
+      id: row.id,
+      name: row.name,
+      roomKeys,
+      sortOrder: row.sort_order,
+      createdAt: row.created_at,
+    };
+  };
+
+  app.get('/api/folders', async (req) => {
+    const user = requireUser(req);
+    const rows = db
+      .prepare('SELECT id, name, room_keys, sort_order, created_at FROM chat_folders WHERE user_id = ? ORDER BY sort_order ASC, created_at ASC')
+      .all(user.id) as Array<{
+      id: string;
+      name: string;
+      room_keys: string;
+      sort_order: number;
+      created_at: string;
+    }>;
+    return { folders: rows.map(mapFolder) };
+  });
+
+  app.post('/api/folders', async (req, reply) => {
+    const user = requireUser(req);
+    const body = parseBody(saveChatFolderRequestSchema, req.body);
+    const count = Number(
+      db.prepare('SELECT COUNT(*) FROM chat_folders WHERE user_id = ?').pluck().get(user.id) ?? 0,
+    );
+    if (count >= 20) {
+      throw new AppError(400, API_ERROR_CODES.VALIDATION_ERROR, '自定义文件夹最多创建 20 个');
+    }
+    const id = crypto.randomUUID();
+    const createdAt = toIso(nowMs());
+    const uniqueKeys = [...new Set(body.roomKeys)];
+    db.prepare(
+      'INSERT INTO chat_folders(id, user_id, name, room_keys, sort_order, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+    ).run(id, user.id, body.name, JSON.stringify(uniqueKeys), count, createdAt);
+    reply.code(201);
+    return {
+      folder: { id, name: body.name, roomKeys: uniqueKeys, sortOrder: count, createdAt },
+    };
+  });
+
+  app.put<{ Params: { id: string } }>('/api/folders/:id', async (req) => {
+    const user = requireUser(req);
+    const body = parseBody(saveChatFolderRequestSchema, req.body);
+    const uniqueKeys = [...new Set(body.roomKeys)];
+    const res = db
+      .prepare('UPDATE chat_folders SET name = ?, room_keys = ? WHERE id = ? AND user_id = ?')
+      .run(body.name, JSON.stringify(uniqueKeys), req.params.id, user.id);
+    if (!res.changes) throw new AppError(404, API_ERROR_CODES.NOT_FOUND, '文件夹不存在');
+    const row = db
+      .prepare('SELECT id, name, room_keys, sort_order, created_at FROM chat_folders WHERE id = ?')
+      .get(req.params.id) as {
+      id: string;
+      name: string;
+      room_keys: string;
+      sort_order: number;
+      created_at: string;
+    };
+    return { folder: mapFolder(row) };
+  });
+
+  app.delete<{ Params: { id: string } }>('/api/folders/:id', async (req, reply) => {
+    const user = requireUser(req);
+    const res = db
+      .prepare('DELETE FROM chat_folders WHERE id = ? AND user_id = ?')
+      .run(req.params.id, user.id);
+    if (!res.changes) throw new AppError(404, API_ERROR_CODES.NOT_FOUND, '文件夹不存在');
     return reply.code(204).send();
   });
 
@@ -1227,11 +1628,16 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   app.get('/api/users', async (req) => {
     requireUser(req);
     const users = db
-      .prepare('SELECT id, username, role FROM users ORDER BY created_at ASC')
+      .prepare(
+        'SELECT id, username, display_name AS displayName, bio, role, avatar_id AS avatarId FROM users ORDER BY created_at ASC',
+      )
       .all() as Array<{
       id: string;
       username: string;
+      displayName: string | null;
+      bio: string | null;
       role: 'admin' | 'user';
+      avatarId: string | null;
     }>;
     const devStmt = db.prepare('SELECT * FROM devices WHERE user_id = ? ORDER BY created_at ASC');
     return {
@@ -1498,11 +1904,33 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       if (body.senderDeviceId !== senderDeviceId) {
         throw new AppError(403, API_ERROR_CODES.DEVICE_MISMATCH, '发送设备与请求设备不一致');
       }
-      if (body.toUserId === user.id) {
-        throw new AppError(400, API_ERROR_CODES.VALIDATION_ERROR, '不能向自己发送消息');
-      }
-      const peer = db.prepare('SELECT id FROM users WHERE id = ?').get(body.toUserId);
+      const isSelf = body.toUserId === user.id;
+      const peer = db
+        .prepare('SELECT id, role FROM users WHERE id = ?')
+        .get(body.toUserId) as { id: string; role: 'admin' | 'user' } | undefined;
       if (!peer) throw new AppError(400, API_ERROR_CODES.VALIDATION_ERROR, '收件用户不存在');
+      if (!isSelf && user.role !== 'admin') {
+        const perms = currentPermissions();
+        if (peer.role === 'admin' && !perms.allowMemberAdminChat) {
+          throw new AppError(403, API_ERROR_CODES.FORBIDDEN, '管理员已关闭普通成员私聊管理员权限');
+        }
+        if (peer.role !== 'admin' && !perms.allowMemberPrivateChat) {
+          throw new AppError(403, API_ERROR_CODES.FORBIDDEN, '管理员已关闭普通成员互相私聊权限');
+        }
+      }
+      if (!isSelf && body.envelopes.length === 0) {
+        throw new AppError(400, API_ERROR_CODES.VALIDATION_ERROR, '至少需要一个收件设备信封');
+      }
+      const replyToId = body.replyToId ?? null;
+      if (replyToId) {
+        const target = db
+          .prepare(
+            `SELECT 1 FROM messages WHERE id = ?
+             AND ((sender_id = ? AND recipient_id = ?) OR (sender_id = ? AND recipient_id = ?))`,
+          )
+          .get(replyToId, user.id, body.toUserId, body.toUserId, user.id);
+        if (!target) throw new AppError(400, API_ERROR_CODES.VALIDATION_ERROR, '被引用的消息不存在');
+      }
 
       const burn = parseBody(burnPolicySchema, body.burn);
       const retention = parseBody(retentionPolicySchema, body.retention);
@@ -1512,6 +1940,9 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         throw new AppError(400, API_ERROR_CODES.VALIDATION_ERROR, '收件设备不能重复');
       }
       for (const did of deviceIds) {
+        if (isSelf && did === senderDeviceId) {
+          throw new AppError(400, API_ERROR_CODES.VALIDATION_ERROR, '不能为当前发送设备重复封装信封');
+        }
         const own = db
           .prepare('SELECT 1 FROM devices WHERE id = ? AND user_id = ?')
           .get(did, body.toUserId);
@@ -1550,9 +1981,9 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       const createdAt = toIso(createdMs);
       const insMsg = db.prepare(
         `INSERT INTO messages(
-          id, sender_id, sender_device_id, recipient_id, created_at, expires_at,
+          id, sender_id, sender_device_id, recipient_id, reply_to_id, created_at, expires_at,
           retention_mode, retention_seconds, retention_at, burn_mode, burn_seconds, status
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active')`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active')`,
       );
       const insEnv = db.prepare(
         'INSERT INTO message_envelopes(message_id, recipient_device_id, olm_type, ciphertext) VALUES (?, ?, ?, ?)',
@@ -1566,6 +1997,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
           user.id,
           senderDeviceId,
           body.toUserId,
+          replyToId,
           createdAt,
           expiresAt,
           retention.mode,
@@ -1585,7 +2017,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       tx();
 
       const row = db.prepare('SELECT * FROM messages WHERE id = ?').get(id) as MessageRow;
-      const meta = messageMeta(row, attIds.length > 0);
+      const meta = messageMeta(row, user.id, attIds.length > 0);
       const notifyData = {
         ...meta,
         recipientDeviceIds: deviceIds,
@@ -1610,14 +2042,74 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       const peerId = m.sender_id === user.id ? m.recipient_id : m.sender_id;
       if (!byPeer.has(peerId)) byPeer.set(peerId, m.created_at);
     }
-    const conversations: Array<{ peer: { id: string; username: string }; lastMessageAt: string }> =
-      [];
+    const unreadStmt = db.prepare(
+      `SELECT COUNT(*) FROM messages m
+       WHERE m.sender_id = ? AND m.recipient_id = ? AND m.sender_id != m.recipient_id
+         AND m.status IN ('active', 'viewed') AND m.burn_mode = 'off'
+         AND NOT EXISTS (SELECT 1 FROM message_reads r WHERE r.message_id = m.id AND r.user_id = ?)`,
+    );
+    const prefStmt = db.prepare(
+      'SELECT pinned_at, muted, manual_unread FROM room_preferences WHERE user_id = ? AND room_key = ?',
+    );
+    const conversations: Array<{
+      peer: {
+        id: string;
+        username: string;
+        displayName: string | null;
+        bio: string | null;
+        role: 'admin' | 'user';
+        avatarId: string | null;
+      };
+      lastMessageAt: string;
+      unreadCount: number;
+      pinnedAt: string | null;
+      muted: boolean;
+      manualUnread: boolean;
+    }> = [];
     for (const [peerId, lastMessageAt] of byPeer) {
-      const u = db.prepare('SELECT id, username FROM users WHERE id = ?').get(peerId) as
-        { id: string; username: string } | undefined;
-      if (u) conversations.push({ peer: { id: u.id, username: u.username }, lastMessageAt });
+      const u = db
+        .prepare(
+          'SELECT id, username, display_name AS displayName, bio, role, avatar_id AS avatarId FROM users WHERE id = ?',
+        )
+        .get(peerId) as
+        | {
+            id: string;
+            username: string;
+            displayName: string | null;
+            bio: string | null;
+            role: 'admin' | 'user';
+            avatarId: string | null;
+          }
+        | undefined;
+      if (!u) continue;
+      const unreadCount = Number(unreadStmt.pluck().get(peerId, user.id, user.id) ?? 0);
+      const pref = prefStmt.get(user.id, peerId) as
+        | { pinned_at: string | null; muted: number; manual_unread: number }
+        | undefined;
+      conversations.push({
+        peer: {
+          id: u.id,
+          username: u.username,
+          displayName: u.displayName ?? null,
+          bio: u.bio ?? null,
+          role: u.role,
+          avatarId: u.avatarId ?? null,
+        },
+        lastMessageAt,
+        unreadCount,
+        pinnedAt: pref?.pinned_at ?? null,
+        muted: pref?.muted === 1,
+        manualUnread: pref?.manual_unread === 1,
+      });
     }
-    conversations.sort((a, b) => (a.lastMessageAt < b.lastMessageAt ? 1 : -1));
+    conversations.sort((a, b) => {
+      if (a.pinnedAt && !b.pinnedAt) return -1;
+      if (!a.pinnedAt && b.pinnedAt) return 1;
+      if (a.pinnedAt && b.pinnedAt && a.pinnedAt !== b.pinnedAt) {
+        return a.pinnedAt < b.pinnedAt ? 1 : -1;
+      }
+      return a.lastMessageAt < b.lastMessageAt ? 1 : -1;
+    });
     return { conversations };
   });
 
@@ -1645,7 +2137,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       return {
         messages: rows.map((row) => {
           const direction: 'in' | 'out' = row.sender_id === user.id ? 'out' : 'in';
-          const meta = messageMeta(row);
+          const meta = messageMeta(row, user.id);
           let envelope: { olmType: 0 | 1; ciphertext: string } | null = null;
           if (
             direction === 'in' &&
@@ -1701,6 +2193,9 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
             updatedItems.push({ id: row.id, messageId: row.id, readCount: 1 + others });
           }
         }
+        db.prepare(
+          'UPDATE room_preferences SET manual_unread = 0 WHERE user_id = ? AND room_key = ?',
+        ).run(user.id, req.params.peerId);
       })();
       if (updatedItems.length > 0) {
         const payload = {
@@ -1828,6 +2323,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       const tx = db.transaction(() => {
         deleteAttachmentsForMessage(row.id);
         db.prepare('DELETE FROM message_envelopes WHERE message_id = ?').run(row.id);
+        db.prepare('DELETE FROM pinned_messages WHERE message_id = ?').run(row.id);
         db.prepare("UPDATE messages SET status = 'destroyed', destroyed_at = ? WHERE id = ?").run(
           destroyedAt,
           row.id,
@@ -1862,6 +2358,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       const tx = db.transaction(() => {
         deleteAttachmentsForMessage(row.id);
         db.prepare('DELETE FROM message_envelopes WHERE message_id = ?').run(row.id);
+        db.prepare('DELETE FROM pinned_messages WHERE message_id = ?').run(row.id);
         db.prepare("UPDATE messages SET status = 'recalled', recalled_at = ? WHERE id = ?").run(
           recalledAt,
           row.id,
@@ -1874,6 +2371,222 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       reply.code(204).send();
     },
   );
+
+  app.patch<{ Params: { id: string } }>(
+    '/api/messages/:id',
+    {
+      config: { rateLimit: { max: config.rateLimitGeneral, timeWindow: config.rateLimitWindowMs } },
+    },
+    async (req) => {
+      const user = requireUser(req);
+      const senderDeviceId = requireDevice(user, req);
+      sweepExpired();
+      const body = parseBody(editMessageRequestSchema, req.body);
+      if (body.senderDeviceId !== senderDeviceId) {
+        throw new AppError(403, API_ERROR_CODES.DEVICE_MISMATCH, '发送设备与请求设备不一致');
+      }
+      const row = db.prepare('SELECT * FROM messages WHERE id = ?').get(req.params.id) as
+        | MessageRow
+        | undefined;
+      if (!row || row.sender_id !== user.id) {
+        throw new AppError(404, API_ERROR_CODES.NOT_FOUND, '消息不存在');
+      }
+      if (row.burn_mode !== 'off') {
+        throw new AppError(400, API_ERROR_CODES.VALIDATION_ERROR, '阅后即焚消息不支持编辑');
+      }
+      if (row.status !== 'active') {
+        throw new AppError(409, API_ERROR_CODES.MESSAGE_GONE, '消息已销毁或撤回');
+      }
+      const isSelfEdit = row.sender_id === row.recipient_id;
+      if (!isSelfEdit && body.envelopes.length === 0) {
+        throw new AppError(400, API_ERROR_CODES.VALIDATION_ERROR, '至少需要一个收件设备信封');
+      }
+      const deviceIds = body.envelopes.map((e) => e.recipientDeviceId);
+      if (new Set(deviceIds).size !== deviceIds.length) {
+        throw new AppError(400, API_ERROR_CODES.VALIDATION_ERROR, '收件设备不能重复');
+      }
+      for (const did of deviceIds) {
+        if (isSelfEdit && did === senderDeviceId) {
+          throw new AppError(400, API_ERROR_CODES.VALIDATION_ERROR, '不能为当前发送设备重复封装信封');
+        }
+        const own = db
+          .prepare('SELECT 1 FROM devices WHERE id = ? AND user_id = ?')
+          .get(did, row.recipient_id);
+        if (!own) {
+          throw new AppError(400, API_ERROR_CODES.VALIDATION_ERROR, '存在不属于收件人的设备');
+        }
+      }
+      const editedAt = toIso(nowMs());
+      const nextCount = row.edit_count + 1;
+      const editId = crypto.randomUUID();
+      db.transaction(() => {
+        const oldEnvelopes = db
+          .prepare(
+            'SELECT recipient_device_id, olm_type, ciphertext FROM message_envelopes WHERE message_id = ?',
+          )
+          .all(row.id) as Array<{
+          recipient_device_id: string;
+          olm_type: 0 | 1;
+          ciphertext: string;
+        }>;
+        db.prepare(
+          'INSERT INTO message_edits(id, message_id, version, edited_at) VALUES (?, ?, ?, ?)',
+        ).run(editId, row.id, nextCount, editedAt);
+        const insEditEnv = db.prepare(
+          'INSERT INTO message_edit_envelopes(edit_id, recipient_device_id, olm_type, ciphertext) VALUES (?, ?, ?, ?)',
+        );
+        for (const e of oldEnvelopes) {
+          insEditEnv.run(editId, e.recipient_device_id, e.olm_type, e.ciphertext);
+        }
+        db.prepare('DELETE FROM message_envelopes WHERE message_id = ?').run(row.id);
+        const insEnv = db.prepare(
+          'INSERT INTO message_envelopes(message_id, recipient_device_id, olm_type, ciphertext) VALUES (?, ?, ?, ?)',
+        );
+        for (const e of body.envelopes) {
+          insEnv.run(row.id, e.recipientDeviceId, e.olmType, e.ciphertext);
+        }
+        db.prepare('UPDATE messages SET edited_at = ?, edit_count = ? WHERE id = ?').run(
+          editedAt,
+          nextCount,
+          row.id,
+        );
+      })();
+      const updatedRow = db.prepare('SELECT * FROM messages WHERE id = ?').get(row.id) as MessageRow;
+      const eventPayload = {
+        id: row.id,
+        messageId: row.id,
+        senderId: row.sender_id,
+        recipientId: row.recipient_id,
+        editedAt,
+        editCount: nextCount,
+      };
+      hub.sendToUser(row.sender_id, WS_EVENTS.MESSAGE_EDITED, eventPayload);
+      hub.sendToUser(row.recipient_id, WS_EVENTS.MESSAGE_EDITED, eventPayload);
+      return { message: messageMeta(updatedRow, user.id) };
+    },
+  );
+
+  app.get<{ Params: { id: string } }>('/api/messages/:id/edits', async (req) => {
+    const admin = requireAdmin(req);
+    const deviceId = requireDevice(admin, req);
+    const row = db.prepare('SELECT * FROM messages WHERE id = ?').get(req.params.id) as
+      | MessageRow
+      | undefined;
+    if (!row || (row.sender_id !== admin.id && row.recipient_id !== admin.id)) {
+      throw new AppError(404, API_ERROR_CODES.NOT_FOUND, '消息不存在');
+    }
+    const edits = db
+      .prepare('SELECT id, version, edited_at FROM message_edits WHERE message_id = ? ORDER BY version ASC')
+      .all(row.id) as Array<{ id: string; version: number; edited_at: string }>;
+    const envStmt = db.prepare(
+      'SELECT olm_type, ciphertext FROM message_edit_envelopes WHERE edit_id = ? AND recipient_device_id = ?',
+    );
+    const items: PrivateMessageEditItem[] = edits.map((e) => {
+      const env = envStmt.get(e.id, deviceId) as { olm_type: 0 | 1; ciphertext: string } | undefined;
+      return {
+        id: e.id,
+        version: e.version,
+        editedAt: e.edited_at,
+        envelope: env ? { olmType: env.olm_type, ciphertext: env.ciphertext } : null,
+      };
+    });
+    return { edits: items };
+  });
+
+  app.post<{ Params: { id: string } }>('/api/messages/:id/reactions', async (req) => {
+    const user = requireUser(req);
+    sweepExpired();
+    const { emoji } = parseBody(toggleReactionRequestSchema, req.body);
+    const row = db.prepare('SELECT * FROM messages WHERE id = ?').get(req.params.id) as
+      | MessageRow
+      | undefined;
+    if (!row || (row.sender_id !== user.id && row.recipient_id !== user.id)) {
+      throw new AppError(404, API_ERROR_CODES.NOT_FOUND, '消息不存在');
+    }
+    if (row.status === 'recalled' || row.status === 'destroyed') {
+      throw new AppError(409, API_ERROR_CODES.MESSAGE_GONE, '消息已销毁或撤回');
+    }
+    const exists = db
+      .prepare('SELECT 1 FROM message_reactions WHERE message_id = ? AND user_id = ? AND emoji = ?')
+      .get(row.id, user.id, emoji);
+    let active = false;
+    if (exists) {
+      db.prepare(
+        'DELETE FROM message_reactions WHERE message_id = ? AND user_id = ? AND emoji = ?',
+      ).run(row.id, user.id, emoji);
+    } else {
+      db.prepare(
+        'INSERT INTO message_reactions(message_id, user_id, emoji, created_at) VALUES (?, ?, ?, ?)',
+      ).run(row.id, user.id, emoji, toIso(nowMs()));
+      active = true;
+    }
+    const peerId = row.sender_id === user.id ? row.recipient_id : row.sender_id;
+    const payload = {
+      id: row.id,
+      messageId: row.id,
+      peerId,
+      userId: user.id,
+      emoji,
+      active,
+    };
+    hub.sendToUser(row.sender_id, WS_EVENTS.MESSAGE_REACTION, payload);
+    hub.sendToUser(row.recipient_id, WS_EVENTS.MESSAGE_REACTION, payload);
+    return { reactions: readPrivateReactions(row.id, user.id), active };
+  });
+
+  // ---------- 私聊 / 收藏夹置顶消息 ----------
+  const dmPinRoomKey = (a: string, b: string) =>
+    a === b ? 'saved:' + a : 'dm:' + [a, b].sort().join(':');
+  const listDmPins = (a: string, b: string): PinnedMessageInfo[] =>
+    db
+      .prepare(
+        `SELECT message_id AS messageId, pinned_by AS pinnedBy, pinned_at AS pinnedAt
+         FROM pinned_messages WHERE room_key = ? ORDER BY pinned_at DESC`,
+      )
+      .all(dmPinRoomKey(a, b)) as PinnedMessageInfo[];
+
+  app.get<{ Params: { peerId: string } }>('/api/conversations/:peerId/pins', async (req) => {
+    const user = requireUser(req);
+    return { pins: listDmPins(user.id, req.params.peerId) };
+  });
+
+  app.post<{ Params: { id: string } }>('/api/messages/:id/pin', async (req) => {
+    const user = requireUser(req);
+    const row = db.prepare('SELECT * FROM messages WHERE id = ?').get(req.params.id) as
+      | MessageRow
+      | undefined;
+    if (!row || (row.sender_id !== user.id && row.recipient_id !== user.id)) {
+      throw new AppError(404, API_ERROR_CODES.NOT_FOUND, '消息不存在');
+    }
+    if (row.status === 'recalled' || row.status === 'destroyed') {
+      throw new AppError(409, API_ERROR_CODES.MESSAGE_GONE, '消息已销毁或撤回');
+    }
+    const rk = dmPinRoomKey(row.sender_id, row.recipient_id);
+    const pinnedAt = toIso(nowMs());
+    db.prepare(
+      'INSERT OR REPLACE INTO pinned_messages(room_key, message_id, pinned_by, pinned_at) VALUES (?, ?, ?, ?)',
+    ).run(rk, row.id, user.id, pinnedAt);
+    const ev = { roomKey: rk, messageId: row.id, pinned: true, pinnedBy: user.id, pinnedAt };
+    hub.sendToUser(row.sender_id, WS_EVENTS.PIN_UPDATED, ev);
+    if (row.recipient_id !== row.sender_id) hub.sendToUser(row.recipient_id, WS_EVENTS.PIN_UPDATED, ev);
+    return { pins: listDmPins(row.sender_id, row.recipient_id) };
+  });
+
+  app.delete<{ Params: { id: string } }>('/api/messages/:id/pin', async (req) => {
+    const user = requireUser(req);
+    const row = db.prepare('SELECT * FROM messages WHERE id = ?').get(req.params.id) as
+      | MessageRow
+      | undefined;
+    if (!row || (row.sender_id !== user.id && row.recipient_id !== user.id)) {
+      throw new AppError(404, API_ERROR_CODES.NOT_FOUND, '消息不存在');
+    }
+    const rk = dmPinRoomKey(row.sender_id, row.recipient_id);
+    db.prepare('DELETE FROM pinned_messages WHERE room_key = ? AND message_id = ?').run(rk, row.id);
+    const ev = { roomKey: rk, messageId: row.id, pinned: false, pinnedBy: user.id, pinnedAt: null };
+    hub.sendToUser(row.sender_id, WS_EVENTS.PIN_UPDATED, ev);
+    if (row.recipient_id !== row.sender_id) hub.sendToUser(row.recipient_id, WS_EVENTS.PIN_UPDATED, ev);
+    return { pins: listDmPins(row.sender_id, row.recipient_id) };
+  });
 
   // ---------- 静态资源（最后注册，避免吞掉 /api 与 /ws） ----------
   if (config.webDir && fs.existsSync(config.webDir)) {

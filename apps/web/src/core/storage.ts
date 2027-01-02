@@ -14,6 +14,7 @@ export interface CachedMessage {
   peerId: string;
   meta: MessageMeta;
   payload: Payload;
+  edits?: Array<{ version: number; editedAt: string; payload: Payload }>;
 }
 export interface GroupUpdate {
   inbound?: Inbound;

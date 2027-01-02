@@ -18,9 +18,15 @@ const segment = (v: string) => encodeURIComponent(key.parse(v));
 const summary = z.object({
   id: key,
   name: z.string().min(1).max(64),
+  description: z.string().nullable(),
+  avatarId: z.string().nullable(),
   autoClearDays: groupAutoClearDaysSchema,
   memberCount: z.number().int(),
   lastMessageAt: z.string().datetime({ offset: true }).nullable(),
+  unreadCount: z.number().int().nonnegative(),
+  pinnedAt: z.string().datetime({ offset: true }).nullable(),
+  muted: z.boolean(),
+  manualUnread: z.boolean(),
 });
 async function request(path: string, method = 'GET', body?: unknown) {
   const headers = new Headers({ [CLIENT_HEADER]: CLIENT_HEADER_VALUE });

@@ -3,17 +3,24 @@ import { ApiError } from '@/core/api';
 
 export function route(hash: string, search: string) {
   const [path, query] = hash.split('?');
-  const invite =
-    new URLSearchParams(query).get('invite') ?? new URLSearchParams(search).get('invite') ?? '';
+  const hashParams = new URLSearchParams(query);
+  const searchParams = new URLSearchParams(search);
+  const invite = hashParams.get('invite') ?? searchParams.get('invite') ?? '';
+  const room = hashParams.get('room') ?? '';
+  const msg = hashParams.get('msg') ?? '';
   const page =
-    path === '#/settings'
-      ? 'settings'
-      : path === '#/setup'
-        ? 'setup'
-        : path === '#/register' || (!path && invite)
-          ? 'register'
-          : 'login';
-  return { page, invite } as const;
+    path === '#/profile' || path === '#/settings'
+      ? 'profile'
+      : path === '#/admin'
+        ? 'admin'
+        : path === '#/chat'
+          ? 'chat'
+          : path === '#/setup'
+            ? 'setup'
+            : path === '#/register' || (!path && invite)
+              ? 'register'
+              : 'login';
+  return { page, invite, room, msg } as const;
 }
 export function authPage(page: ReturnType<typeof route>['page'], needsSetup: boolean) {
   if (needsSetup) return 'setup';
@@ -74,6 +81,10 @@ const dateTimeFormat = new Intl.DateTimeFormat('zh-CN', {
 export function formatDateTime(value: string | number | Date) {
   return dateTimeFormat.format(new Date(value));
 }
+export function userDisplayName(u: { username: string; displayName?: string | null }) {
+  return u.displayName?.trim() || u.username;
+}
+
 export function explain(error: unknown) {
   if (error instanceof ApiError) return reasons[error.code] ?? error.message;
   if (error instanceof DOMException) return '无法访问本地数据，请检查浏览器存储权限及可用空间';

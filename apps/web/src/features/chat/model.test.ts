@@ -10,6 +10,8 @@ import {
   filterRooms,
   tombstone,
   terminalEvent,
+  applyReactionEvent,
+  payloadPreview,
 } from './model';
 
 it('筛选忽略大小写和首尾空格，不改变会话次序', () => {
@@ -109,4 +111,36 @@ it('当天显示本地时分，空时间不伪造消息', () => {
   const time = new Date(2026, 1, 1, 9, 5);
   expect(stamp(time.toISOString(), time)).toBe('09:05');
   expect(stamp(null)).toBe('暂无消息');
+});
+it('实时表情回应切换计数并生成消息预览摘要', () => {
+  const added = applyReactionEvent([], '❤️', true, true);
+  expect(added).toEqual([{ emoji: '❤️', count: 1, reacted: true }]);
+  const peerAdded = applyReactionEvent(added, '❤️', true, false);
+  expect(peerAdded).toEqual([{ emoji: '❤️', count: 2, reacted: true }]);
+  const selfRemoved = applyReactionEvent(peerAdded, '❤️', false, true);
+  expect(selfRemoved).toEqual([{ emoji: '❤️', count: 1, reacted: false }]);
+  expect(payloadPreview({ type: 'text', text: '  hello \n world  ' })).toBe('hello world');
+  expect(payloadPreview({ type: 'text', text: '口令 ||secret123|| 勿泄露' })).toBe('口令 •••• 勿泄露');
+  const baseAtt = {
+    attachmentId: 'a1',
+    aadId: 'd1',
+    key: btoa(String.fromCharCode(...new Uint8Array(32).fill(1))),
+    size: 2048,
+    mime: 'application/pdf',
+    filename: 'spec.pdf',
+  };
+  expect(payloadPreview({ type: 'file', attachment: baseAtt })).toBe('[文件] spec.pdf');
+  expect(
+    payloadPreview({
+      type: 'album',
+      attachments: [baseAtt, { ...baseAtt, attachmentId: 'a2' }],
+      text: '两张图',
+    }),
+  ).toBe('[相册 · 2 张图片] 两张图');
+  expect(
+    payloadPreview({
+      type: 'voice',
+      attachment: { ...baseAtt, mime: 'audio/webm', duration: 7.4 },
+    }),
+  ).toBe('[语音 7″]');
 });

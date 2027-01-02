@@ -1,14 +1,15 @@
 import { useState, useEffect } from 'react';
 import { createRoot } from 'react-dom/client';
-import type { PublicUser } from '@seplex/shared';
-import { MessagesSquare, Moon, Settings as Gear, Sun } from 'lucide-react';
+import type { MemberPermissions, PublicUser } from '@seplex/shared';
+import { MessagesSquare, Moon, SlidersHorizontal, Sun } from 'lucide-react';
 import { ApiError } from '@/core/api';
 import { api, prepare, type Session, signOut } from '@/lib/device';
-import { route, explain } from '@/lib/account';
+import { route, explain, userDisplayName } from '@/lib/account';
 import { initTheme, useTheme } from '@/lib/theme';
+import { applyAppearance, readAppearance } from '@/lib/chat-prefs';
 import { cn } from '@/lib/utils';
 import { Auth } from '@/components/auth';
-import { Settings } from '@/components/settings';
+import { AdminConsolePage, UserProfilePage } from '@/components/settings';
 import { ChatPage } from '@/features/chat';
 import { BrandLogo } from '@/components/ui/brand-logo';
 import { Button } from '@/components/ui/button';
@@ -17,24 +18,45 @@ import { EntityAvatar } from '@/components/ui/entity-avatar';
 import './index.css';
 
 initTheme();
+applyAppearance(readAppearance());
+
+type ActiveView = 'chat' | 'profile' | 'admin';
 
 function Shell({
   session,
   title,
-  settings,
+  view,
+  permissions,
+  targetRoom,
+  targetMessageId,
   onReset,
   onTitleChange,
+  onPermissionsChange,
+  onUserChange,
+  onUnreadTotalChange,
 }: {
   title: string;
   session: Session;
-  settings: boolean;
+  view: ActiveView;
+  permissions: MemberPermissions;
+  targetRoom: string;
+  targetMessageId: string;
   onReset: (logout: boolean) => void;
   onTitleChange: (title: string) => void;
+  onPermissionsChange: (perms: MemberPermissions) => void;
+  onUserChange: (user: PublicUser) => void;
+  onUnreadTotalChange: (count: number) => void;
 }) {
   const { resolved, toggle } = useTheme();
+  const isAdmin = session.user.role === 'admin';
+  const effectiveView: ActiveView = view === 'admin' && !isAdmin ? 'chat' : view;
+  const selfName = userDisplayName(session.user);
+
   const navItems = [
-    { label: '聊天', href: '#/chat', Icon: MessagesSquare, active: !settings },
-    { label: '设置', href: '#/settings', Icon: Gear, active: settings },
+    { label: '聊天', href: '#/chat', Icon: MessagesSquare, active: effectiveView === 'chat' },
+    ...(isAdmin
+      ? [{ label: '系统', href: '#/admin', Icon: SlidersHorizontal, active: effectiveView === 'admin' }]
+      : []),
   ];
 
   return (
@@ -68,6 +90,31 @@ function Shell({
             <span className="leading-none md:text-[10px]">{label}</span>
           </a>
         ))}
+
+        {/* 移动端底部导航中的个人头像入口（点击进入用户设置） */}
+        <a
+          href="#/profile"
+          title={`${selfName}（用户设置）`}
+          aria-label={`${selfName} 的用户设置`}
+          aria-current={effectiveView === 'profile' ? 'page' : undefined}
+          className={cn(
+            'flex flex-1 flex-col items-center justify-center gap-0.5 rounded-xl py-1 text-[11px] font-medium transition-colors md:hidden',
+            effectiveView === 'profile'
+              ? 'bg-[var(--chat-active)] text-primary'
+              : 'text-muted-foreground hover:bg-[var(--chat-hover)] hover:text-foreground',
+          )}
+        >
+          <EntityAvatar
+            seed={session.user.id}
+            name={selfName}
+            avatarId={session.user.avatarId}
+            size="xs"
+            className={effectiveView === 'profile' ? 'ring-2 ring-primary/50' : undefined}
+          />
+          <span className="leading-none">我</span>
+        </a>
+
+        {/* 桌面端左侧栏底部：深浅色切换 + 个人头像（点击进入用户设置） */}
         <div className="hidden md:mt-auto md:flex md:flex-col md:items-center md:gap-2.5">
           <button
             type="button"
@@ -79,20 +126,50 @@ function Shell({
             {resolved === 'dark' ? <Sun size={19} /> : <Moon size={19} />}
           </button>
           <a
-            href="#/settings"
-            title={`${session.user.username}（账户设置）`}
-            aria-label={`${session.user.username} 的账户设置`}
-            className="rounded-full ring-2 ring-transparent transition-all hover:ring-primary/40"
+            href="#/profile"
+            title={`${selfName}（用户设置）`}
+            aria-label={`${selfName} 的用户设置`}
+            aria-current={effectiveView === 'profile' ? 'page' : undefined}
+            className={cn(
+              'rounded-full ring-2 transition-all',
+              effectiveView === 'profile'
+                ? 'ring-primary'
+                : 'ring-transparent hover:ring-primary/40',
+            )}
           >
-            <EntityAvatar seed={session.user.id} name={session.user.username} size="sm" />
+            <EntityAvatar
+              seed={session.user.id}
+              name={selfName}
+              avatarId={session.user.avatarId}
+              size="sm"
+            />
           </a>
         </div>
       </nav>
       <main className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
-        {settings ? (
-          <Settings session={session} onReset={onReset} onTitleChange={onTitleChange} />
+        {effectiveView === 'profile' ? (
+          <UserProfilePage
+            session={session}
+            onReset={onReset}
+            onUserChange={onUserChange}
+          />
+        ) : effectiveView === 'admin' ? (
+          <AdminConsolePage
+            session={session}
+            onTitleChange={onTitleChange}
+            onPermissionsChange={onPermissionsChange}
+          />
         ) : (
-          <ChatPage session={session} title={title} />
+          <ChatPage
+            session={session}
+            title={title}
+            permissions={permissions}
+            targetRoom={targetRoom}
+            targetMessageId={targetMessageId}
+            onPermissionsChange={onPermissionsChange}
+            onSelfChange={onUserChange}
+            onUnreadTotalChange={onUnreadTotalChange}
+          />
         )}
       </main>
     </div>
@@ -103,9 +180,11 @@ const readRoute = () => route(location.hash, location.search);
 
 function App() {
   const [status, setStatus] = useState<Awaited<ReturnType<typeof api.setupStatus>>>();
+  const [unreadTotal, setUnreadTotal] = useState(0);
   useEffect(() => {
-    document.title = status?.title ?? 'Seplex';
-  }, [status?.title]);
+    const base = status?.title ?? 'Seplex';
+    document.title = unreadTotal > 0 ? `(${unreadTotal}) ${base}` : base;
+  }, [status?.title, unreadTotal]);
   const [page, setPage] = useState(readRoute),
     [guest, setGuest] = useState(false),
     [session, setSession] = useState<Session>();
@@ -128,7 +207,8 @@ function App() {
     setGuest(false);
     setError('');
     setMessage('正在准备本机环境…');
-    if (readRoute().page !== 'settings') navigate('chat');
+    const cur = readRoute();
+    if (cur.page !== 'profile' && cur.page !== 'admin' && cur.page !== 'chat') navigate('chat');
     try {
       setSession(await prepare(user));
     } catch (e) {
@@ -187,6 +267,12 @@ function App() {
     }
   }
 
+  const permissions: MemberPermissions = {
+    allowMemberPrivateChat: status?.allowMemberPrivateChat ?? true,
+    allowMemberAdminChat: status?.allowMemberAdminChat ?? true,
+    allowGroupCreate: status?.allowGroupCreate ?? true,
+  };
+
   if (guest && status)
     return (
       <Auth
@@ -199,18 +285,31 @@ function App() {
         }}
       />
     );
-  if (session)
+  if (session) {
+    const view: ActiveView =
+      page.page === 'profile' ? 'profile' : page.page === 'admin' ? 'admin' : 'chat';
     return (
       <Shell
         title={status?.title ?? 'Seplex'}
         session={session}
-        settings={page.page === 'settings'}
+        view={view}
+        permissions={permissions}
+        targetRoom={page.room}
+        targetMessageId={page.msg}
         onReset={(logout) => void reset(session, logout)}
         onTitleChange={(title) =>
           setStatus((current) => (current ? { ...current, title } : current))
         }
+        onPermissionsChange={(next) =>
+          setStatus((current) => (current ? { ...current, ...next } : current))
+        }
+        onUserChange={(nextUser) =>
+          setSession((current) => (current ? { ...current, user: nextUser } : current))
+        }
+        onUnreadTotalChange={setUnreadTotal}
       />
     );
+  }
   return (
     <div className="chat-canvas flex flex-1 items-center justify-center p-4">
       <Card className="tg-animate-pop tg-dialog-shadow w-full max-w-sm space-y-5 rounded-[26px] border-border/60 p-8 text-center">

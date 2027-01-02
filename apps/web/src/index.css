@@ -11,13 +11,13 @@
   --surface: #f7f6f3;
   --surface-elevated: #ffffff;
   --rail: #f3f2ee;
-  --primary: #2558d4;
-  --primary-hover: #1e49b5;
+  --primary: var(--accent-light, #2558d4);
+  --primary-hover: var(--accent-light-hover, #1e49b5);
   --primary-foreground: #ffffff;
   --muted: #f1f0ec;
   --muted-foreground: #686d76;
-  --accent: #edf2fc;
-  --accent-foreground: #1e49b5;
+  --accent: color-mix(in srgb, var(--primary) 11%, #ffffff);
+  --accent-foreground: var(--primary-hover);
   --destructive: #c93636;
   --destructive-foreground: #ffffff;
   --success: #168a52;
@@ -33,16 +33,16 @@
   --bubble-in: #ffffff;
   --bubble-in-text: #14171f;
   --bubble-in-meta: #7b8089;
-  --bubble-out: #2558d4;
+  --bubble-out: var(--primary);
   --bubble-out-text: #ffffff;
-  --bubble-out-meta: rgba(255, 255, 255, 0.72);
+  --bubble-out-meta: rgba(255, 255, 255, 0.76);
   --bubble-system: rgba(20, 23, 31, 0.075);
   --bubble-system-text: #4c525c;
 
   /* 克制微明度选中面块（告别高饱和大蓝条） */
-  --chat-active: #eaeff9;
+  --chat-active: color-mix(in srgb, var(--primary) 11%, #ffffff);
   --chat-active-fg: #14171f;
-  --chat-active-sub: #4c5d82;
+  --chat-active-sub: color-mix(in srgb, var(--primary) 70%, #2b3240);
   --chat-hover: rgba(20, 23, 31, 0.045);
   --glass-bg: rgba(255, 255, 255, 0.84);
 
@@ -64,13 +64,13 @@
   --surface: #131417;
   --surface-elevated: #23252b;
   --rail: #111215;
-  --primary: #8478f5;
-  --primary-hover: #7366e6;
+  --primary: var(--accent-dark, #8478f5);
+  --primary-hover: var(--accent-dark-hover, #7366e6);
   --primary-foreground: #ffffff;
   --muted: #24262c;
   --muted-foreground: #969ba6;
-  --accent: rgba(132, 120, 245, 0.15);
-  --accent-foreground: #c4beff;
+  --accent: color-mix(in srgb, var(--primary) 18%, transparent);
+  --accent-foreground: color-mix(in srgb, var(--primary) 55%, #ffffff);
   --destructive: #f06565;
   --destructive-foreground: #ffffff;
   --success: #34c77b;
@@ -84,15 +84,15 @@
   --bubble-in: #1d1f24;
   --bubble-in-text: #f2f3f5;
   --bubble-in-meta: #8f95a1;
-  --bubble-out: #5d52cf;
+  --bubble-out: color-mix(in srgb, var(--primary) 76%, #16171f);
   --bubble-out-text: #ffffff;
-  --bubble-out-meta: rgba(255, 255, 255, 0.72);
+  --bubble-out-meta: rgba(255, 255, 255, 0.74);
   --bubble-system: rgba(255, 255, 255, 0.085);
   --bubble-system-text: #c9cdd6;
 
-  --chat-active: rgba(132, 120, 245, 0.16);
+  --chat-active: color-mix(in srgb, var(--primary) 18%, transparent);
   --chat-active-fg: #f5f6fa;
-  --chat-active-sub: #b6b1e6;
+  --chat-active-sub: color-mix(in srgb, var(--primary) 48%, #d2d5e0);
   --chat-hover: rgba(255, 255, 255, 0.05);
   --glass-bg: rgba(22, 23, 26, 0.84);
 
@@ -269,7 +269,7 @@
   }
 }
 
-/* 温润亚麻质感聊天画布 */
+/* 温润亚麻质感聊天画布 + 多套预设壁纸与自定义图片壁纸 */
 .chat-canvas {
   background-color: var(--chat-canvas);
   background-image:
@@ -280,6 +280,77 @@
     100% 100%,
     100% 100%,
     20px 20px;
+}
+
+:root[data-wallpaper='mint'] .chat-canvas {
+  background-color: #d6e9d5;
+  background-image:
+    radial-gradient(ellipse 75% 60% at 20% 15%, rgba(116, 186, 134, 0.28), transparent 62%),
+    radial-gradient(ellipse 65% 55% at 85% 85%, rgba(180, 215, 134, 0.26), transparent 60%),
+    radial-gradient(rgba(22, 68, 36, 0.075) 1px, transparent 1px);
+}
+:root[data-theme='dark'][data-wallpaper='mint'] .chat-canvas {
+  background-color: #0e1713;
+  background-image:
+    radial-gradient(ellipse 75% 60% at 20% 15%, rgba(45, 140, 88, 0.16), transparent 62%),
+    radial-gradient(ellipse 65% 55% at 85% 85%, rgba(36, 108, 72, 0.14), transparent 60%),
+    radial-gradient(rgba(255, 255, 255, 0.04) 1px, transparent 1px);
+}
+
+:root[data-wallpaper='ocean'] .chat-canvas {
+  background-color: #dcebf7;
+  background-image:
+    radial-gradient(ellipse 75% 60% at 18% 12%, rgba(42, 171, 238, 0.18), transparent 60%),
+    radial-gradient(ellipse 65% 55% at 85% 85%, rgba(86, 144, 218, 0.18), transparent 60%),
+    radial-gradient(rgba(20, 50, 90, 0.065) 1px, transparent 1px);
+}
+:root[data-theme='dark'][data-wallpaper='ocean'] .chat-canvas {
+  background-color: #0d141c;
+  background-image:
+    radial-gradient(ellipse 75% 60% at 18% 12%, rgba(42, 171, 238, 0.13), transparent 60%),
+    radial-gradient(ellipse 65% 55% at 85% 85%, rgba(56, 98, 178, 0.14), transparent 60%),
+    radial-gradient(rgba(255, 255, 255, 0.04) 1px, transparent 1px);
+}
+
+:root[data-wallpaper='lavender'] .chat-canvas {
+  background-color: #ebe6f8;
+  background-image:
+    radial-gradient(ellipse 75% 60% at 22% 15%, rgba(132, 106, 245, 0.16), transparent 62%),
+    radial-gradient(ellipse 65% 55% at 82% 86%, rgba(196, 134, 235, 0.16), transparent 60%),
+    radial-gradient(rgba(45, 28, 88, 0.06) 1px, transparent 1px);
+}
+:root[data-theme='dark'][data-wallpaper='lavender'] .chat-canvas {
+  background-color: #13111c;
+  background-image:
+    radial-gradient(ellipse 75% 60% at 22% 15%, rgba(132, 106, 245, 0.14), transparent 62%),
+    radial-gradient(ellipse 65% 55% at 82% 86%, rgba(180, 108, 224, 0.12), transparent 60%),
+    radial-gradient(rgba(255, 255, 255, 0.04) 1px, transparent 1px);
+}
+
+:root[data-wallpaper='sunset'] .chat-canvas {
+  background-color: #f8ebe2;
+  background-image:
+    radial-gradient(ellipse 75% 60% at 20% 15%, rgba(242, 146, 98, 0.2), transparent 62%),
+    radial-gradient(ellipse 65% 55% at 85% 85%, rgba(235, 118, 142, 0.16), transparent 60%),
+    radial-gradient(rgba(90, 42, 24, 0.055) 1px, transparent 1px);
+}
+:root[data-theme='dark'][data-wallpaper='sunset'] .chat-canvas {
+  background-color: #1a1212;
+  background-image:
+    radial-gradient(ellipse 75% 60% at 20% 15%, rgba(226, 118, 82, 0.13), transparent 62%),
+    radial-gradient(ellipse 65% 55% at 85% 85%, rgba(208, 92, 120, 0.12), transparent 60%),
+    radial-gradient(rgba(255, 255, 255, 0.04) 1px, transparent 1px);
+}
+
+:root[data-wallpaper='minimal'] .chat-canvas {
+  background-image: none;
+}
+
+:root[data-wallpaper='custom'] .chat-canvas {
+  background-image: var(--custom-wallpaper);
+  background-size: cover;
+  background-position: center;
+  background-repeat: no-repeat;
 }
 
 .tg-glass {

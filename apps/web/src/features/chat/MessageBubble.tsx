@@ -1,5 +1,15 @@
 import { useEffect, useRef, useState, memo } from 'react';
-import { Check, CheckCheck, Eye, Flame, RotateCcw, Timer, Undo2 } from 'lucide-react';
+import {
+  Check,
+  CheckCheck,
+  CornerDownRight,
+  Ellipsis,
+  Eye,
+  Flame,
+  Reply,
+  RotateCcw,
+  Timer,
+} from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { EntityAvatar, senderNameColor } from '@/components/ui/entity-avatar';
 import { ApiError } from '@/core/api';
@@ -10,6 +20,7 @@ import { explain, formatDateTime } from '@/lib/account';
 import { cn } from '@/lib/utils';
 import { Panel } from './Panel';
 import { Content } from './Media';
+import { canInlineMeta } from './Markdown';
 import { burnLabel } from './Options';
 import { deadline, type Hub, type Message } from './model';
 
@@ -23,6 +34,7 @@ type Props = {
   m: Message;
   mine: boolean;
   name: string;
+  avatarId?: string | null;
   showSender: boolean;
   showAvatar: boolean;
   reserveAvatar: boolean;
@@ -30,9 +42,19 @@ type Props = {
   groupedBottom: boolean;
   initial?: Payload;
   revision: number;
+  highlighted?: boolean;
+  searchMatch?: boolean;
+  selecting?: boolean;
+  selected?: boolean;
   gone: (id: string, status?: 'destroyed' | 'recalled') => void;
   reload: () => void;
   onResolved?: (id: string, payload: Payload) => void;
+  onOpenMenu: (x: number, y: number, payload?: Payload) => void;
+  onQuickReply: (payload?: Payload) => void;
+  onReact: (emoji: string) => void;
+  onJumpTo: (id: string) => void;
+  onViewReplies: (payload?: Payload) => void;
+  onToggleSelect: () => void;
 };
 
 type Phase = 'closed' | 'preparing' | 'media' | 'confirming' | 'visible' | 'failed';
@@ -42,6 +64,7 @@ export const MessageBubble = memo(function MessageBubble({
   m,
   mine,
   name,
+  avatarId,
   showSender,
   showAvatar,
   reserveAvatar,
@@ -49,9 +72,19 @@ export const MessageBubble = memo(function MessageBubble({
   groupedBottom,
   initial,
   revision,
+  highlighted = false,
+  searchMatch = false,
+  selecting = false,
+  selected = false,
   gone,
   reload,
   onResolved,
+  onOpenMenu,
+  onQuickReply,
+  onReact,
+  onJumpTo,
+  onViewReplies,
+  onToggleSelect,
 }: Props) {
   const { chat } = hub,
     { id, burn } = m,
@@ -59,13 +92,13 @@ export const MessageBubble = memo(function MessageBubble({
   const [payload, set] = useState(initial),
     [failed, fail] = useState(false),
     [busy, wait] = useState(false),
-    [recall, ask] = useState(false),
     [phase, show] = useState<Phase>('closed'),
     [error, report] = useState(''),
     [attempt, retry] = useState(0);
   const generation = useRef(0),
     viewing = useRef(false),
     confirming = useRef(false),
+    lastEdit = useRef(m.editCount),
     hold = useRef<ReturnType<typeof setTimeout>>(undefined);
   const end = group ? chat.groups.deadline(id) : chat.deadline(id);
   const limit = Math.min(deadline(m), end ?? Infinity);
@@ -100,6 +133,16 @@ export const MessageBubble = memo(function MessageBubble({
     return scheduleExpiry(limit, () => gone(id, 'destroyed'));
   }, [limit, end]);
 
+  // 编辑版本号递增时清空已缓存密文解码结果，触发重新解密最新内容
+  useEffect(() => {
+    if (m.editCount !== lastEdit.current) {
+      lastEdit.current = m.editCount;
+      set(initial);
+    } else if (initial && initial !== payload) {
+      set(initial);
+    }
+  }, [m.editCount, initial]);
+
   useEffect(() => {
     if (burn.mode !== 'off' || initial || payload) return;
     let active = true;
@@ -120,7 +163,7 @@ export const MessageBubble = memo(function MessageBubble({
     return () => {
       active = false;
     };
-  }, [attempt, revision, initial, payload]);
+  }, [attempt, revision, initial, payload, m.editCount]);
 
   async function sync() {
     wait(true);
@@ -152,7 +195,6 @@ export const MessageBubble = memo(function MessageBubble({
     show('confirming');
     try {
       const until = group ? await chat.groups.confirmGroupMessage(m) : await chat.confirm(m);
-      // 确认已发出后关闭，服务端仍可能成功；查看一次不能遗留已开启的会话。
       if (generation.current !== token) {
         if (until !== null && burn.mode === 'view_once') destroy();
         return;
@@ -189,191 +231,399 @@ export const MessageBubble = memo(function MessageBubble({
   const token = generation.current;
   const timed =
     burn.mode === 'seconds' && Number.isFinite(limit) && (end !== null || !!m.revealedAt);
-  const isMedia = burn.mode === 'off' && body && body.type !== 'text';
+  const isMedia =
+    burn.mode === 'off' &&
+    body &&
+    (body.type === 'image' || body.type === 'video' || body.type === 'album');
+  const replyQuote = burn.mode === 'off' ? body?.replyTo : undefined;
+  const inlineMeta =
+    burn.mode === 'off' && body?.type === 'text' && canInlineMeta(body.text);
 
-  // Telegram 风格连续气泡动态圆角
+  const metaContent = (
+    <span
+      className={cn(
+        'inline-flex items-center gap-1.5 text-[11px] leading-none tabular-nums select-none',
+        mine ? 'text-[var(--bubble-out-meta)]' : 'text-[var(--bubble-in-meta)]',
+      )}
+    >
+      {m.replyCount > 0 && (
+        <button
+          type="button"
+          title={`查看 ${m.replyCount} 条回复`}
+          onClick={(e) => {
+            e.stopPropagation();
+            onViewReplies(body);
+          }}
+          className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 transition-colors hover:bg-black/10 dark:hover:bg-white/10"
+        >
+          <CornerDownRight size={11} />
+          <span>{m.replyCount}</span>
+        </button>
+      )}
+      {m.editCount > 0 && (
+        <span
+          title={m.editedAt ? `编辑于 ${formatDateTime(m.editedAt)}` : '已编辑'}
+          className="italic opacity-90"
+        >
+          已编辑
+        </span>
+      )}
+      {m.expiresAt && (
+        <span
+          title={`将于 ${formatDateTime(m.expiresAt)} 自动删除`}
+          className="inline-flex items-center"
+        >
+          <Timer size={11} />
+        </span>
+      )}
+      <span
+        title={`已有 ${m.readCount} 人查看`}
+        aria-label={`已查看 ${m.readCount} 人`}
+        className="inline-flex items-center gap-0.5"
+      >
+        <Eye size={12} strokeWidth={2} aria-hidden="true" />
+        <span>{m.readCount}</span>
+      </span>
+      <time dateTime={m.createdAt} title={formatDateTime(m.createdAt)}>
+        {shortTime(m.createdAt)}
+      </time>
+      {mine &&
+        (m.readCount >= 2 ? (
+          <span
+            title="已有他人查看"
+            aria-label="已有他人查看"
+            className="inline-flex items-center"
+          >
+            <CheckCheck size={13.5} strokeWidth={2.3} aria-hidden="true" />
+          </span>
+        ) : (
+          <span title="发送成功" aria-label="发送成功" className="inline-flex items-center">
+            <Check size={12.5} strokeWidth={2.4} aria-hidden="true" />
+          </span>
+        ))}
+    </span>
+  );
+
+  const showTail = !groupedBottom;
+
+  // Telegram 风格连续气泡动态圆角（组末贴头像一角直角衔接曲线小角）
   const bubbleRadius = mine
     ? cn(
         'rounded-[16px]',
         groupedTop && 'rounded-tr-[6px]',
-        groupedBottom ? 'rounded-br-[6px]' : 'rounded-br-[4px]',
+        showTail ? 'rounded-br-none' : 'rounded-br-[6px]',
       )
     : cn(
         'rounded-[16px]',
         groupedTop && 'rounded-tl-[6px]',
-        groupedBottom ? 'rounded-bl-[6px]' : 'rounded-bl-[4px]',
+        showTail ? 'rounded-bl-none' : 'rounded-bl-[6px]',
       );
+
+  const openMenuAtElement = (el: HTMLElement) => {
+    const rect = el.getBoundingClientRect();
+    onOpenMenu(mine ? rect.left - 180 : rect.right + 6, rect.top - 52, body);
+  };
 
   return (
     <article
+      data-message-id={m.id}
+      onClick={selecting ? onToggleSelect : undefined}
       className={cn(
-        'group relative flex min-w-0 items-end gap-2',
-        mine ? 'justify-end' : 'justify-start',
+        'group relative flex min-w-0 flex-col rounded-2xl px-1 py-0.5 transition-colors',
         groupedTop ? 'mt-[3px]' : 'mt-3',
+        highlighted && 'bg-primary/14 ring-2 ring-primary/35',
+        !highlighted && searchMatch && 'bg-amber-400/14 ring-1 ring-amber-400/40',
+        selecting && 'cursor-pointer hover:bg-primary/6',
+        selected && 'bg-primary/10',
       )}
     >
-      {/* 群聊对方头像：Telegram 风格贴底对齐，连续消息占位 */}
-      {reserveAvatar && (
-        <div className="w-8 shrink-0">
-          {showAvatar && <EntityAvatar seed={m.senderId} name={name} size="xs" />}
-        </div>
-      )}
-
-      {/* 自己消息左侧悬浮撤回操作（移动端通过长按气泡撤回，释放窄屏宽度） */}
-      {mine && (
-        <Button
-          className="hidden size-7 min-h-0 min-w-0 shrink-0 rounded-full bg-card/85 p-0 text-muted-foreground shadow-xs backdrop-blur-sm transition-opacity hover:text-destructive md:inline-flex md:opacity-0 md:group-hover:opacity-100 md:focus:opacity-100 md:focus-visible:opacity-100"
-          variant="ghost"
-          aria-label="撤回消息"
-          title="撤回消息"
-          onClick={() => ask(true)}
-        >
-          <Undo2 size={14} />
-        </Button>
-      )}
-
-      {/* 气泡主体 */}
-      <div
-        className={cn(
-          'relative max-w-[88%] min-w-0 text-[15px] leading-[1.48] md:max-w-[min(84%,34rem)]',
-          bubbleRadius,
-          mine ? 'tg-bubble-out' : 'tg-bubble-in',
-          isMedia ? 'p-1.5' : 'px-3.5 py-2',
+      {/* 气泡主行：头像始终与气泡底边小角对齐，不受下方表情回应高度影响 */}
+      <div className={cn('flex min-w-0 items-end gap-2.5', mine ? 'justify-end' : 'justify-start')}>
+        {/* 多选勾选框 */}
+        {selecting && (
+          <span
+            aria-hidden="true"
+            className={cn(
+              'mb-1.5 grid size-5 shrink-0 place-items-center rounded-full border-2 transition-colors',
+              selected
+                ? 'border-primary bg-primary text-primary-foreground'
+                : 'border-muted-foreground/50 bg-card',
+            )}
+          >
+            {selected && <Check size={12} strokeWidth={3} />}
+          </span>
         )}
-        onContextMenu={(e) => {
-          if (mine) {
-            e.preventDefault();
-            ask(true);
-          }
-        }}
-        onPointerDown={(e) => {
-          if (mine && e.pointerType === 'touch') hold.current = setTimeout(() => ask(true), 550);
-        }}
-        onPointerCancel={() => clearTimeout(hold.current)}
-        onPointerMove={() => clearTimeout(hold.current)}
-        onPointerUp={() => clearTimeout(hold.current)}
-      >
-        {showSender && (
-          <div className={cn('mb-1 truncate text-[13px] font-semibold', isMedia && 'px-2 pt-1', senderNameColor(m.senderId))}>
-            {name}
+
+        {/* 对方头像（私聊与群聊均展示，按 TG 风格贴底对齐） */}
+        {!mine && reserveAvatar && (
+          <div className="w-8 shrink-0">
+            {showAvatar && (
+              <EntityAvatar seed={m.senderId} name={name} avatarId={avatarId} size="xs" />
+            )}
           </div>
         )}
 
-        {burn.mode !== 'off' ? (
-          <button
-            type="button"
-            className={cn(
-              'flex w-full min-w-[13rem] items-center gap-3 rounded-xl px-1 py-0.5 text-left transition-opacity enabled:hover:opacity-85 disabled:cursor-default',
-            )}
-            disabled={busy || (!group && mine)}
-            onClick={() => void prepare()}
-          >
-            <span
-              className={cn(
-                'grid size-9 shrink-0 place-items-center rounded-full',
-                mine
-                  ? 'bg-white/18 text-white'
-                  : 'bg-orange-500/14 text-orange-600 dark:text-orange-300',
-              )}
-            >
-              <Flame size={18} />
-            </span>
-            <span className="min-w-0 flex-1">
-              <span className="block text-sm font-semibold">阅后即焚消息</span>
-              <span
-                className={cn(
-                  'mt-0.5 block text-xs',
-                  mine ? 'text-[var(--bubble-out-meta)]' : 'text-[var(--bubble-in-meta)]',
-                )}
-              >
-                {timed ? <Countdown end={limit} /> : burnLabel(burn)}
-                {' · '}
-                {!group && mine ? (m.revealedAt ? '对方已查看' : '等待对方查看') : '点击解密查看'}
-              </span>
-            </span>
-          </button>
-        ) : body ? (
-          <Content payload={body} inverse={mine} />
-        ) : !failed ? (
-          <span
-            className={cn(
-              'text-sm italic',
-              mine ? 'text-[var(--bubble-out-meta)]' : 'text-muted-foreground',
-            )}
-          >
-            加载中…
-          </span>
-        ) : (
-          <div className="flex flex-wrap items-center gap-2 text-sm">
-            <span className={mine ? 'text-[var(--bubble-out-meta)]' : 'text-muted-foreground'}>
-              {group ? '无法解密，密钥可能未同步' : '本机无法解密此消息'}
-            </span>
+        {/* 己方消息左侧悬浮操作（快捷回复 + 更多菜单） */}
+        {mine && !selecting && (
+          <div className="hidden shrink-0 items-center gap-1 md:flex md:opacity-0 md:transition-opacity md:group-hover:opacity-100 md:focus-within:opacity-100">
             <Button
-              disabled={busy}
-              variant="link"
-              className={cn(
-                'h-auto min-h-0 px-1 py-0 text-xs',
-                mine && 'dark:text-white',
-              )}
-              onClick={() => void sync()}
+              type="button"
+              variant="ghost"
+              aria-label="回复消息"
+              title="回复消息"
+              className="size-7 min-h-0 min-w-0 rounded-full bg-card/85 p-0 text-muted-foreground shadow-xs backdrop-blur-sm hover:text-primary"
+              onClick={() => onQuickReply(body)}
             >
-              <RotateCcw size={12} />
-              {group ? '同步密钥' : '重试'}
+              <Reply size={14} />
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              aria-label="更多消息操作"
+              title="更多操作（右键气泡亦可打开）"
+              className="size-7 min-h-0 min-w-0 rounded-full bg-card/85 p-0 text-muted-foreground shadow-xs backdrop-blur-sm hover:text-foreground"
+              onClick={(e) => openMenuAtElement(e.currentTarget)}
+            >
+              <Ellipsis size={14} />
             </Button>
           </div>
         )}
 
-        {/* 右下角元数据：定时微标 + 查看人数 + 秒级时间 + 单/双勾已读回执 */}
+        {/* 气泡本体 + Telegram 曲线小角 */}
         <div
           className={cn(
-            'mt-1 flex items-center justify-end gap-1.5 text-[11px] leading-none tabular-nums select-none',
-            isMedia && 'px-1.5 pb-0.5',
-            mine ? 'text-[var(--bubble-out-meta)]' : 'text-[var(--bubble-in-meta)]',
+            'relative flow-root max-w-[82%] min-w-0 text-[15px] leading-[1.48] md:max-w-[min(80%,34rem)]',
+            bubbleRadius,
+            mine ? 'tg-bubble-out' : 'tg-bubble-in',
+            isMedia ? 'p-1.5' : 'px-3.5 py-2',
           )}
+          onDoubleClick={(e) => {
+            if (selecting || m.burn.mode !== 'off') return;
+            const target = e.target as HTMLElement | null;
+            if (target?.closest('a, button, [data-spoiler], pre, code, video, audio')) return;
+            onQuickReply(body);
+          }}
+          onContextMenu={(e) => {
+            if (selecting) return;
+            e.preventDefault();
+            onOpenMenu(e.clientX, e.clientY, body);
+          }}
+          onPointerDown={(e) => {
+            if (selecting || e.pointerType !== 'touch') return;
+            const { clientX, clientY } = e;
+            hold.current = setTimeout(() => onOpenMenu(clientX, clientY, body), 500);
+          }}
+          onPointerCancel={() => clearTimeout(hold.current)}
+          onPointerMove={() => clearTimeout(hold.current)}
+          onPointerUp={() => clearTimeout(hold.current)}
         >
-          {m.expiresAt && (
-            <span title={`将于 ${formatDateTime(m.expiresAt)} 自动删除`} className="inline-flex items-center">
-              <Timer size={11} />
-            </span>
+          {/* Telegram 风格指向头像的曲线小角 */}
+          {showTail && (
+            <svg
+              viewBox="0 0 9 18"
+              aria-hidden="true"
+              className={cn(
+                'pointer-events-none absolute bottom-0 z-[1] h-[18px] w-[9px]',
+                mine
+                  ? '-right-[8px] -scale-x-100 text-[var(--bubble-out)]'
+                  : '-left-[8px] text-[var(--bubble-in)]',
+              )}
+            >
+              <path fill="currentColor" d="M9 0V18H0C4.6 18 9 12.6 9 0Z" />
+            </svg>
           )}
-          <span
-            title={`已有 ${m.readCount} 人查看`}
-            aria-label={`已查看 ${m.readCount} 人`}
-            className="inline-flex items-center gap-0.5"
-          >
-            <Eye size={12} strokeWidth={2} aria-hidden="true" />
-            <span>{m.readCount}</span>
-          </span>
-          <time dateTime={m.createdAt} title={formatDateTime(m.createdAt)}>
-            {shortTime(m.createdAt)}
-          </time>
-          {mine &&
-            (m.readCount >= 2 ? (
-              <span title="已有他人查看" aria-label="已有他人查看" className="inline-flex items-center">
-                <CheckCheck size={13.5} strokeWidth={2.3} aria-hidden="true" />
+          {showSender && (
+            <div
+              className={cn(
+                'mb-1 truncate text-[13px] font-semibold',
+                isMedia && 'px-2 pt-1',
+                senderNameColor(m.senderId),
+              )}
+            >
+              {name}
+            </div>
+          )}
+
+          {/* 引用回复卡片（Telegram 风格彩色竖条） */}
+          {replyQuote && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onJumpTo(replyQuote.id);
+              }}
+              className={cn(
+                'mb-1.5 block w-full max-w-full rounded-lg border-l-[3px] px-2.5 py-1 text-left transition-opacity hover:opacity-85',
+                isMedia && 'mx-1 w-[calc(100%-0.5rem)]',
+                mine
+                  ? 'border-white/75 bg-white/14 text-white'
+                  : 'border-primary bg-primary/8 text-foreground',
+              )}
+            >
+              <span
+                className={cn(
+                  'block truncate text-[12px] font-semibold',
+                  mine ? 'text-white' : senderNameColor(replyQuote.senderId),
+                )}
+              >
+                {replyQuote.senderName}
               </span>
-            ) : (
-              <span title="发送成功" aria-label="发送成功" className="inline-flex items-center">
-                <Check size={12.5} strokeWidth={2.4} aria-hidden="true" />
+              <span
+                className={cn(
+                  'block truncate text-[12px]',
+                  mine ? 'text-white/80' : 'text-muted-foreground',
+                )}
+              >
+                {replyQuote.preview}
               </span>
-            ))}
+            </button>
+          )}
+
+          {burn.mode !== 'off' ? (
+            <button
+              type="button"
+              className="flex w-full min-w-[13rem] items-center gap-3 rounded-xl px-1 py-0.5 text-left transition-opacity enabled:hover:opacity-85 disabled:cursor-default"
+              disabled={busy || (!group && mine)}
+              onClick={() => void prepare()}
+            >
+              <span
+                className={cn(
+                  'grid size-9 shrink-0 place-items-center rounded-full',
+                  mine
+                    ? 'bg-white/18 text-white'
+                    : 'bg-orange-500/14 text-orange-600 dark:text-orange-300',
+                )}
+              >
+                <Flame size={18} />
+              </span>
+              <span className="min-w-0 flex-1">
+                <span className="block text-sm font-semibold">阅后即焚消息</span>
+                <span
+                  className={cn(
+                    'mt-0.5 block text-xs',
+                    mine ? 'text-[var(--bubble-out-meta)]' : 'text-[var(--bubble-in-meta)]',
+                  )}
+                >
+                  {timed ? <Countdown end={limit} /> : burnLabel(burn)}
+                  {' · '}
+                  {!group && mine
+                    ? m.revealedAt
+                      ? '对方已查看'
+                      : '等待对方查看'
+                    : '点击解密查看'}
+                </span>
+              </span>
+            </button>
+          ) : body ? (
+            <Content
+              payload={body}
+              inverse={mine}
+              inlineTail={inlineMeta ? metaContent : undefined}
+            />
+          ) : !failed ? (
+            <span
+              className={cn(
+                'text-sm italic',
+                mine ? 'text-[var(--bubble-out-meta)]' : 'text-muted-foreground',
+              )}
+            >
+              加载中…
+            </span>
+          ) : (
+            <div className="flex flex-wrap items-center gap-2 text-sm">
+              <span className={mine ? 'text-[var(--bubble-out-meta)]' : 'text-muted-foreground'}>
+                {group ? '无法解密，密钥可能未同步' : '本机无法解密此消息'}
+              </span>
+              <Button
+                disabled={busy}
+                variant="link"
+                className={cn('h-auto min-h-0 px-1 py-0 text-xs', mine && 'dark:text-white')}
+                onClick={() => void sync()}
+              >
+                <RotateCcw size={12} />
+                {group ? '同步密钥' : '重试'}
+              </Button>
+            </div>
+          )}
+
+          {/* 右下角元数据：短文本已内联贴合末行；媒体/多段文本单独在底行展示 */}
+          {!inlineMeta && (
+            <div
+              className={cn(
+                'mt-1 flex flex-wrap items-center justify-end',
+                isMedia && 'px-1.5 pb-0.5',
+              )}
+            >
+              {metaContent}
+            </div>
+          )}
         </div>
+
+        {/* 对方消息右侧悬浮操作（快捷回复 + 更多菜单） */}
+        {!mine && !selecting && (
+          <div className="hidden shrink-0 items-center gap-1 md:flex md:opacity-0 md:transition-opacity md:group-hover:opacity-100 md:focus-within:opacity-100">
+            <Button
+              type="button"
+              variant="ghost"
+              aria-label="回复消息"
+              title="回复消息"
+              className="size-7 min-h-0 min-w-0 rounded-full bg-card/85 p-0 text-muted-foreground shadow-xs backdrop-blur-sm hover:text-primary"
+              onClick={() => onQuickReply(body)}
+            >
+              <Reply size={14} />
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              aria-label="更多消息操作"
+              title="更多操作（右键气泡亦可打开）"
+              className="size-7 min-h-0 min-w-0 rounded-full bg-card/85 p-0 text-muted-foreground shadow-xs backdrop-blur-sm hover:text-foreground"
+              onClick={(e) => openMenuAtElement(e.currentTarget)}
+            >
+              <Ellipsis size={14} />
+            </Button>
+          </div>
+        )}
+
+        {/* 己方头像（贴底对齐，与对方头像形成清晰对称） */}
+        {mine && reserveAvatar && (
+          <div className="w-8 shrink-0">
+            {showAvatar && (
+              <EntityAvatar seed={m.senderId} name={name} avatarId={avatarId} size="xs" />
+            )}
+          </div>
+        )}
       </div>
 
-      {recall && (
-        <Panel
-          title="撤回这条消息？"
-          hint="撤回后，对方与其他设备都将同步移除该消息内容。"
-          close={() => ask(false)}
-          danger
-          label="撤回"
-          submit={async () => {
-            if (group) await chat.groups.recallGroupMessage(m.groupId, id);
-            else await chat.recall(id);
-            gone(id, 'recalled');
-            hub.refresh();
-          }}
-        />
+      {/* 气泡下方快捷表情回应胶囊（与气泡左右边缘对齐，不影响头像贴底定位） */}
+      {m.reactions.length > 0 && (
+        <div
+          className={cn(
+            'mt-1 flex flex-wrap gap-1',
+            mine ? 'justify-end pr-10.5' : 'justify-start pl-10.5',
+          )}
+        >
+          {m.reactions.map((r) => (
+            <button
+              key={r.emoji}
+              type="button"
+              aria-pressed={r.reacted}
+              onClick={(e) => {
+                e.stopPropagation();
+                onReact(r.emoji);
+              }}
+              className={cn(
+                'inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-xs transition-all hover:scale-105 active:scale-95',
+                r.reacted
+                  ? 'border-primary/45 bg-primary/14 font-medium text-primary'
+                  : 'border-border/75 bg-card/90 text-foreground shadow-2xs hover:bg-muted',
+              )}
+            >
+              <span className="text-[13px] leading-none">{r.emoji}</span>
+              <span className="text-[11px] tabular-nums">{r.count}</span>
+            </button>
+          ))}
+        </div>
       )}
 
       {phase !== 'closed' && (
@@ -421,9 +671,6 @@ export const MessageBubble = memo(function MessageBubble({
               )}
             </>
           )}
-          <Button variant="outline" className="w-full rounded-xl" onClick={close}>
-            {phase !== 'visible' ? '取消' : burn.mode === 'view_once' ? '关闭并销毁' : '关闭'}
-          </Button>
         </Viewer>
       )}
     </article>

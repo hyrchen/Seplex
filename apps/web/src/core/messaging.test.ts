@@ -5,7 +5,14 @@ import type { Storage } from './storage.js';
 import type { CreateDeviceRequest, CreateMessageRequest, MessageMeta } from '@seplex/shared';
 
 it('两台收件设备可准备、确认失败可重试，沿用账号时钟且撤回后拒绝查看', async () => {
-  const users = ['a', 'b'].map((id) => ({ id, username: id, role: 'user' as const }));
+  const users = ['a', 'b'].map((id) => ({
+    id,
+    username: id,
+    displayName: null,
+    bio: null,
+    role: 'user' as const,
+    avatarId: null,
+  }));
   const devices = new Map<string, CreateDeviceRequest>();
   const now = new Date().toISOString();
   let body: CreateMessageRequest, meta: MessageMeta;
@@ -48,8 +55,12 @@ it('两台收件设备可准备、确认失败可重试，沿用账号时钟且�
         senderId: user.id,
         senderDeviceId: id,
         recipientId: 'b',
+        replyToId: body.replyToId ?? null,
+        replyCount: 0,
         status: 'active',
         createdAt: now,
+        editedAt: null,
+        editCount: 0,
         retention: body.retention,
         burn: body.burn,
         expiresAt: null,
@@ -58,6 +69,7 @@ it('两台收件设备可准备、确认失败可重试，沿用账号时钟且�
         recalledAt: null,
         hasAttachments: false,
         readCount: 1,
+        reactions: [],
       };
       return { message: meta };
     });

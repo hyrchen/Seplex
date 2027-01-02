@@ -28,7 +28,6 @@ export function parseMarkdownBlocks(source: string): Block[] {
   while (i < lines.length) {
     const line = lines[i] ?? '';
 
-    // 跳过空行
     if (!line.trim()) {
       i++;
       continue;
@@ -128,8 +127,46 @@ export function parseMarkdownBlocks(source: string): Block[] {
   return blocks;
 }
 
+function Spoiler({ children, inverse }: { children: ReactNode; inverse: boolean }) {
+  const [revealed, setRevealed] = useState(false);
+  return (
+    <span
+      role="button"
+      tabIndex={0}
+      data-spoiler
+      aria-expanded={revealed}
+      title={revealed ? '点击隐藏剧透内容' : '点击显示隐藏文字'}
+      onClick={(e) => {
+        e.stopPropagation();
+        setRevealed((v) => !v);
+      }}
+      onDoubleClick={(e) => e.stopPropagation()}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          e.stopPropagation();
+          setRevealed((v) => !v);
+        }
+      }}
+      className={cn(
+        'inline cursor-pointer rounded-md px-1 py-0.5 transition-all duration-200',
+        revealed
+          ? inverse
+            ? 'bg-white/14'
+            : 'bg-muted/80'
+          : inverse
+            ? 'bg-white/30 text-transparent blur-[4px] select-none hover:bg-white/38'
+            : 'bg-foreground/22 text-transparent blur-[4px] select-none hover:bg-foreground/28',
+      )}
+    >
+      {children}
+    </span>
+  );
+}
+
+// 行内 token：行内代码 | Markdown 链接 | ||剧透|| | **加粗** | __加粗__ | ~~删除线~~ | *斜体* | 裸 URL | @提及
 const INLINE_TOKEN_SOURCE =
-  '(`[^`\\n]+`)|(\\[([^\\]\\n]+)\\]\\((https?:\\/\\/[^\\s)]+)\\))|(\\*\\*((?:(?!\\*\\*)[^\\n])+?)\\*\\*)|(__((?:(?!__)[^\\n])+?)__)|(~~((?:(?!~~)[^\\n])+?)~~)|(\\*([^*\\n]+)\\*)|(https?:\\/\\/[^\\s<>()[\\]{}"\'`]+)';
+  '(`[^`\\n]+`)|(\\[([^\\]\\n]+)\\]\\((https?:\\/\\/[^\\s)]+)\\))|(\\|\\|((?:(?!\\|\\|)[^\\n])+?)\\|\\|)|(\\*\\*((?:(?!\\*\\*)[^\\n])+?)\\*\\*)|(__((?:(?!__)[^\\n])+?)__)|(~~((?:(?!~~)[^\\n])+?)~~)|(\\*([^*\\n]+)\\*)|(https?:\\/\\/[^\\s<>()[\\]{}"\'`]+)|((?:^|[\\s([（【])(@[a-zA-Z0-9_\\u4e00-\\u9fa5.-]{1,32}))';
 
 function renderInline(text: string, inverse: boolean, keyPrefix: string, depth = 0): ReactNode[] {
   if (depth > 4) return [text];
@@ -152,6 +189,8 @@ function renderInline(text: string, inverse: boolean, keyPrefix: string, depth =
       linkLabel,
       linkHref,
       ,
+      spoilerText,
+      ,
       boldStar,
       ,
       boldUnder,
@@ -160,6 +199,8 @@ function renderInline(text: string, inverse: boolean, keyPrefix: string, depth =
       ,
       italic,
       bareUrl,
+      mentionFull,
+      mentionTag,
     ] = match;
 
     if (code) {
@@ -168,9 +209,7 @@ function renderInline(text: string, inverse: boolean, keyPrefix: string, depth =
           key={k}
           className={cn(
             'rounded-md px-1.5 py-0.5 font-mono text-[0.87em]',
-            inverse
-              ? 'bg-white/16 text-white'
-              : 'bg-muted text-foreground',
+            inverse ? 'bg-white/16 text-white' : 'bg-muted text-foreground',
           )}
         >
           {code.slice(1, -1)}
@@ -191,6 +230,12 @@ function renderInline(text: string, inverse: boolean, keyPrefix: string, depth =
         >
           {linkLabel}
         </a>,
+      );
+    } else if (spoilerText) {
+      out.push(
+        <Spoiler key={k} inverse={inverse}>
+          {renderInline(spoilerText, inverse, k, depth + 1)}
+        </Spoiler>,
       );
     } else if (boldStar || boldUnder) {
       out.push(
@@ -234,6 +279,24 @@ function renderInline(text: string, inverse: boolean, keyPrefix: string, depth =
       } else {
         out.push(full);
       }
+    } else if (mentionFull && mentionTag) {
+      const lead = mentionFull.slice(0, mentionFull.length - mentionTag.length);
+      out.push(
+        <span key={k}>
+          {lead}
+          <span
+            data-mention
+            className={cn(
+              'rounded px-1 py-0.5 font-medium',
+              inverse
+                ? 'bg-white/18 text-white'
+                : 'bg-primary/12 text-primary',
+            )}
+          >
+            {mentionTag}
+          </span>
+        </span>,
+      );
     } else {
       out.push(full);
     }
@@ -302,8 +365,25 @@ function CodeBlock({
   );
 }
 
-export function Markdown({ text, inverse = false }: { text: string; inverse?: boolean }) {
+/**
+ * 判断文本是否适合将时间/已读角标紧贴在末行右侧（仿 Telegram 短消息紧凑排版）。
+ */
+export function canInlineMeta(text: string): boolean {
   const blocks = parseMarkdownBlocks(text);
+  return blocks.length === 1 && blocks[0]?.type === 'paragraph';
+}
+
+export function Markdown({
+  text,
+  inverse = false,
+  inlineTail,
+}: {
+  text: string;
+  inverse?: boolean;
+  inlineTail?: ReactNode;
+}) {
+  const blocks = parseMarkdownBlocks(text);
+  const attachTail = !!inlineTail && blocks.length === 1 && blocks[0]?.type === 'paragraph';
 
   return (
     <div className="space-y-1.5 [overflow-wrap:anywhere]" dir="auto">
@@ -356,7 +436,11 @@ export function Markdown({ text, inverse = false }: { text: string; inverse?: bo
                 {block.items.map((item, li) => (
                   <li
                     key={li}
-                    className={cn(item.checked === undefined ? 'list-disc' : 'list-none -ml-4 flex items-start gap-1.5')}
+                    className={cn(
+                      item.checked === undefined
+                        ? 'list-disc'
+                        : '-ml-4 flex list-none items-start gap-1.5',
+                    )}
                   >
                     {item.checked !== undefined && (
                       <span
@@ -399,6 +483,11 @@ export function Markdown({ text, inverse = false }: { text: string; inverse?: bo
                     {renderInline(line, inverse, `${key}-p-${li}`)}
                   </span>
                 ))}
+                {attachTail && (
+                  <span className="float-right mt-[3px] ml-2.5 inline-flex items-center align-bottom select-none">
+                    {inlineTail}
+                  </span>
+                )}
               </p>
             );
         }

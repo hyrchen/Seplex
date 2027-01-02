@@ -17,9 +17,19 @@ it('解析邀请链接并优先使用片段邀请码', () => {
   expect(route('#/register?invite=A%2BB', '?invite=C')).toEqual({
     page: 'register',
     invite: 'A+B',
+    room: '',
+    msg: '',
   });
   expect(route('', '?invite=abc').page).toBe('register');
-  expect(route('#/settings', '').page).toBe('settings');
+  expect(route('#/profile', '').page).toBe('profile');
+  expect(route('#/settings', '').page).toBe('profile');
+  expect(route('#/admin', '').page).toBe('admin');
+  expect(route('#/chat?room=group:1&msg=m2', '')).toEqual({
+    page: 'chat',
+    invite: '',
+    room: 'group:1',
+    msg: 'm2',
+  });
   expect(route('#/unknown', '').page).toBe('login');
 });
 it('日期统一显示到分钟，不暴露 ISO 原文', () => {

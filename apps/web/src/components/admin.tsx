@@ -11,6 +11,7 @@ import {
   type AdminGroupInfo,
   type AdminSettings,
   type AdminUserInfo,
+  type MemberPermissions,
 } from '@seplex/shared';
 import {
   ChevronLeft,
@@ -567,6 +568,9 @@ export function AdminSystemSettings({ onTitleChange }: { onTitleChange?: (title:
         maxUploadMb: upload,
         maxGroupMembers: members,
         sessionDays: days,
+        allowMemberPrivateChat: saved.allowMemberPrivateChat,
+        allowMemberAdminChat: saved.allowMemberAdminChat,
+        allowGroupCreate: saved.allowGroupCreate,
       });
       setSaved(updated);
       setTitle(updated.title);
@@ -868,7 +872,7 @@ export function AdminUsers({ selfId }: { selfId: string }) {
                 <li key={u.id} className="space-y-3 py-4">
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex min-w-0 items-center gap-2.5">
-                      <EntityAvatar seed={u.id} name={u.username} size="sm" />
+                      <EntityAvatar seed={u.id} name={u.username} avatarId={u.avatarId} size="sm" />
                       <div className="min-w-0">
                         <p className="truncate text-sm font-medium">
                           {u.username}
@@ -945,7 +949,7 @@ export function AdminUsers({ selfId }: { selfId: string }) {
                   <tr key={u.id} className="align-middle transition-colors hover:bg-surface/65">
                     <td className="py-3 pr-3">
                       <div className="flex items-center gap-2.5">
-                        <EntityAvatar seed={u.id} name={u.username} size="xs" />
+                        <EntityAvatar seed={u.id} name={u.username} avatarId={u.avatarId} size="xs" />
                         <span className="font-medium">{u.username}</span>
                         {isSelf && (
                           <span className="text-xs text-muted-foreground">（我）</span>
@@ -1201,7 +1205,7 @@ export function AdminGroups() {
               <li key={g.id} className="space-y-3 py-4">
                 <div className="flex items-start justify-between gap-2">
                   <div className="flex min-w-0 items-center gap-2.5">
-                    <EntityAvatar seed={g.id} name={g.name} group size="sm" />
+                    <EntityAvatar seed={g.id} name={g.name} avatarId={g.avatarId} group size="sm" />
                     <div className="min-w-0">
                       <p className="truncate text-sm font-medium">{g.name}</p>
                       <p className="truncate text-xs text-muted-foreground">群主：{g.ownerName}</p>
@@ -1279,7 +1283,7 @@ export function AdminGroups() {
                 <tr key={g.id} className="align-middle transition-colors hover:bg-surface/65">
                   <td className="max-w-[13rem] py-3 pr-3">
                     <div className="flex items-center gap-2.5">
-                      <EntityAvatar seed={g.id} name={g.name} group size="xs" />
+                      <EntityAvatar seed={g.id} name={g.name} avatarId={g.avatarId} group size="xs" />
                       <div className="min-w-0">
                         <p className="truncate font-medium" title={g.name}>
                           {g.name}
@@ -1394,6 +1398,132 @@ export function AdminGroups() {
           </div>
         </SheetContent>
       </Sheet>
+      <Toast message={notice} onClose={() => setNotice('')} />
+    </div>
+  );
+}
+
+export function AdminPermissions({
+  onPermissionsChange,
+}: {
+  onPermissionsChange?: (perms: MemberPermissions) => void;
+}) {
+  const [saved, setSaved] = useState<AdminSettings>();
+  const [reload, setReload] = useState(0);
+  const [busyKey, setBusyKey] = useState('');
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+
+  useEffect(() => {
+    let active = true;
+    setError('');
+    api
+      .adminSettings()
+      .then((res) => {
+        if (active) setSaved(res);
+      })
+      .catch((e) => {
+        if (active) setError(explain(e));
+      });
+    return () => {
+      active = false;
+    };
+  }, [reload]);
+
+  async function toggle(key: keyof MemberPermissions, nextVal: boolean) {
+    if (!saved || busyKey) return;
+    setBusyKey(key);
+    setError('');
+    try {
+      const updated = await api.updateAdminSettings({
+        ...saved,
+        [key]: nextVal,
+      });
+      setSaved(updated);
+      onPermissionsChange?.({
+        allowMemberPrivateChat: updated.allowMemberPrivateChat,
+        allowMemberAdminChat: updated.allowMemberAdminChat,
+        allowGroupCreate: updated.allowGroupCreate,
+      });
+      setNotice('权限策略已更新并立即生效');
+    } catch (e) {
+      setError(explain(e));
+    } finally {
+      setBusyKey('');
+    }
+  }
+
+  if (!saved) {
+    return (
+      <div className="grid max-w-2xl min-w-0 gap-4">
+        {error ? (
+          <p role="alert" className="rounded-xl bg-destructive/10 p-3 text-sm text-destructive">
+            {error}
+            <Button variant="link" onClick={() => setReload((n) => n + 1)}>
+              重试
+            </Button>
+          </p>
+        ) : (
+          <Skeleton className="h-56 rounded-xl" />
+        )}
+      </div>
+    );
+  }
+
+  const items: Array<{
+    key: keyof MemberPermissions;
+    title: string;
+    desc: string;
+  }> = [
+    {
+      key: 'allowMemberPrivateChat',
+      title: '允许普通成员互相私聊',
+      desc: '关闭后，普通成员之间将无法发起或发送 1:1 私聊消息（管理员不受限制）。',
+    },
+    {
+      key: 'allowMemberAdminChat',
+      title: '允许普通成员私聊管理员',
+      desc: '关闭后，普通成员将无法向管理员发起或发送私聊；管理员仍可主动私聊任意成员。',
+    },
+    {
+      key: 'allowGroupCreate',
+      title: '允许普通成员创建群聊',
+      desc: '关闭后，仅系统管理员可以新建群聊，普通成员的建群入口将隐藏且接口拒绝。',
+    },
+  ];
+
+  return (
+    <div className="grid max-w-2xl min-w-0 gap-4">
+      <p className="text-sm text-muted-foreground">
+        以下权限仅约束普通成员，系统管理员始终保留完整的私聊、建群与查看消息编辑历史权限。切换后即时生效并同步到在线客户端。
+      </p>
+      {error && (
+        <p role="alert" className="rounded-xl bg-destructive/10 p-3 text-sm text-destructive">
+          {error}
+        </p>
+      )}
+      <div className="divide-y divide-border/75 border-y border-border/80">
+        {items.map(({ key, title, desc }) => (
+          <div key={key} className="flex items-start justify-between gap-4 py-5">
+            <div className="min-w-0 flex-1">
+              <Label htmlFor={`perm-${key}`} className="text-sm font-medium">
+                {title}
+              </Label>
+              <p className="mt-1 text-xs leading-5 text-muted-foreground">{desc}</p>
+            </div>
+            <input
+              id={`perm-${key}`}
+              type="checkbox"
+              role="switch"
+              aria-label={title}
+              className="mt-0.5 h-6 w-11 shrink-0 cursor-pointer appearance-none rounded-full bg-input p-0.5 transition-colors before:block before:size-5 before:rounded-full before:bg-white before:shadow-sm before:transition-transform checked:bg-primary checked:before:translate-x-5 focus-visible:outline-2 focus-visible:outline-primary disabled:opacity-50"
+              checked={saved[key]}
+              disabled={!!busyKey}
+              onChange={(e) => void toggle(key, e.target.checked)}
+            />
+          </div>
+        ))}
+      </div>
       <Toast message={notice} onClose={() => setNotice('')} />
     </div>
   );

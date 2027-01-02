@@ -1,11 +1,30 @@
-import type { GroupMessageListItem, MessageListItem } from '@seplex/shared';
-import type { openMessaging } from '@/core/messaging';
+import type {
+  GroupMessageListItem,
+  MessageListItem,
+  MessageReactionSummary,
+  UserRole,
+} from '@seplex/shared';
+import type { openMessaging, Payload } from '@/core/messaging';
 import { burnState } from '@/core/policy';
 import type { ApiClient, WsEvent } from '@/core/api';
 
 export type Chat = Awaited<ReturnType<typeof openMessaging>>;
 export type Person = Awaited<ReturnType<ApiClient['users']>>['users'][number];
-export type Room = { group: boolean; id: string; name: string };
+export type Room = {
+  group: boolean;
+  id: string;
+  name: string;
+  displayName?: string | null;
+  bio?: string | null;
+  description?: string | null;
+  avatarId?: string | null;
+  peerRole?: UserRole;
+  saved?: boolean;
+  unreadCount?: number;
+  pinnedAt?: string | null;
+  muted?: boolean;
+  manualUnread?: boolean;
+};
 export type Message = GroupMessageListItem | MessageListItem;
 export type Signal =
   WsEvent | { type: 'remove'; id: string } | { type: 'refresh' } | { type: 'keys'; id: string };
@@ -14,6 +33,10 @@ export type Hub = {
   listeners: Set<(event: Signal) => void>;
   notify: (text: string) => void;
   refresh: () => void;
+  sendTyping: (toUserId: string) => void;
+  sendGroupTyping: (groupId: string) => void;
+  onlineIds: ReadonlySet<string>;
+  typingMap: ReadonlyMap<string, ReadonlySet<string>>;
 };
 export const roomKey = (room: Pick<Room, 'group' | 'id'>) =>
   room.group ? 'group:' + room.id : room.id;
@@ -93,6 +116,54 @@ export function terminalEvent(event: Signal): { id: string; status: Terminal } |
 export function tombstone<T extends { status: string }>(m: T, reason: Terminal) {
   const status = m.status === 'recalled' ? 'recalled' : reason;
   return 'ciphertext' in m ? { ...m, status, ciphertext: null } : { ...m, status, envelope: null };
+}
+
+function sanitizePreviewText(text: string): string {
+  return text
+    .replace(/\|\|((?:(?!\|\|)[^\n])+?)\|\|/g, '••••')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function payloadPreview(payload?: Payload): string {
+  if (!payload) return '加密消息';
+  if (payload.type === 'text') return sanitizePreviewText(payload.text).slice(0, 90);
+  if (payload.type === 'album') {
+    const tag = `[相册 · ${payload.attachments.length} 张图片]`;
+    return payload.text ? `${tag} ${sanitizePreviewText(payload.text).slice(0, 80)}` : tag;
+  }
+  if (payload.type === 'file') {
+    const tag = `[文件] ${payload.attachment.filename || '未命名文件'}`;
+    return payload.text ? `${tag} · ${sanitizePreviewText(payload.text).slice(0, 70)}` : tag;
+  }
+  if (payload.type === 'voice') {
+    const secs = Math.max(1, Math.round(payload.attachment.duration ?? 1));
+    return `[语音 ${secs}″]`;
+  }
+  const tag = payload.type === 'image' ? '[图片]' : '[视频]';
+  return payload.text ? `${tag} ${sanitizePreviewText(payload.text).slice(0, 80)}` : tag;
+}
+
+export function applyReactionEvent(
+  list: MessageReactionSummary[],
+  emoji: string,
+  active: boolean,
+  isSelf: boolean,
+): MessageReactionSummary[] {
+  const next = list.map((r) => ({ ...r }));
+  const hit = next.find((r) => r.emoji === emoji);
+  if (active) {
+    if (hit) {
+      if (!isSelf || !hit.reacted) hit.count += 1;
+      if (isSelf) hit.reacted = true;
+    } else {
+      next.push({ emoji, count: 1, reacted: isSelf });
+    }
+  } else if (hit) {
+    if (!isSelf || hit.reacted) hit.count -= 1;
+    if (isSelf) hit.reacted = false;
+  }
+  return next.filter((r) => r.count > 0);
 }
 
 export function merge<T extends { id: string; createdAt: string; status: string }>(

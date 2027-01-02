@@ -69,6 +69,7 @@ const adminUser = z.object({
   id,
   username: id,
   role: shared.userRoleSchema,
+  avatarId: id.nullable(),
   createdAt: date,
   deviceCount: z.number().int().nonnegative(),
   groupCount: z.number().int().nonnegative(),
@@ -79,6 +80,7 @@ const adminGroup = z.object({
   name: id,
   ownerId: id,
   ownerName: z.string(),
+  avatarId: id.nullable(),
   createdAt: date,
   updatedAt: date,
   autoClearDays: shared.groupAutoClearDaysSchema,
@@ -108,12 +110,21 @@ const prepared = z.object({
 });
 const privatePrepared = prepared.extend({ envelope });
 const groupPrepared = prepared.extend({ ciphertext: shared.base64CiphertextSchema, sessionId: id });
+const reactionSummary = z.object({
+  emoji: id,
+  count: z.number().int().positive(),
+  reacted: z.boolean(),
+});
 const meta = z.object({
   id,
   senderId: id,
   senderDeviceId: id,
   recipientId: id,
+  replyToId: id.nullable(),
+  replyCount: z.number().int().nonnegative(),
   createdAt: date,
+  editedAt: nullable,
+  editCount: z.number().int().nonnegative(),
   expiresAt: nullable,
   burn: shared.burnPolicySchema,
   retention: shared.retentionPolicySchema,
@@ -123,23 +134,47 @@ const meta = z.object({
   destroyedAt: nullable,
   hasAttachments: z.boolean(),
   readCount: z.number().int().min(1),
+  reactions: reactionSummary.array(),
 });
 const groupMeta = meta.omit({ recipientId: true }).extend({ groupId: id, sessionId: id });
 const groupDetail = z.object({
   id,
   name: id,
+  description: z.string().nullable(),
   ownerId: id,
+  avatarId: id.nullable(),
   autoClearDays: shared.groupAutoClearDaysSchema,
   createdAt: date,
   members: z
     .object({
       userId: id,
       username: id,
+      displayName: z.string().nullable(),
+      bio: z.string().nullable(),
+      avatarId: id.nullable(),
       role: z.enum(['owner', 'member']),
       joinedAt: date,
       devices: device.array(),
     })
     .array(),
+});
+const pinnedMessage = z.object({
+  messageId: id,
+  pinnedBy: id,
+  pinnedAt: date,
+});
+const chatFolder = z.object({
+  id,
+  name: id,
+  roomKeys: id.array(),
+  sortOrder: z.number().int().nonnegative(),
+  createdAt: date,
+});
+const roomPreference = z.object({
+  roomKey: id,
+  pinnedAt: nullable,
+  muted: z.boolean(),
+  manualUnread: z.boolean(),
 });
 const groupKey = envelope.extend({ id, senderDeviceId: id, sessionId: id, createdAt: date });
 const groupPath = (key: string) => `/api/groups/${segment(key)}`;
@@ -174,7 +209,11 @@ export class ApiClient {
       cache: 'no-store',
     };
     if (data instanceof Blob || data instanceof ReadableStream) {
-      headers.set('Content-Type', 'application/octet-stream');
+      const blobType =
+        data instanceof Blob && /^image\/(png|jpeg|webp)$/.test(data.type)
+          ? data.type
+          : 'application/octet-stream';
+      headers.set('Content-Type', blobType);
       init.body = data;
       if (data instanceof ReadableStream) init.duplex = 'half';
     } else if (data !== undefined) {
@@ -238,6 +277,53 @@ export class ApiClient {
   }
   logout() {
     return this.empty('/api/auth/logout');
+  }
+  uploadMyAvatar(blob: Blob) {
+    return this.json(auth, '/api/users/me/avatar', 'PUT', blob);
+  }
+  deleteMyAvatar() {
+    return this.json(auth, '/api/users/me/avatar', 'DELETE');
+  }
+  updateMyProfile(body: shared.UpdateProfileRequest) {
+    return this.json(
+      auth,
+      '/api/users/me/profile',
+      'PATCH',
+      shared.updateProfileRequestSchema.parse(body),
+    );
+  }
+  presence() {
+    return this.json(z.object({ onlineUserIds: id.array() }), '/api/presence');
+  }
+  updateRoomPreference(rk: string, body: shared.UpdateRoomPreferenceRequest) {
+    return this.json(
+      z.object({ preference: roomPreference }),
+      `/api/rooms/${segment(rk)}/preference`,
+      'PUT',
+      shared.updateRoomPreferenceRequestSchema.parse(body),
+    );
+  }
+  folders() {
+    return this.json(z.object({ folders: chatFolder.array() }), '/api/folders');
+  }
+  createFolder(body: shared.SaveChatFolderRequest) {
+    return this.json(
+      z.object({ folder: chatFolder }),
+      '/api/folders',
+      'POST',
+      shared.saveChatFolderRequestSchema.parse(body),
+    );
+  }
+  updateFolder(folderId: string, body: shared.SaveChatFolderRequest) {
+    return this.json(
+      z.object({ folder: chatFolder }),
+      `/api/folders/${segment(folderId)}`,
+      'PUT',
+      shared.saveChatFolderRequestSchema.parse(body),
+    );
+  }
+  deleteFolder(folderId: string) {
+    return this.empty(`/api/folders/${segment(folderId)}`, 'DELETE');
   }
   adminOverview() {
     return this.json(adminOverview, '/api/admin/overview');
@@ -348,6 +434,12 @@ export class ApiClient {
   group(key: string) {
     return this.json(z.object({ group: groupDetail }), groupPath(key));
   }
+  uploadGroupAvatar(key: string, blob: Blob) {
+    return this.json(z.object({ group: groupDetail }), groupPath(key) + '/avatar', 'PUT', blob);
+  }
+  deleteGroupAvatar(key: string) {
+    return this.json(z.object({ group: groupDetail }), groupPath(key) + '/avatar', 'DELETE');
+  }
   groupSessionKeys(key: string) {
     return this.json(z.object({ sessionKeys: groupKey.array() }), groupPath(key) + '/session-keys');
   }
@@ -396,6 +488,56 @@ export class ApiClient {
   recallGroupMessage(key: string, mid: string) {
     return this.empty(`${groupPath(key)}/messages/${segment(mid)}`, 'DELETE');
   }
+  editGroupMessage(key: string, mid: string, body: shared.EditGroupMessageRequest) {
+    return this.json(
+      z.object({ message: groupMeta }),
+      `${groupPath(key)}/messages/${segment(mid)}`,
+      'PATCH',
+      shared.editGroupMessageRequestSchema.parse(body),
+    );
+  }
+  groupMessageEdits(key: string, mid: string) {
+    return this.json(
+      z.object({
+        edits: z
+          .object({
+            id,
+            version: z.number().int().positive(),
+            senderDeviceId: id,
+            sessionId: id,
+            ciphertext: shared.base64CiphertextSchema,
+            editedAt: date,
+          })
+          .array(),
+      }),
+      `${groupPath(key)}/messages/${segment(mid)}/edits`,
+    );
+  }
+  toggleGroupMessageReaction(key: string, mid: string, emoji: string) {
+    return this.json(
+      z.object({ reactions: reactionSummary.array(), active: z.boolean() }),
+      `${groupPath(key)}/messages/${segment(mid)}/reactions`,
+      'POST',
+      shared.toggleReactionRequestSchema.parse({ emoji }),
+    );
+  }
+  groupPins(key: string) {
+    return this.json(z.object({ pins: pinnedMessage.array() }), `${groupPath(key)}/pins`);
+  }
+  pinGroupMessage(key: string, mid: string) {
+    return this.json(
+      z.object({ pins: pinnedMessage.array() }),
+      `${groupPath(key)}/messages/${segment(mid)}/pin`,
+      'POST',
+    );
+  }
+  unpinGroupMessage(key: string, mid: string) {
+    return this.json(
+      z.object({ pins: pinnedMessage.array() }),
+      `${groupPath(key)}/messages/${segment(mid)}/pin`,
+      'DELETE',
+    );
+  }
   markGroupMessagesRead(key: string, messageIds: string[]) {
     return this.json(
       z.object({
@@ -412,7 +554,21 @@ export class ApiClient {
     return this.json(
       z.object({
         conversations: z
-          .object({ peer: z.object({ id, username: id }), lastMessageAt: date })
+          .object({
+            peer: z.object({
+              id,
+              username: id,
+              displayName: z.string().nullable(),
+              bio: z.string().nullable(),
+              role: shared.userRoleSchema,
+              avatarId: id.nullable(),
+            }),
+            lastMessageAt: date,
+            unreadCount: z.number().int().nonnegative(),
+            pinnedAt: nullable,
+            muted: z.boolean(),
+            manualUnread: z.boolean(),
+          })
           .array(),
       }),
       '/api/conversations',
@@ -451,6 +607,57 @@ export class ApiClient {
   recall(key: string) {
     return this.empty('/api/messages/' + segment(key), 'DELETE');
   }
+  editMessage(key: string, body: shared.EditMessageRequest) {
+    return this.json(
+      z.object({ message: meta }),
+      '/api/messages/' + segment(key),
+      'PATCH',
+      shared.editMessageRequestSchema.parse(body),
+    );
+  }
+  messageEdits(key: string) {
+    return this.json(
+      z.object({
+        edits: z
+          .object({
+            id,
+            version: z.number().int().positive(),
+            editedAt: date,
+            envelope: envelope.nullable(),
+          })
+          .array(),
+      }),
+      `/api/messages/${segment(key)}/edits`,
+    );
+  }
+  toggleMessageReaction(key: string, emoji: string) {
+    return this.json(
+      z.object({ reactions: reactionSummary.array(), active: z.boolean() }),
+      `/api/messages/${segment(key)}/reactions`,
+      'POST',
+      shared.toggleReactionRequestSchema.parse({ emoji }),
+    );
+  }
+  conversationPins(peerId: string) {
+    return this.json(
+      z.object({ pins: pinnedMessage.array() }),
+      `/api/conversations/${segment(peerId)}/pins`,
+    );
+  }
+  pinMessage(key: string) {
+    return this.json(
+      z.object({ pins: pinnedMessage.array() }),
+      `/api/messages/${segment(key)}/pin`,
+      'POST',
+    );
+  }
+  unpinMessage(key: string) {
+    return this.json(
+      z.object({ pins: pinnedMessage.array() }),
+      `/api/messages/${segment(key)}/pin`,
+      'DELETE',
+    );
+  }
   markMessagesRead(peer: string, messageIds: string[]) {
     return this.json(
       z.object({
@@ -483,7 +690,15 @@ const readItem = z.object({ id, messageId: id, readCount: z.number().int().min(1
 const events = z.discriminatedUnion('type', [
   frame(
     'group.updated',
-    z.object({ groupId: id, id, name: id, ownerId: id, memberIds: id.array() }),
+    z.object({
+      groupId: id,
+      id,
+      name: id,
+      description: z.string().nullable(),
+      ownerId: id,
+      avatarId: id.nullable(),
+      memberIds: id.array(),
+    }),
   ),
   frame('group.deleted', z.object({ groupId: id, id })),
   frame('group.session_key', z.object({ groupId: id, sessionId: id, senderDeviceId: id })),
@@ -492,12 +707,38 @@ const events = z.discriminatedUnion('type', [
     'group.message.read',
     z.object({ groupId: id, readerId: id, items: readItem.array() }),
   ),
+  frame(
+    'group.message.edited',
+    groupEvent.extend({
+      senderDeviceId: id,
+      sessionId: id,
+      editedAt: date,
+      editCount: z.number().int().positive(),
+    }),
+  ),
+  frame(
+    'group.message.reaction',
+    groupEvent.extend({ userId: id, emoji: id, active: z.boolean() }),
+  ),
   frame('group.message.revealed', groupEvent.extend({ revealedAt: date, destroyAt: nullable })),
   frame('group.message.destroyed', groupEvent.extend({ destroyedAt: date })),
   frame('group.message.recalled', groupEvent.extend({ recalledAt: date })),
   frame('group.message.expired', groupEvent),
   frame('message.new', meta.extend({ recipientDeviceIds: id.array() })),
   frame('message.read', z.object({ peerId: id, readerId: id, items: readItem.array() })),
+  frame(
+    'message.edited',
+    message.extend({
+      senderId: id,
+      recipientId: id,
+      editedAt: date,
+      editCount: z.number().int().positive(),
+    }),
+  ),
+  frame(
+    'message.reaction',
+    message.extend({ peerId: id, userId: id, emoji: id, active: z.boolean() }),
+  ),
   frame('message.revealed', message.extend({ recipientId: id, revealedAt: date })),
   frame('message.destroyed', message.extend({ destroyedAt: date })),
   frame('message.recalled', message.extend({ recalledAt: date })),
@@ -506,8 +747,30 @@ const events = z.discriminatedUnion('type', [
     'device.key_changed',
     z.object({ userId: id, deviceId: id, reason: z.enum(['device_added', 'device_removed']) }),
   ),
+  frame(
+    'user.updated',
+    z.object({
+      userId: id,
+      displayName: z.string().nullable(),
+      bio: z.string().nullable(),
+      avatarId: id.nullable(),
+      role: shared.userRoleSchema,
+    }),
+  ),
+  frame('system.permissions', shared.memberPermissionsSchema),
   frame('presence', z.object({ userId: id, online: z.boolean() })),
   frame('typing', z.object({ fromUserId: id, toUserId: id })),
+  frame('group.typing', z.object({ groupId: id, fromUserId: id })),
+  frame(
+    'pin.updated',
+    z.object({
+      roomKey: id,
+      messageId: id,
+      pinned: z.boolean(),
+      pinnedBy: id,
+      pinnedAt: nullable,
+    }),
+  ),
 ]);
 export type WsEvent = shared.WsServerFrame;
 export function parseWsEvent(text: string): WsEvent | null {
@@ -560,6 +823,10 @@ export function connectWebSocket(
     typing(toUserId: string) {
       if (socket.readyState === 1)
         socket.send(JSON.stringify({ type: 'typing', data: { toUserId } }));
+    },
+    groupTyping(groupId: string) {
+      if (socket.readyState === 1)
+        socket.send(JSON.stringify({ type: 'group.typing', data: { groupId } }));
     },
     close() {
       closed = true;

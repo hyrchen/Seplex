@@ -43,11 +43,17 @@ export function createWsHub(opts: {
   function sendToUser<K extends keyof WsEventData>(uid: string, type: K, data: WsEventData[K]) {
     for (const c of clients) if (c.userId === uid) send(c, type, data);
   }
-  function broadcastAll<K extends 'presence' | 'device.key_changed'>(
-    type: K,
-    data: WsEventData[K],
-  ) {
-    for (const c of clients) if (c.userId !== data.userId) send(c, type, data);
+  function broadcastAll<
+    K extends 'presence' | 'device.key_changed' | 'user.updated' | 'system.permissions',
+  >(type: K, data: WsEventData[K]) {
+    const excludeUserId =
+      type === 'presence' || type === 'device.key_changed'
+        ? (data as { userId: string }).userId
+        : null;
+    for (const c of clients) {
+      if (excludeUserId && c.userId === excludeUserId) continue;
+      send(c, type, data);
+    }
   }
   function handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer) {
     const reject = () =>
@@ -96,8 +102,23 @@ export function createWsHub(opts: {
         }
         const result = wsClientFrameSchema.safeParse(json);
         if (!result.success) return;
-        const { toUserId } = result.data.data;
-        if (toUserId !== userId) sendToUser(toUserId, 'typing', { fromUserId: userId, toUserId });
+        if (result.data.type === 'typing') {
+          const { toUserId } = result.data.data;
+          if (toUserId !== userId) sendToUser(toUserId, 'typing', { fromUserId: userId, toUserId });
+        } else if (result.data.type === 'group.typing') {
+          const { groupId } = result.data.data;
+          const inGroup = db
+            .prepare('SELECT 1 FROM group_members WHERE group_id=? AND user_id=?')
+            .get(groupId, userId);
+          if (!inGroup) return;
+          const uids = db
+            .prepare('SELECT user_id FROM group_members WHERE group_id=?')
+            .pluck()
+            .all(groupId) as string[];
+          for (const uid of uids) {
+            if (uid !== userId) sendToUser(uid, 'group.typing', { groupId, fromUserId: userId });
+          }
+        }
       });
       for (const id of online) if (id !== userId) send(c, 'presence', { userId: id, online: true });
       if (!online.has(userId)) broadcastAll('presence', { userId, online: true });
@@ -116,6 +137,9 @@ export function createWsHub(opts: {
   return {
     sendToUser,
     broadcastAll,
+    onlineUserIds() {
+      return [...new Set([...clients].filter(active).map((c) => c.userId))];
+    },
     handleUpgrade,
     disconnect(tokenHash: string) {
       for (const c of clients) if (c.tokenHash === tokenHash) c.ws.terminate();

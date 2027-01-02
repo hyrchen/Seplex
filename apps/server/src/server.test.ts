@@ -134,6 +134,9 @@ describe('Bootstrap、认证、邀请与安全基线', () => {
       needsSetup: true,
       title: 'Seplex',
       publicRegistration: false,
+      allowMemberPrivateChat: true,
+      allowMemberAdminChat: true,
+      allowGroupCreate: true,
     });
     expect(
       (await admin.request('POST', '/api/setup/admin', { ...ADMIN, title: '  ' })).status,
@@ -154,6 +157,9 @@ describe('Bootstrap、认证、邀请与安全基线', () => {
       needsSetup: false,
       title: '小组',
       publicRegistration: true,
+      allowMemberPrivateChat: true,
+      allowMemberAdminChat: true,
+      allowGroupCreate: true,
     });
     expect((await client.request('PUT', settings, { publicRegistration: false })).status).toBe(200);
     expect((await client.request('POST', '/api/auth/register', BOB)).status).toBe(400);
@@ -906,5 +912,126 @@ describe('WebSocket、权限、日志脱敏与持久化', () => {
     expect((hist.data as { messages: unknown[] }).messages).toHaveLength(1);
     await s2.app.close();
     fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('支持个人昵称/简介、收藏夹自发消息、会话偏好/未读、自定义分组、置顶消息与在线列表', async () => {
+    const s = await tracked();
+    const { client: admin } = await setupAdmin(s);
+    const { client: alice, userId: aliceId } = await makeUser(s, admin, ALICE);
+    const { client: bob, userId: bobId } = await makeUser(s, admin, BOB);
+    const devA = await addDevice(alice, 'dev-a', 11);
+    const devB = await addDevice(bob, 'dev-b', 22);
+
+    // 1. 个人昵称与简介
+    const prof = await alice.request('PATCH', '/api/users/me/profile', {
+      displayName: '爱丽丝',
+      bio: '加密通讯测试员',
+    });
+    expect(prof.status).toBe(200);
+    expect(prof.data).toMatchObject({
+      user: { id: aliceId, displayName: '爱丽丝', bio: '加密通讯测试员' },
+    });
+
+    // 2. 收藏夹（单设备给自己发消息，允许 envelopes 为空）
+    const savedMsg = await alice.request('POST', '/api/messages', {
+      toUserId: aliceId,
+      senderDeviceId: devA,
+      burn: { mode: 'off' },
+      retention: { mode: 'forever' },
+      envelopes: [],
+    });
+    expect(savedMsg.status).toBe(201);
+
+    // 3. 在线状态列表
+    const wsBob = await connectWs(s.wsUrl, bob.cookie, `?deviceId=${devB}`);
+    const pres = await alice.request('GET', '/api/presence');
+    expect(pres.status).toBe(200);
+    expect((pres.data as { onlineUserIds: string[] }).onlineUserIds).toContain(bobId);
+
+    // 4. 发送私聊 -> 对方会话列表显示 unreadCount=1 -> 置顶/免打扰/手动未读 -> 置顶消息
+    const dm = (
+      await alice.request('POST', '/api/messages', {
+        toUserId: bobId,
+        senderDeviceId: devA,
+        burn: { mode: 'off' },
+        retention: { mode: 'forever' },
+        envelopes: [{ recipientDeviceId: devB, olmType: 0, ciphertext: randomKeyB64(15) }],
+      })
+    ).data as { message: { id: string } };
+
+    const convBefore = (await bob.request('GET', '/api/conversations')).data as {
+      conversations: Array<{
+        peer: { id: string; displayName: string | null; bio: string | null };
+        unreadCount: number;
+        pinnedAt: string | null;
+        muted: boolean;
+        manualUnread: boolean;
+      }>;
+    };
+    expect(convBefore.conversations[0]).toMatchObject({
+      peer: { id: aliceId, displayName: '爱丽丝', bio: '加密通讯测试员' },
+      unreadCount: 1,
+      pinnedAt: null,
+      muted: false,
+      manualUnread: false,
+    });
+
+    // 会话偏好：置顶 + 免打扰 + 手动未读
+    expect(
+      (
+        await bob.request('PUT', `/api/rooms/${aliceId}/preference`, {
+          pinned: true,
+          muted: true,
+          manualUnread: true,
+        })
+      ).status,
+    ).toBe(200);
+    const convPref = (await bob.request('GET', '/api/conversations')).data as {
+      conversations: Array<{ pinnedAt: string | null; muted: boolean; manualUnread: boolean }>;
+    };
+    expect(convPref.conversations[0]).toMatchObject({
+      pinnedAt: expect.any(String),
+      muted: true,
+      manualUnread: true,
+    });
+
+    // 5. 置顶消息与 pin.updated 推送
+    const pinEv = waitForEvent(wsBob, 'pin.updated');
+    expect((await alice.request('POST', `/api/messages/${dm.message.id}/pin`)).status).toBe(200);
+    expect(await pinEv).toMatchObject({ messageId: dm.message.id, pinned: true });
+    const pinsRes = await bob.request('GET', `/api/conversations/${aliceId}/pins`);
+    expect(pinsRes.status).toBe(200);
+    expect((pinsRes.data as { pins: Array<{ messageId: string }> }).pins).toMatchObject([
+      { messageId: dm.message.id },
+    ]);
+    expect((await bob.request('DELETE', `/api/messages/${dm.message.id}/pin`)).status).toBe(200);
+    expect(
+      ((await bob.request('GET', `/api/conversations/${aliceId}/pins`)).data as { pins: unknown[] })
+        .pins,
+    ).toEqual([]);
+
+    // 6. 自定义会话分组 CRUD
+    const createdFolder = await bob.request('POST', '/api/folders', {
+      name: '工作',
+      roomKeys: [aliceId],
+    });
+    expect(createdFolder.status).toBe(201);
+    const folderId = (createdFolder.data as { folder: { id: string } }).folder.id;
+    expect(
+      (await bob.request('PUT', `/api/folders/${folderId}`, { name: '核心项目', roomKeys: [aliceId] }))
+        .status,
+    ).toBe(200);
+    const folderList = (await bob.request('GET', '/api/folders')).data as {
+      folders: Array<{ id: string; name: string; roomKeys: string[] }>;
+    };
+    expect(folderList.folders).toMatchObject([
+      { id: folderId, name: '核心项目', roomKeys: [aliceId] },
+    ]);
+    expect((await bob.request('DELETE', `/api/folders/${folderId}`)).status).toBe(204);
+    expect(((await bob.request('GET', '/api/folders')).data as { folders: unknown[] }).folders).toEqual(
+      [],
+    );
+
+    wsBob.close();
   });
 });

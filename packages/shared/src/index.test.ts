@@ -27,8 +27,14 @@ describe('协议校验', () => {
     expect(passwordSchema.safeParse('a'.repeat(256)).success).toBe(true);
   });
   it('后台系统设置范围校验', () => {
+    const perms = {
+      allowMemberPrivateChat: true,
+      allowMemberAdminChat: true,
+      allowGroupCreate: true,
+    };
     expect(
       adminSettingsSchema.safeParse({
+        ...perms,
         title: 'Seplex',
         trustProxy: true,
         maxUploadMb: 100,
@@ -38,6 +44,7 @@ describe('协议校验', () => {
     ).toBe(true);
     expect(
       adminSettingsSchema.safeParse({
+        ...perms,
         title: 'Seplex',
         trustProxy: false,
         maxUploadMb: 0,
@@ -47,6 +54,7 @@ describe('协议校验', () => {
     ).toBe(false);
     expect(
       adminSettingsSchema.safeParse({
+        ...perms,
         title: 'Seplex',
         trustProxy: false,
         maxUploadMb: 100,
@@ -56,6 +64,7 @@ describe('协议校验', () => {
     ).toBe(false);
     expect(
       adminSettingsSchema.safeParse({
+        ...perms,
         title: 'Seplex',
         trustProxy: false,
         maxUploadMb: 100,

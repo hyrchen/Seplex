@@ -1,23 +1,42 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import type { GroupDetail } from '@seplex/shared';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import type {
+  GroupDetail,
+  MemberPermissions,
+  PinnedMessageInfo,
+  PublicUser,
+  UserRole,
+} from '@seplex/shared';
 import {
   ArrowDown,
   ArrowLeft,
+  Bookmark,
+  ChevronDown,
+  ChevronUp,
+  Copy,
+  Forward,
   Info,
   MessageSquare,
   PanelRight,
+  Pin,
+  Search,
   ShieldCheck,
+  Undo2,
+  X,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { EntityAvatar } from '@/components/ui/entity-avatar';
 import { api } from '@/lib/device';
-import { explain, formatDateTime } from '@/lib/account';
+import { explain, formatDateTime, userDisplayName } from '@/lib/account';
+import { setRoomPreview } from '@/lib/chat-prefs';
 import { ApiError } from '@/core/api';
-import type { Payload } from '@/core/messaging';
+import type { Payload, ReplyQuote } from '@/core/messaging';
 import { cn } from '@/lib/utils';
 import {
   HistoryRequests,
+  applyReactionEvent,
   merge,
+  payloadPreview,
+  roomKey,
   tombstone,
   terminalEvent,
   type Terminal,
@@ -31,6 +50,14 @@ import { Management, RoomInfoPanel } from './People';
 import { Verify } from './Verify';
 import { MessageBubble } from './MessageBubble';
 import { Composer } from './Composer';
+import { Panel } from './Panel';
+import {
+  EditHistoryModal,
+  ForwardModal,
+  MessageContextMenu,
+  RepliesModal,
+  type ContextMenuState,
+} from './MessageActions';
 
 function dayKey(iso: string): string {
   const d = new Date(iso);
@@ -65,16 +92,25 @@ function isSameCluster(a?: Message, b?: Message): boolean {
 
 export function Conversation({
   hub,
-  self,
+  selfUser,
   room,
+  rooms,
+  permissions,
+  targetMessageId,
   back,
 }: {
   hub: Hub;
-  self: string;
+  selfUser: PublicUser;
   room: Room;
+  rooms: Room[];
+  permissions: MemberPermissions;
+  targetMessageId?: string;
   back: () => void;
 }) {
   const { chat } = hub;
+  const self = selfUser.id;
+  const isAdmin = selfUser.role === 'admin';
+
   const [group, detail] = useState<GroupDetail>(),
     [messages, set] = useState<Message[]>([]),
     [error, fail] = useState(''),
@@ -86,10 +122,47 @@ export function Conversation({
     [cursor, older] = useState<string>(),
     [loading, busy] = useState(false),
     [resolvedPayloads, setResolvedPayloads] = useState<Map<string, Payload>>(() => new Map());
+
+  // 头像、昵称与角色映射（用于聊天页双方头像与私聊权限判断）
+  const [userDirectory, setUserDirectory] = useState<
+    Map<
+      string,
+      { username: string; displayName: string | null; avatarId: string | null; role: UserRole }
+    >
+  >(() => new Map());
+
+  // 置顶消息、会话内搜索、滚动日期浮标、未读分割线与底部新消息计数
+  const [pins, setPins] = useState<PinnedMessageInfo[]>([]),
+    [pinIdx, setPinIdx] = useState(0),
+    [searchOpen, setSearchOpen] = useState(false),
+    [searchTerm, setSearchTerm] = useState(''),
+    [searchIdx, setSearchIdx] = useState(0),
+    [stickyDate, setStickyDate] = useState(''),
+    [showStickyDate, setShowStickyDate] = useState(false),
+    [unreadBelow, setUnreadBelow] = useState(0);
+  const initialUnreadRef = useRef(room.unreadCount ?? 0);
+  const [firstUnreadId, setFirstUnreadId] = useState('');
+  const unreadResolvedRef = useRef(false);
+  const stickyTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+
+  // 回复 / 编辑 / 二级菜单 / 转发 / 多选 / 编辑历史 / 回复抽屉 / 撤回弹窗状态
+  const [replyTo, setReplyTo] = useState<ReplyQuote>(),
+    [editing, setEditing] = useState<{ message: Message; payload: Payload }>(),
+    [menu, setMenu] = useState<ContextMenuState>(),
+    [recallTarget, setRecallTarget] = useState<Message>(),
+    [editHistoryTarget, setEditHistoryTarget] = useState<{ message: Message; payload?: Payload }>(),
+    [forwardPayloads, setForwardPayloads] = useState<Payload[]>(),
+    [repliesTarget, setRepliesTarget] = useState<{ message: Message; payload?: Payload }>(),
+    [selecting, setSelecting] = useState(false),
+    [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set()),
+    [highlightedId, setHighlightedId] = useState('');
+
   const removed = useRef(new Map<string, Terminal>()),
     local = useRef(new Map<string, Payload>()),
     reportedReads = useRef(new Set<string>()),
-    active = useRef(true);
+    active = useRef(true),
+    highlightTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
   const box = useRef<HTMLDivElement>(null),
     list = useRef<HTMLDivElement>(null),
     pinned = useRef(true),
@@ -98,8 +171,42 @@ export function Conversation({
   const [historyError, setHistoryError] = useState('');
   const detailVersion = useRef(0);
   const visibleError = historyError || error;
-  // 群详情、密钥同步和消息请求独立完成，不互相清除失败提示。
   const syncVersion = useRef(0);
+
+  const loadDirectory = useCallback(() => {
+    void api
+      .users()
+      .then((res) => {
+        if (!active.current) return;
+        const next = new Map<
+          string,
+          { username: string; displayName: string | null; avatarId: string | null; role: UserRole }
+        >();
+        for (const u of res.users) {
+          next.set(u.id, {
+            username: u.username,
+            displayName: u.displayName,
+            avatarId: u.avatarId,
+            role: u.role,
+          });
+        }
+        setUserDirectory(next);
+      })
+      .catch(() => {
+        // 头像目录加载失败时退回字母头像，不阻塞消息主流程
+      });
+  }, []);
+
+  const loadPins = useCallback(() => {
+    const req = room.group ? api.groupPins(room.id) : api.conversationPins(room.id);
+    void req
+      .then(({ pins: list }) => {
+        if (!active.current) return;
+        setPins(list);
+        setPinIdx(0);
+      })
+      .catch(() => undefined);
+  }, [room.group, room.id]);
 
   const gone = useCallback((id: string, status: Terminal = 'destroyed') => {
     if (removed.current.get(id) === 'recalled' || removed.current.get(id) === status) return;
@@ -126,26 +233,21 @@ export function Conversation({
   }, []);
 
   function leave() {
-    if (!active.current) return;
-    active.current = false;
-    hub.notify('群聊已删除或你已不在群内');
-    back();
     hub.refresh();
+    back();
   }
-
   function report(e: unknown) {
     if (!active.current) return;
     if (room.group && e instanceof ApiError && e.status === 404) leave();
     else fail(explain(e));
   }
-
   function updateGroup() {
     if (!room.group) return;
     const token = ++detailVersion.current;
-    api
+    void api
       .group(room.id)
-      .then(({ group }) => {
-        if (active.current && token === detailVersion.current) detail(group);
+      .then((r) => {
+        if (active.current && token === detailVersion.current) detail(r.group);
       })
       .catch((e) => {
         if (token === detailVersion.current) report(e);
@@ -154,35 +256,29 @@ export function Conversation({
 
   const load = useCallback(
     async (before?: string, reset = false) => {
-      const request = history.start(reset, !!before);
       if (before) busy(true);
+      const request = history.start(reset, !!before);
       try {
-        const query = { limit: 50, before };
-        const { messages: page } = room.group
-          ? await api.groupMessages(room.id, query)
-          : await api.messages(room.id, query);
+        const page = room.group
+          ? (await api.groupMessages(room.id, { before })).messages
+          : (await api.messages(room.id, { before })).messages;
         if (!active.current) return;
-        const action = request.accept();
-        if (action === 'ignore') return;
-        const replace = action === 'replace';
-        const valid: Message[] = [];
+        const mode = request.accept();
+        if (mode === 'ignore') return;
+        const replace = mode === 'replace';
+        const now = Date.now(),
+          valid: Message[] = [];
         for (const m of page) {
-          if (m.status === 'recalled' || m.status === 'destroyed' || deadline(m) <= Date.now()) {
-            gone(m.id, m.status === 'recalled' ? 'recalled' : 'destroyed');
-            if (!room.group) void chat.store.deleteMessage(m.id).catch(report);
-          }
-          valid.push(m);
-        }
-        valid.reverse();
-        if (replace) {
-          const retained = new Set(valid.map((m) => m.id));
-          for (const id of local.current.keys()) if (!retained.has(id)) local.current.delete(id);
+          const isTombstone = m.status === 'recalled' || m.status === 'destroyed';
+          if (!isTombstone && deadline(m) <= now) {
+            removed.current.set(m.id, 'destroyed');
+            valid.push(tombstone(m, 'destroyed'));
+          } else valid.push(m);
         }
         if (before && box.current)
           anchor.current = box.current.scrollHeight - box.current.scrollTop;
         if (before || replace) older(page.length === 50 ? page.at(-1)?.createdAt : undefined);
         set((old) => {
-          // 重连以服务端为准，避免离线期间被撤回的历史消息继续显示。
           const base = replace ? [] : old;
           const current = new Map(base.map((m) => [m.id, m]));
           return merge(
@@ -191,10 +287,20 @@ export function Conversation({
               const prev = current.get(m.id);
               if (!prev) return m;
               const readCount = Math.max(prev.readCount, m.readCount);
+              // 编辑版本号、回复数、回应列表均以服务端最新元数据为准
+              if (m.editCount > prev.editCount) {
+                local.current.delete(m.id);
+                return { ...m, readCount };
+              }
               return prev.revealedAt || prev.revealedAt === m.revealedAt
-                ? readCount === prev.readCount
-                  ? prev
-                  : { ...prev, readCount }
+                ? {
+                    ...prev,
+                    readCount,
+                    replyCount: m.replyCount,
+                    reactions: m.reactions,
+                    editedAt: m.editedAt,
+                    editCount: m.editCount,
+                  }
                 : { ...m, readCount };
             }),
             removed.current,
@@ -217,6 +323,8 @@ export function Conversation({
     fail('');
     const token = ++syncVersion.current;
     updateGroup();
+    loadDirectory();
+    loadPins();
     if (room.group)
       void chat.groups
         .syncGroupSessionKeys(room.id)
@@ -224,7 +332,6 @@ export function Conversation({
         .catch((e) => {
           if (token === syncVersion.current) report(e);
         });
-    // 首屏还未落地时，反复重连不能持续作废已经在途的首屏。
     void load(undefined, !reconnected || !history.resetPending);
   }
 
@@ -246,6 +353,9 @@ export function Conversation({
         case 'keys':
           if (room.group && e.id === room.id) keys((v) => v + 1);
           break;
+        case 'user.updated':
+          loadDirectory();
+          break;
         case 'group.deleted':
           if (room.group && e.data.groupId === room.id) leave();
           break;
@@ -259,11 +369,55 @@ export function Conversation({
           updateGroup();
           break;
         case 'group.message.new':
-          if (room.group && e.data.groupId === room.id) void load();
+          if (room.group && e.data.groupId === room.id) {
+            if (!pinned.current && e.data.senderId !== self) setUnreadBelow((n) => n + 1);
+            void load();
+          }
           break;
         case 'message.new':
-          if (!room.group && (e.data.senderId === room.id || e.data.recipientId === room.id))
+          if (!room.group && (e.data.senderId === room.id || e.data.recipientId === room.id)) {
+            if (!pinned.current && e.data.senderId !== self) setUnreadBelow((n) => n + 1);
             void load();
+          }
+          break;
+        case 'pin.updated':
+          if (e.data.roomKey === roomKey(room)) loadPins();
+          break;
+        case 'group.message.edited':
+          if (room.group && e.data.groupId === room.id) {
+            local.current.delete(e.data.messageId);
+            void load();
+          }
+          break;
+        case 'message.edited':
+          if (!room.group && (e.data.senderId === room.id || e.data.recipientId === room.id)) {
+            local.current.delete(e.data.messageId);
+            void load();
+          }
+          break;
+        case 'group.message.reaction':
+          if (room.group && e.data.groupId === room.id) {
+            const { messageId, userId, emoji, active: isOn } = e.data;
+            set((old) =>
+              old.map((m) =>
+                m.id === messageId
+                  ? { ...m, reactions: applyReactionEvent(m.reactions, emoji, isOn, userId === self) }
+                  : m,
+              ),
+            );
+          }
+          break;
+        case 'message.reaction':
+          if (!room.group && (e.data.peerId === room.id || e.data.userId === room.id)) {
+            const { messageId, userId, emoji, active: isOn } = e.data;
+            set((old) =>
+              old.map((m) =>
+                m.id === messageId
+                  ? { ...m, reactions: applyReactionEvent(m.reactions, emoji, isOn, userId === self) }
+                  : m,
+              ),
+            );
+          }
           break;
         case 'group.message.read':
           if (room.group && e.data.groupId === room.id) {
@@ -304,32 +458,30 @@ export function Conversation({
     refresh();
     return () => {
       active.current = false;
+      clearTimeout(highlightTimer.current);
+      clearTimeout(stickyTimer.current);
       hub.listeners.delete(event);
-      local.current.clear();
-      reportedReads.current.clear();
     };
-  }, [hub, room.id]);
+  }, [hub, room.id, room.group, self, load, loadDirectory, loadPins]);
 
-  // 当前会话处于可见状态时，自动批量上报收到的普通消息已读，实时驱动发送方双勾与查看人数
+  // 自动上报当前可见会话中他人发送的普通消息为已查看（阅后即焚仅在真正 reveal 时统计）
   useEffect(() => {
     function reportVisibleReads() {
-      if (!active.current || document.visibilityState === 'hidden') return;
-      const unread = messages
+      if (document.visibilityState === 'hidden') return;
+      const pending = messages
         .filter(
           (m) =>
             m.senderId !== self &&
             m.burn.mode === 'off' &&
-            m.status !== 'recalled' &&
-            m.status !== 'destroyed' &&
+            (m.status === 'active' || m.status === 'viewed') &&
             !reportedReads.current.has(m.id),
         )
         .map((m) => m.id);
-      if (unread.length === 0) return;
-      const batch = unread.slice(-200);
-      for (const id of batch) reportedReads.current.add(id);
+      if (pending.length === 0) return;
+      for (const id of pending) reportedReads.current.add(id);
       const req = room.group
-        ? api.markGroupMessagesRead(room.id, batch)
-        : api.markMessagesRead(room.id, batch);
+        ? api.markGroupMessagesRead(room.id, pending)
+        : api.markMessagesRead(room.id, pending);
       void req
         .then(({ items }) => {
           if (!active.current || items.length === 0) return;
@@ -342,7 +494,7 @@ export function Conversation({
           );
         })
         .catch(() => {
-          for (const id of batch) reportedReads.current.delete(id);
+          for (const id of pending) reportedReads.current.delete(id);
         });
     }
     reportVisibleReads();
@@ -370,9 +522,33 @@ export function Conversation({
     return () => observer.disconnect();
   }, []);
 
+  const jumpToMessage = useCallback(
+    (id: string) => {
+      const target = list.current?.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(id)}"]`);
+      if (!target) {
+        hub.notify('目标消息尚未加载，请先点击顶部「加载更早消息」');
+        return;
+      }
+      target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      setHighlightedId(id);
+      clearTimeout(highlightTimer.current);
+      highlightTimer.current = setTimeout(() => setHighlightedId(''), 1800);
+    },
+    [hub],
+  );
+
+  // 支持从拷贝的消息链接自动定位并高亮
+  const jumpedTarget = useRef('');
+  useEffect(() => {
+    if (!targetMessageId || !ready || jumpedTarget.current === targetMessageId) return;
+    if (messages.some((m) => m.id === targetMessageId)) {
+      jumpedTarget.current = targetMessageId;
+      requestAnimationFrame(() => jumpToMessage(targetMessageId));
+    }
+  }, [targetMessageId, ready, messages, jumpToMessage]);
+
   function sent(m: Message, payload: Payload) {
     if (removed.current.has(m.id)) return;
-    // 发送完成后使正在返回的旧首屏失效，避免覆盖刚发出的消息。
     if (history.resetPending) void load(undefined, true);
     if (m.burn.mode === 'off') {
       local.current.set(m.id, payload);
@@ -380,8 +556,34 @@ export function Conversation({
     }
     pinned.current = true;
     setShowJump(false);
-    set((old) => merge(old, [m], removed.current));
+    set((old) => {
+      const next = merge(old, [m], removed.current);
+      // 同步递增被回复消息的 replyCount
+      if (!m.replyToId) return next;
+      return next.map((item) =>
+        item.id === m.replyToId ? { ...item, replyCount: item.replyCount + 1 } : item,
+      );
+    });
     hub.refresh();
+  }
+
+  function handleEdited(updated: Message, nextPayload: Payload) {
+    local.current.set(updated.id, nextPayload);
+    recordPayload(updated.id, nextPayload);
+    set((old) => old.map((m) => (m.id === updated.id ? updated : m)));
+    hub.notify('消息已编辑');
+  }
+
+  async function toggleReaction(m: Message, emoji: string) {
+    try {
+      const res =
+        'groupId' in m
+          ? await api.toggleGroupMessageReaction(m.groupId, m.id, emoji)
+          : await api.toggleMessageReaction(m.id, emoji);
+      set((old) => old.map((item) => (item.id === m.id ? { ...item, reactions: res.reactions } : item)));
+    } catch (e) {
+      hub.notify(explain(e));
+    }
   }
 
   function jumpToBottom() {
@@ -389,11 +591,273 @@ export function Conversation({
     if (!el) return;
     pinned.current = true;
     setShowJump(false);
+    setUnreadBelow(0);
     el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
   }
 
-  const names = new Map(group?.members.map((m) => [m.userId, m.username]));
+  const groupMemberMap = useMemo(
+    () => new Map(group?.members.map((m) => [m.userId, m])),
+    [group],
+  );
+
+  const nameOf = useCallback(
+    (userId: string) => {
+      if (userId === self) return userDisplayName(selfUser);
+      if (room.group) {
+        const gm = groupMemberMap.get(userId);
+        if (gm) return userDisplayName(gm);
+        const dir = userDirectory.get(userId);
+        return dir ? userDisplayName(dir) : '已离群成员';
+      }
+      return room.name;
+    },
+    [self, selfUser, room.group, room.name, groupMemberMap, userDirectory],
+  );
+
+  const avatarOf = useCallback(
+    (userId: string): string | null => {
+      if (userId === self) return selfUser.avatarId;
+      return (
+        groupMemberMap.get(userId)?.avatarId ??
+        userDirectory.get(userId)?.avatarId ??
+        (!room.group && userId === room.id ? (room.avatarId ?? null) : null)
+      );
+    },
+    [self, selfUser.avatarId, groupMemberMap, userDirectory, room.group, room.id, room.avatarId],
+  );
+
+  // 首次加载消息后定位「以下为未读消息」分割线
+  useEffect(() => {
+    if (unreadResolvedRef.current || !ready) return;
+    unreadResolvedRef.current = true;
+    const count = initialUnreadRef.current;
+    if (count <= 0) return;
+    const incoming = messages.filter(
+      (m) => m.senderId !== self && m.status !== 'recalled' && m.status !== 'destroyed',
+    );
+    const hit = incoming[Math.max(0, incoming.length - count)];
+    if (hit) setFirstUnreadId(hit.id);
+  }, [ready, messages, self]);
+
+  // 将当前会话最新的已解密消息摘要写入本地缓存供侧栏预览
+  useEffect(() => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i]!;
+      if (m.status === 'recalled' || m.status === 'destroyed' || m.burn.mode !== 'off') continue;
+      const p = resolvedPayloads.get(m.id);
+      if (!p) continue;
+      setRoomPreview(roomKey(room), {
+        text: payloadPreview(p),
+        sender: m.senderId === self ? '我' : nameOf(m.senderId),
+        at: m.createdAt,
+      });
+      break;
+    }
+  }, [messages, resolvedPayloads, room, self, nameOf]);
+
+  // 会话内关键词搜索（仅在本地已解密消息中匹配）
+  const searchMatches = useMemo(() => {
+    const q = searchTerm.trim().toLowerCase();
+    if (!searchOpen || !q) return [];
+    const hits: string[] = [];
+    for (const m of messages) {
+      if (m.status === 'recalled' || m.status === 'destroyed' || m.burn.mode !== 'off') continue;
+      const p = resolvedPayloads.get(m.id);
+      if (!p) continue;
+      const hay =
+        p.type === 'file'
+          ? `${p.attachment.filename} ${p.text ?? ''}`.toLowerCase()
+          : ('text' in p && p.text ? p.text : '').toLowerCase();
+      if (hay.includes(q)) hits.push(m.id);
+    }
+    return hits;
+  }, [searchOpen, searchTerm, messages, resolvedPayloads]);
+
+  const searchMatchSet = useMemo(() => new Set(searchMatches), [searchMatches]);
+
+  useEffect(() => {
+    if (!searchOpen) return;
+    requestAnimationFrame(() => searchInputRef.current?.focus());
+  }, [searchOpen]);
+
+  useEffect(() => {
+    setSearchIdx(searchMatches.length > 0 ? searchMatches.length - 1 : 0);
+  }, [searchTerm, searchMatches.length]);
+
+  function navigateSearch(delta: number) {
+    if (searchMatches.length === 0) return;
+    const next = (searchIdx + delta + searchMatches.length) % searchMatches.length;
+    setSearchIdx(next);
+    const id = searchMatches[next];
+    if (id) jumpToMessage(id);
+  }
+
+  // Esc 退出会话内搜索或多选模式
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (searchOpen) {
+        setSearchOpen(false);
+        setSearchTerm('');
+      } else if (selecting) {
+        exitSelectMode();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [searchOpen, selecting]);
+
+  const pinnedIdSet = useMemo(() => new Set(pins.map((p) => p.messageId)), [pins]);
+
+  async function togglePinMessage(m: Message) {
+    const isPinned = pinnedIdSet.has(m.id);
+    try {
+      if ('groupId' in m) {
+        if (isPinned) await api.unpinGroupMessage(m.groupId, m.id);
+        else await api.pinGroupMessage(m.groupId, m.id);
+      } else {
+        if (isPinned) await api.unpinMessage(m.id);
+        else await api.pinMessage(m.id);
+      }
+      loadPins();
+      hub.notify(isPinned ? '已取消置顶' : '已置顶该消息');
+    } catch (e) {
+      hub.notify(explain(e));
+    }
+  }
+
+  const editLastOwn = useCallback(() => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i]!;
+      if (m.senderId !== self || m.status !== 'active' || m.burn.mode !== 'off') continue;
+      const p = local.current.get(m.id) ?? resolvedPayloads.get(m.id);
+      if (!p || p.type === 'voice') continue;
+      setReplyTo(undefined);
+      setEditing({ message: m, payload: p });
+      return;
+    }
+  }, [messages, self, resolvedPayloads]);
+
+  const startReply = useCallback(
+    (m: Message, payload?: Payload) => {
+      setEditing(undefined);
+      setReplyTo({
+        id: m.id,
+        senderId: m.senderId,
+        senderName: nameOf(m.senderId),
+        preview: payloadPreview(payload ?? resolvedPayloads.get(m.id)),
+        type: payload?.type ?? 'text',
+      });
+    },
+    [nameOf, resolvedPayloads],
+  );
+
+  async function copyText(text: string, label = '已复制到剪贴板') {
+    try {
+      await navigator.clipboard.writeText(text);
+      hub.notify(label);
+    } catch {
+      hub.notify('剪贴板不可用');
+    }
+  }
+
+  function copyMessageLink(m: Message) {
+    const url = `${location.origin}${location.pathname}#/chat?room=${encodeURIComponent(roomKey(room))}&msg=${encodeURIComponent(m.id)}`;
+    void copyText(url, '已拷贝消息链接');
+  }
+
+  function toggleSelect(id: string) {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      if (next.size === 0) setSelecting(false);
+      return next;
+    });
+  }
+
+  function exitSelectMode() {
+    setSelecting(false);
+    setSelectedIds(new Set());
+  }
+
+  const selectedMessages = useMemo(
+    () => messages.filter((m) => selectedIds.has(m.id)),
+    [messages, selectedIds],
+  );
+
+  async function batchRecallSelected() {
+    const ownActive = selectedMessages.filter((m) => m.senderId === self && m.status === 'active');
+    if (ownActive.length === 0) return;
+    try {
+      for (const m of ownActive) {
+        if ('groupId' in m) await chat.groups.recallGroupMessage(m.groupId, m.id);
+        else await chat.recall(m.id);
+        gone(m.id, 'recalled');
+      }
+      hub.notify(`已撤回 ${ownActive.length} 条消息`);
+      hub.refresh();
+      exitSelectMode();
+    } catch (e) {
+      hub.notify(explain(e));
+    }
+  }
+
+  function batchCopySelected() {
+    const lines = selectedMessages
+      .map((m) => {
+        const p = resolvedPayloads.get(m.id);
+        const content = ('text' in (p ?? {}) && p && 'text' in p ? p.text : undefined) ?? (p ? payloadPreview(p) : '');
+        return content ? `${nameOf(m.senderId)}: ${content}` : '';
+      })
+      .filter(Boolean);
+    if (lines.length === 0) {
+      hub.notify('选中的消息没有可复制的文本');
+      return;
+    }
+    void copyText(lines.join('\n'), `已复制 ${lines.length} 条消息`);
+    exitSelectMode();
+  }
+
+  function batchForwardSelected() {
+    const payloads = selectedMessages
+      .filter((m) => m.burn.mode === 'off')
+      .map((m) => resolvedPayloads.get(m.id))
+      .filter((p): p is Payload => !!p);
+    if (payloads.length === 0) {
+      hub.notify('选中的消息中没有可转发的普通消息');
+      return;
+    }
+    setForwardPayloads(payloads);
+    exitSelectMode();
+  }
+
+  // 计算当前私聊是否被后台权限开关禁止（管理员与收藏夹不受限制）
+  let disabledReason: string | undefined;
+  if (!room.group && !room.saved && !isAdmin) {
+    const peerRole = room.peerRole ?? userDirectory.get(room.id)?.role;
+    if (peerRole === 'admin' && !permissions.allowMemberAdminChat) {
+      disabledReason = '管理员已关闭普通成员私聊管理员权限';
+    } else if (peerRole === 'user' && !permissions.allowMemberPrivateChat) {
+      disabledReason = '管理员已关闭普通成员互相私聊权限';
+    }
+  }
+
   const roomTitle = group?.name ?? room.name;
+  const roomAvatarId = room.group ? (group?.avatarId ?? room.avatarId) : (avatarOf(room.id) ?? room.avatarId);
+  const peerOnline = !room.group && !room.saved && hub.onlineIds.has(room.id);
+  const typingIds = hub.typingMap.get(roomKey(room));
+  const typingLabel = useMemo(() => {
+    if (!typingIds || typingIds.size === 0) return '';
+    if (!room.group) return '对方正在输入…';
+    const names = [...typingIds].slice(0, 2).map((id) => nameOf(id));
+    return `${names.join('、')}${typingIds.size > 2 ? ' 等' : ''} 正在输入…`;
+  }, [typingIds, room.group, nameOf]);
+
+  const activePin = pins[pinIdx] ?? pins[0];
+  const activePinPreview = activePin
+    ? payloadPreview(resolvedPayloads.get(activePin.messageId))
+    : '';
 
   return (
     <div data-conversation="true" className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
@@ -401,7 +865,7 @@ export function Conversation({
         className="chat-canvas relative flex min-h-0 min-w-0 flex-1 flex-col"
         aria-label={roomTitle}
       >
-        {/* 顶栏（Telegram Web A 中栏头部） */}
+        {/* 顶栏 */}
         <header className="z-10 flex h-15 shrink-0 items-center gap-1.5 border-b border-border/80 bg-card/95 px-2 backdrop-blur-md md:gap-2 md:px-4">
           <Button
             aria-label="返回会话列表"
@@ -415,21 +879,82 @@ export function Conversation({
           <button
             type="button"
             onClick={() => setInfoOpen((v) => !v)}
-            className="flex min-w-0 flex-1 items-center gap-3 rounded-xl px-1.5 py-1 text-left transition-colors hover:bg-muted/60"
+            className="flex min-w-0 flex-1 items-center gap-2.5 rounded-2xl px-1.5 py-1 text-left transition-colors hover:bg-muted/70"
           >
-            <EntityAvatar seed={room.id} name={roomTitle} group={room.group} size="sm" />
+            <span className="relative shrink-0">
+              {room.saved ? (
+                <span className="grid size-9 place-items-center rounded-full bg-gradient-to-br from-sky-500 to-blue-600 text-white shadow-xs">
+                  <Bookmark size={17} strokeWidth={2.1} />
+                </span>
+              ) : (
+                <EntityAvatar
+                  seed={room.id}
+                  name={roomTitle}
+                  avatarId={roomAvatarId}
+                  group={room.group}
+                  size="sm"
+                />
+              )}
+              {peerOnline && (
+                <span
+                  aria-label="在线"
+                  className="absolute right-0 bottom-0 size-2.5 rounded-full bg-emerald-500 ring-2 ring-card"
+                />
+              )}
+            </span>
             <div className="min-w-0 flex-1">
-              <h2 className="truncate text-[15px] leading-tight font-semibold">{roomTitle}</h2>
-              <p className="mt-0.5 truncate text-xs text-muted-foreground">
-                {group
-                  ? `${group.members.length} 名成员${group.autoClearDays ? ` · 每 ${group.autoClearDays} 天自动清空` : ''}`
-                  : '私聊'}
+              <h2 className="truncate text-[15px] font-semibold leading-tight" title={roomTitle}>
+                {roomTitle}
+              </h2>
+              <p
+                className={cn(
+                  'mt-0.5 truncate text-xs',
+                  typingLabel ? 'font-medium text-primary' : 'text-muted-foreground',
+                )}
+              >
+                {typingLabel ? (
+                  typingLabel
+                ) : room.saved ? (
+                  '个人加密备忘录'
+                ) : room.group ? (
+                  group ? (
+                    `${group.members.length} 名成员${group.autoClearDays ? ` · 每 ${group.autoClearDays} 天自动清空` : ''}`
+                  ) : (
+                    '加载群聊信息…'
+                  )
+                ) : peerOnline ? (
+                  <span className="inline-flex items-center gap-1.5 text-emerald-600 dark:text-emerald-400">
+                    <span className="size-1.5 rounded-full bg-emerald-500" />
+                    在线
+                  </span>
+                ) : (
+                  '私聊'
+                )}
               </p>
             </div>
           </button>
 
           <div className="flex shrink-0 items-center gap-0.5">
-            {!room.group && (
+            <Button
+              aria-label="搜索聊天记录"
+              title="搜索当前会话消息"
+              variant="ghost"
+              className={cn(
+                'size-11 min-h-0 min-w-0 rounded-full p-0 md:size-9',
+                searchOpen
+                  ? 'bg-accent text-primary'
+                  : 'text-muted-foreground hover:text-foreground',
+              )}
+              onClick={() => {
+                setSearchOpen((v) => {
+                  if (v) setSearchTerm('');
+                  return !v;
+                });
+              }}
+            >
+              <Search size={18} />
+            </Button>
+            {!room.group && !room.saved && (
               <Button
                 aria-label="核验设备安全码"
                 title="核验设备安全码"
@@ -473,6 +998,128 @@ export function Conversation({
 
         {verify && <Verify hub={hub} id={room.id} name={room.name} close={() => show(false)} />}
 
+        {/* Telegram 风格置顶消息常驻横幅 */}
+        {activePin && !searchOpen && (
+          <div className="z-10 flex items-center gap-2.5 border-b border-border/75 bg-card/94 px-3 py-1.5 backdrop-blur-md md:px-4">
+            <div className="flex flex-col gap-0.5 self-stretch py-0.5">
+              {pins.slice(0, 4).map((p, i) => (
+                <span
+                  key={p.messageId}
+                  className={cn(
+                    'w-[2.5px] flex-1 rounded-full transition-colors',
+                    i === pinIdx % Math.min(pins.length, 4) ? 'bg-primary' : 'bg-primary/30',
+                  )}
+                />
+              ))}
+            </div>
+            <button
+              type="button"
+              className="flex min-w-0 flex-1 flex-col text-left"
+              onClick={() => {
+                jumpToMessage(activePin.messageId);
+                if (pins.length > 1) setPinIdx((i) => (i + 1) % pins.length);
+              }}
+            >
+              <span className="flex items-center gap-1 text-[11.5px] font-semibold text-primary">
+                <Pin size={11} className="shrink-0" />
+                置顶消息
+                {pins.length > 1 && (
+                  <span className="font-normal opacity-80">
+                    （{pinIdx + 1}/{pins.length}）
+                  </span>
+                )}
+              </span>
+              <span className="truncate text-xs text-muted-foreground">{activePinPreview}</span>
+            </button>
+            <Button
+              type="button"
+              variant="ghost"
+              aria-label="取消置顶"
+              title="取消置顶"
+              className="size-7 min-h-0 min-w-0 shrink-0 rounded-full p-0 text-muted-foreground hover:text-foreground"
+              onClick={() => {
+                const targetMsg = messages.find((m) => m.id === activePin.messageId);
+                if (targetMsg) {
+                  void togglePinMessage(targetMsg);
+                } else {
+                  const req = room.group
+                    ? api.unpinGroupMessage(room.id, activePin.messageId)
+                    : api.unpinMessage(activePin.messageId);
+                  void req.then(loadPins).catch((e) => hub.notify(explain(e)));
+                }
+              }}
+            >
+              <X size={14} />
+            </Button>
+          </div>
+        )}
+
+        {/* 会话内消息搜索栏 */}
+        {searchOpen && (
+          <div className="tg-animate-in z-10 flex items-center gap-2 border-b border-border/75 bg-card/96 px-3 py-2 backdrop-blur-md md:px-4">
+            <Search size={15} className="shrink-0 text-muted-foreground" />
+            <input
+              ref={searchInputRef}
+              type="text"
+              aria-label="搜索会话内消息"
+              placeholder="搜索当前会话已解密消息…"
+              value={searchTerm}
+              onChange={(e) => setSearchTerm(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  navigateSearch(e.shiftKey ? -1 : 1);
+                } else if (e.key === 'Escape') {
+                  setSearchOpen(false);
+                  setSearchTerm('');
+                }
+              }}
+              className="h-8 min-w-0 flex-1 bg-transparent text-sm text-foreground outline-none placeholder:text-muted-foreground/75"
+            />
+            {searchTerm.trim() && (
+              <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
+                {searchMatches.length > 0
+                  ? `${searchIdx + 1} / ${searchMatches.length}`
+                  : '无匹配'}
+              </span>
+            )}
+            <div className="flex shrink-0 items-center gap-0.5">
+              <Button
+                type="button"
+                variant="ghost"
+                aria-label="上一条匹配"
+                disabled={searchMatches.length === 0}
+                className="size-7.5 min-h-0 min-w-0 rounded-full p-0"
+                onClick={() => navigateSearch(-1)}
+              >
+                <ChevronUp size={16} />
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                aria-label="下一条匹配"
+                disabled={searchMatches.length === 0}
+                className="size-7.5 min-h-0 min-w-0 rounded-full p-0"
+                onClick={() => navigateSearch(1)}
+              >
+                <ChevronDown size={16} />
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                aria-label="关闭搜索"
+                className="size-7.5 min-h-0 min-w-0 rounded-full p-0"
+                onClick={() => {
+                  setSearchOpen(false);
+                  setSearchTerm('');
+                }}
+              >
+                <X size={15} />
+              </Button>
+            </div>
+          </div>
+        )}
+
         {visibleError && (
           <div
             role="alert"
@@ -489,8 +1136,35 @@ export function Conversation({
           </div>
         )}
 
-        <Composer hub={hub} room={room} sent={sent}>
+        <Composer
+          hub={hub}
+          room={room}
+          groupMembers={group?.members}
+          replyTo={replyTo}
+          onCancelReply={() => setReplyTo(undefined)}
+          editing={editing}
+          onCancelEdit={() => setEditing(undefined)}
+          onEdited={handleEdited}
+          onEditLastOwn={editLastOwn}
+          disabledReason={disabledReason}
+          sent={sent}
+        >
           <div className="relative flex min-h-0 flex-1 flex-col">
+            {/* 滚动时吸顶悬浮的日期胶囊 */}
+            {stickyDate && (
+              <div
+                aria-hidden="true"
+                className={cn(
+                  'pointer-events-none absolute top-2.5 right-0 left-0 z-10 flex justify-center transition-opacity duration-200',
+                  showStickyDate ? 'opacity-100' : 'opacity-0',
+                )}
+              >
+                <span className="rounded-full bg-[var(--bubble-system)] px-3 py-1 text-[11.5px] font-medium text-[var(--bubble-system-text)] shadow-sm backdrop-blur-md">
+                  {stickyDate}
+                </span>
+              </div>
+            )}
+
             <div
               ref={box}
               className="min-h-0 flex-1 overflow-y-auto overscroll-contain [overflow-anchor:none]"
@@ -498,7 +1172,30 @@ export function Conversation({
                 const el = e.currentTarget;
                 const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
                 pinned.current = gap < 60;
+                if (gap < 60) setUnreadBelow(0);
                 setShowJump(gap > 260);
+
+                // 更新吸顶日期浮标
+                const markers = list.current?.querySelectorAll<HTMLElement>('[data-day-marker]');
+                if (markers && markers.length > 0) {
+                  const top = el.getBoundingClientRect().top + 18;
+                  let current = '';
+                  for (const marker of markers) {
+                    if (marker.getBoundingClientRect().top <= top) {
+                      current = marker.dataset.dayMarker ?? '';
+                    } else {
+                      break;
+                    }
+                  }
+                  if (current) {
+                    setStickyDate(current);
+                    setShowStickyDate(true);
+                    clearTimeout(stickyTimer.current);
+                    stickyTimer.current = setTimeout(() => setShowStickyDate(false), 1100);
+                  } else {
+                    setShowStickyDate(false);
+                  }
+                }
               }}
             >
               <div ref={list} className="mx-auto max-w-[46rem] px-3 py-4 md:px-5">
@@ -533,19 +1230,27 @@ export function Conversation({
                   const groupedTop = isSameCluster(prev, m);
                   const groupedBottom = isSameCluster(m, next);
                   const mine = m.senderId === self;
-                  const name = mine
-                    ? '我'
-                    : room.group
-                      ? (names.get(m.senderId) ?? '已离群成员')
-                      : room.name;
+                  const name = nameOf(m.senderId);
 
                   return (
                     <div key={m.id}>
                       {showDay && (
-                        <div className="my-3.5 flex justify-center">
+                        <div
+                          data-day-marker={dayLabel(m.createdAt)}
+                          className="my-3.5 flex justify-center"
+                        >
                           <span className="rounded-full bg-[var(--bubble-system)] px-3 py-1 text-[11.5px] font-medium text-[var(--bubble-system-text)] shadow-xs backdrop-blur-md">
                             {dayLabel(m.createdAt)}
                           </span>
+                        </div>
+                      )}
+                      {firstUnreadId === m.id && (
+                        <div className="my-3 flex items-center gap-3 px-2" role="separator">
+                          <span className="h-px flex-1 bg-primary/35" />
+                          <span className="rounded-full bg-primary/14 px-3 py-0.5 text-[11.5px] font-medium text-primary">
+                            以下为未读消息
+                          </span>
+                          <span className="h-px flex-1 bg-primary/35" />
                         </div>
                       )}
                       {m.status === 'recalled' || m.status === 'destroyed' ? (
@@ -555,17 +1260,32 @@ export function Conversation({
                           hub={hub}
                           m={m}
                           name={name}
+                          avatarId={avatarOf(m.senderId)}
                           mine={mine}
                           showSender={room.group && !mine && !groupedTop}
-                          showAvatar={room.group && !mine && !groupedBottom}
-                          reserveAvatar={room.group && !mine}
+                          showAvatar={!groupedBottom}
+                          reserveAvatar
                           groupedTop={groupedTop}
                           groupedBottom={groupedBottom}
                           initial={local.current.get(m.id)}
                           revision={revision}
+                          highlighted={highlightedId === m.id}
+                          searchMatch={searchMatchSet.has(m.id)}
+                          selecting={selecting}
+                          selected={selectedIds.has(m.id)}
                           gone={gone}
                           reload={load}
                           onResolved={recordPayload}
+                          onOpenMenu={(x, y, payload) =>
+                            setMenu({ message: m, payload: payload ?? resolvedPayloads.get(m.id), mine, x, y })
+                          }
+                          onQuickReply={(payload) => startReply(m, payload)}
+                          onReact={(emoji) => void toggleReaction(m, emoji)}
+                          onJumpTo={jumpToMessage}
+                          onViewReplies={(payload) =>
+                            setRepliesTarget({ message: m, payload: payload ?? resolvedPayloads.get(m.id) })
+                          }
+                          onToggleSelect={() => toggleSelect(m.id)}
                         />
                       )}
                     </div>
@@ -574,7 +1294,56 @@ export function Conversation({
               </div>
             </div>
 
-            {showJump && (
+            {/* 多选模式浮动操作条 */}
+            {selecting && (
+              <div className="tg-animate-in mx-auto mb-2 flex w-[calc(100%-1.5rem)] max-w-[46rem] items-center justify-between gap-2 rounded-2xl border border-border/75 bg-card/98 px-3.5 py-2 shadow-lg backdrop-blur-md">
+                <div className="flex items-center gap-2 text-sm font-medium">
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    aria-label="退出多选"
+                    className="size-8 min-h-0 min-w-0 rounded-full p-0"
+                    onClick={exitSelectMode}
+                  >
+                    <X size={16} />
+                  </Button>
+                  <span>已选 {selectedIds.size} 条</span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    className="h-8.5 min-h-0 rounded-xl px-3 text-xs"
+                    onClick={batchCopySelected}
+                  >
+                    <Copy size={13.5} />
+                    复制
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    className="h-8.5 min-h-0 rounded-xl px-3 text-xs"
+                    onClick={batchForwardSelected}
+                  >
+                    <Forward size={13.5} />
+                    转发
+                  </Button>
+                  {selectedMessages.some((m) => m.senderId === self && m.status === 'active') && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      className="h-8.5 min-h-0 rounded-xl border-destructive/35 px-3 text-xs text-destructive hover:bg-destructive/10"
+                      onClick={() => void batchRecallSelected()}
+                    >
+                      <Undo2 size={13.5} />
+                      撤回
+                    </Button>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {(showJump || unreadBelow > 0) && (
               <button
                 type="button"
                 aria-label="回到底部"
@@ -582,6 +1351,11 @@ export function Conversation({
                 onClick={jumpToBottom}
                 className="tg-animate-pop absolute right-4 bottom-3 z-20 grid size-10 place-items-center rounded-full border border-border/70 bg-card text-foreground shadow-lg transition-transform hover:scale-105"
               >
+                {unreadBelow > 0 && (
+                  <span className="absolute -top-2.5 left-1/2 -translate-x-1/2 rounded-full bg-primary px-1.5 py-0.5 text-[10.5px] leading-none font-semibold text-primary-foreground tabular-nums shadow-xs">
+                    {unreadBelow > 99 ? '99+' : unreadBelow}
+                  </span>
+                )}
                 <ArrowDown size={18} />
               </button>
             )}
@@ -589,7 +1363,7 @@ export function Conversation({
         </Composer>
       </section>
 
-      {/* Telegram Web A 风格右侧信息栏：宽屏内联三栏，中小屏抽屉覆盖 */}
+      {/* 右侧会话信息栏 */}
       {infoOpen && (
         <>
           <div className="hidden w-[328px] shrink-0 border-l border-border/80 xl:flex">
@@ -598,6 +1372,7 @@ export function Conversation({
               group={group}
               hub={hub}
               self={self}
+              selfRole={selfUser.role}
               messages={messages}
               payloads={resolvedPayloads}
               hasMoreHistory={!!cursor}
@@ -624,6 +1399,7 @@ export function Conversation({
                 group={group}
                 hub={hub}
                 self={self}
+                selfRole={selfUser.role}
                 messages={messages}
                 payloads={resolvedPayloads}
                 hasMoreHistory={!!cursor}
@@ -639,6 +1415,99 @@ export function Conversation({
             </div>
           </div>
         </>
+      )}
+
+      {/* Telegram 风格二级菜单 */}
+      {menu && (
+        <MessageContextMenu
+          state={menu}
+          isAdmin={isAdmin}
+          isPinned={pinnedIdSet.has(menu.message.id)}
+          onClose={() => setMenu(undefined)}
+          onReact={(emoji) => void toggleReaction(menu.message, emoji)}
+          onReply={() => startReply(menu.message, menu.payload)}
+          onViewReplies={() =>
+            setRepliesTarget({ message: menu.message, payload: menu.payload })
+          }
+          onTogglePin={() => void togglePinMessage(menu.message)}
+          onEdit={() => {
+            if (!menu.payload) return;
+            setReplyTo(undefined);
+            setEditing({ message: menu.message, payload: menu.payload });
+          }}
+          onViewEditHistory={() =>
+            setEditHistoryTarget({ message: menu.message, payload: menu.payload })
+          }
+          onCopyText={() => {
+            const txt = menu.payload && 'text' in menu.payload ? menu.payload.text : undefined;
+            if (txt) void copyText(txt, '已复制文本');
+          }}
+          onCopyLink={() => copyMessageLink(menu.message)}
+          onForward={() => {
+            if (menu.payload) setForwardPayloads([menu.payload]);
+          }}
+          onSelect={() => {
+            setSelecting(true);
+            setSelectedIds(new Set([menu.message.id]));
+          }}
+          onRecall={() => setRecallTarget(menu.message)}
+        />
+      )}
+
+      {/* 撤回确认弹窗 */}
+      {recallTarget && (
+        <Panel
+          title="撤回这条消息？"
+          hint="撤回后，对方与其他设备都将同步移除该消息内容。"
+          close={() => setRecallTarget(undefined)}
+          danger
+          label="撤回"
+          submit={async () => {
+            if ('groupId' in recallTarget) {
+              await chat.groups.recallGroupMessage(recallTarget.groupId, recallTarget.id);
+            } else {
+              await chat.recall(recallTarget.id);
+            }
+            gone(recallTarget.id, 'recalled');
+            hub.refresh();
+          }}
+        />
+      )}
+
+      {/* 管理员专属编辑历史弹窗 */}
+      {editHistoryTarget && isAdmin && (
+        <EditHistoryModal
+          hub={hub}
+          message={editHistoryTarget.message}
+          currentPayload={editHistoryTarget.payload}
+          close={() => setEditHistoryTarget(undefined)}
+        />
+      )}
+
+      {/* 转发弹窗 */}
+      {forwardPayloads && (
+        <ForwardModal
+          hub={hub}
+          rooms={rooms}
+          selfRole={selfUser.role}
+          permissions={permissions}
+          payloads={forwardPayloads}
+          close={() => setForwardPayloads(undefined)}
+        />
+      )}
+
+      {/* 回复列表抽屉 */}
+      {repliesTarget && (
+        <RepliesModal
+          target={repliesTarget.message}
+          targetPayload={repliesTarget.payload}
+          replies={messages.filter((m) => m.replyToId === repliesTarget.message.id)}
+          resolvedPayloads={resolvedPayloads}
+          nameOf={nameOf}
+          avatarOf={avatarOf}
+          onJump={jumpToMessage}
+          close={() => setRepliesTarget(undefined)}
+        />
       )}
     </div>
   );
@@ -657,10 +1526,7 @@ function TombstoneBubble({ m, name, mine }: { m: Message; name: string; mine: bo
         : '一条阅后即焚消息已销毁';
 
   return (
-    <article
-      data-status={m.status}
-      className="my-2 flex justify-center"
-    >
+    <article data-status={m.status} className="my-2 flex justify-center">
       <div
         role="status"
         className="inline-flex items-center gap-2 rounded-full bg-[var(--bubble-system)] px-3.5 py-1 text-xs text-[var(--bubble-system-text)] backdrop-blur-md"

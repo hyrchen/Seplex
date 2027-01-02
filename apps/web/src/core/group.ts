@@ -6,10 +6,11 @@ import {
   type RetentionPolicy,
   type GroupDetail,
   type GroupMessageListItem,
+  type GroupMessageMeta,
   type MessageEnvelopeInput,
 } from '@seplex/shared';
 import type { ApiClient, WsEvent } from './api.js';
-import type { Payload, payloadSchema } from './messaging.js';
+import { extractAttachmentIds, type Payload, type payloadSchema } from './messaging.js';
 import type { OlmDevice } from './olm.js';
 import type { Envelope } from './types.js';
 import type { Storage, LocalDevice, GroupUpdate } from './storage.js';
@@ -24,6 +25,7 @@ export interface GroupSend {
   burn?: BurnPolicy;
   retention?: RetentionPolicy;
   attachmentIds?: string[];
+  replyToId?: string | null;
 }
 export function needsRotation(state: {
   createdAt: number;
@@ -206,13 +208,7 @@ export async function createGroupMessaging(ctx: {
     const global = (await db.preference()) ?? { mode: 'forever' },
       pref = await db.preference('group:' + groupId);
     resolveRetention(global, pref, input.retention);
-    const attachmentIds =
-      payload.type === 'text'
-        ? []
-        : [
-            payload.attachment.attachmentId,
-            ...(payload.attachment.thumbnail ? [payload.attachment.thumbnail.attachmentId] : []),
-          ];
+    const attachmentIds = extractAttachmentIds(payload);
     if (
       input.attachmentIds &&
       JSON.stringify([...input.attachmentIds].sort()) !== JSON.stringify([...attachmentIds].sort())
@@ -243,8 +239,63 @@ export async function createGroupMessaging(ctx: {
         burn,
         retention,
         attachmentIds,
+        ...(input.replyToId ? { replyToId: input.replyToId } : {}),
       })
     ).message;
+  }
+  async function editMessage(m: GroupMessageMeta, input: Payload) {
+    if (m.burn.mode !== 'off' || m.status !== 'active') throw new Error('该消息不支持编辑');
+    const payload = ctx.schema.parse(input);
+    const group = await current(m.groupId);
+    let out = await db.getOutbound(m.groupId, senderDeviceId);
+    if (
+      !out ||
+      needsRotation({ ...out, membershipChanged: out.membership !== membership(group) })
+    ) {
+      out = await rotate(group);
+      if (out.membership !== membership(await current(m.groupId)))
+        throw new Error('群成员已变化，请重新编辑');
+    }
+    const { ciphertext, sessionId, pickle, messageIndex } = megolm.encrypt(
+      out,
+      JSON.stringify({
+        payload,
+        burn: m.burn,
+        retention: m.retention,
+        groupId: m.groupId,
+        senderDeviceId,
+      }),
+    );
+    await saveGroup({ outbound: { ...out, pickle, messageCount: messageIndex + 1 } });
+    return (
+      await api.editGroupMessage(m.groupId, m.id, {
+        senderDeviceId,
+        sessionId,
+        ciphertext,
+      })
+    ).message;
+  }
+  async function editHistory(m: GroupMessageMeta) {
+    const { edits } = await api.groupMessageEdits(m.groupId, m.id);
+    const results: Array<{ version: number; editedAt: string; payload: Payload | null }> = [];
+    for (const item of edits) {
+      let payload: Payload | null = null;
+      try {
+        const inbound = await db.getInbound(m.groupId, item.senderDeviceId, item.sessionId);
+        if (inbound && inbound.senderId === m.senderId) {
+          const { plaintext, session } = megolm.decrypt(inbound, item.ciphertext, m.id);
+          const decoded = content.parse(JSON.parse(plaintext));
+          if (decoded.groupId === m.groupId && decoded.senderDeviceId === item.senderDeviceId) {
+            payload = decoded.payload;
+            await saveGroup({ inbound: session });
+          }
+        }
+      } catch {
+        payload = null;
+      }
+      results.push({ version: item.version, editedAt: item.editedAt, payload });
+    }
+    return results;
   }
   const content = z.object({
     payload: ctx.schema,
@@ -336,6 +387,8 @@ export async function createGroupMessaging(ctx: {
   }
   return {
     sendGroupMessage: (input: GroupSend) => run(() => send(input)),
+    editGroupMessage: (m: GroupMessageMeta, input: Payload) => run(() => editMessage(m, input)),
+    groupMessageEditHistory: (m: GroupMessageMeta) => run(() => editHistory(m)),
     syncGroupSessionKeys: (id: string) => run(() => sync(id)),
     rotateOutboundSession: (id: string) =>
       run(async () => (await rotate(await current(id))).sessionId),

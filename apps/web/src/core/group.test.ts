@@ -10,7 +10,9 @@ const now = new Date().toISOString();
 const group: GroupDetail = {
   id: 'g',
   name: '群',
+  description: null,
   ownerId: 'a',
+  avatarId: null,
   autoClearDays: null,
   createdAt: now,
   members: [],
@@ -19,6 +21,9 @@ function member(id: string, identityKey: string): GroupDetail['members'][number]
   return {
     userId: id,
     username: id,
+    displayName: null,
+    bio: null,
+    avatarId: null,
     role: id === 'a' ? 'owner' : 'member',
     joinedAt: now,
     devices: [{ id, name: id, identityKey, createdAt: now }],
@@ -113,14 +118,19 @@ async function room() {
         id: crypto.randomUUID(),
         groupId,
         senderId: id,
+        replyToId: body.replyToId ?? null,
+        replyCount: 0,
         status: 'active',
         createdAt: now,
+        editedAt: null,
+        editCount: 0,
         expiresAt: null,
         revealedAt: null,
         recalledAt: null,
         destroyedAt: null,
         hasAttachments: !!body.attachmentIds?.length,
         readCount: 1,
+        reactions: [],
       };
       messages.push(message);
       return { message };
@@ -171,7 +181,7 @@ async function room() {
       remove = vi.fn();
     const chat = await openMessaging(
       api,
-      { id, username: id, role: 'user' },
+      { id, username: id, displayName: null, bio: null, role: 'user', avatarId: null },
       id,
       remove,
       error,

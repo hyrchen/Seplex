@@ -334,4 +334,106 @@ describe('群聊服务端', () => {
       );
     });
   });
+
+  it('群消息支持引用回复计数、编辑归档、仅管理员查看编辑历史与表情回应', async () => {
+    const eventsA = await listen(a);
+    const eventsB = await listen(b);
+    const firstUrl = await send({ ciphertext: 'djE=' });
+    const firstId = firstUrl.split('/').pop()!;
+
+    // 引用回复增加原消息 replyCount
+    const replyUrl = await send({ ciphertext: 'cmVwbHk=', replyToId: firstId });
+    const replyId = replyUrl.split('/').pop()!;
+    const list1 = (await call(a, 'GET', url + '/messages', 200)) as {
+      messages: Array<{ id: string; replyToId: string | null; replyCount: number }>;
+    };
+    expect(list1.messages).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: firstId, replyCount: 1 }),
+        expect.objectContaining({ id: replyId, replyToId: firstId }),
+      ]),
+    );
+
+    // 仅发送者可编辑，编辑归档旧密文并推送 group.message.edited
+    await call(b, 'PATCH', firstUrl, 403, {
+      senderDeviceId: b.deviceId,
+      sessionId: 'session',
+      ciphertext: 'aGFjaw==',
+    });
+    const edited = await call(a, 'PATCH', firstUrl, 200, {
+      senderDeviceId: a.deviceId,
+      sessionId: 'session',
+      ciphertext: 'djI=',
+    });
+    expect(edited).toMatchObject({ message: { id: firstId, editCount: 1 } });
+
+    // 编辑历史仅管理员（a）可看，普通成员（b）返回 403
+    await call(b, 'GET', firstUrl + '/edits', 403);
+    const hist = await call(a, 'GET', firstUrl + '/edits', 200);
+    expect(hist).toMatchObject({
+      edits: [{ version: 1, ciphertext: 'djE=' }],
+    });
+
+    // 表情回应可切换并广播 group.message.reaction
+    const reactOn = await call(b, 'POST', firstUrl + '/reactions', 200, { emoji: '❤️' });
+    expect(reactOn).toEqual({
+      active: true,
+      reactions: [{ emoji: '❤️', count: 1, reacted: true }],
+    });
+    const reactOff = await call(b, 'POST', firstUrl + '/reactions', 200, { emoji: '❤️' });
+    expect(reactOff).toEqual({ active: false, reactions: [] });
+
+    await vi.waitFor(() => {
+      expect(eventsB.some((e) => e.type === 'group.message.edited')).toBe(true);
+      expect(eventsA.some((e) => e.type === 'group.message.reaction')).toBe(true);
+    });
+  });
+
+  it('群简介、群未读计数、置顶消息与 group.typing 转发', async () => {
+    const wsA = new WebSocket(s.wsUrl + '/ws', { headers: { cookie: a.cookie! } });
+    const eventsA: Array<{ type: string; data: Record<string, unknown> }> = [];
+    wsA.on('message', (raw) => eventsA.push(JSON.parse(String(raw))));
+    await once(wsA, 'open');
+
+    const wsB = new WebSocket(s.wsUrl + '/ws', { headers: { cookie: b.cookie! } });
+    const eventsB: Array<{ type: string; data: Record<string, unknown> }> = [];
+    wsB.on('message', (raw) => eventsB.push(JSON.parse(String(raw))));
+    await once(wsB, 'open');
+
+    // 更新群简介
+    const updated = await call(a, 'PATCH', url, 200, { description: '核心研发讨论群' });
+    expect(updated).toMatchObject({ group: { description: '核心研发讨论群' } });
+
+    // 发送群消息 -> b 未读计数为 1 -> 置顶 -> 取消置顶
+    const msgUrl = await send();
+    const msgId = msgUrl.split('/').pop()!;
+    const groupsForB = await call(b, 'GET', '/api/groups', 200);
+    expect(groupsForB).toMatchObject({
+      groups: [{ description: '核心研发讨论群', unreadCount: 1 }],
+    });
+
+    await call(a, 'POST', msgUrl + '/pin', 200);
+    const pins = await call(b, 'GET', url + '/pins', 200);
+    expect(pins).toMatchObject({ pins: [{ messageId: msgId }] });
+    await call(b, 'DELETE', msgUrl + '/pin', 200);
+    expect(await call(a, 'GET', url + '/pins', 200)).toEqual({ pins: [] });
+
+    // group.typing 仅转发给群内其他成员
+    const groupId = url.split('/').pop()!;
+    wsB.send(JSON.stringify({ type: 'group.typing', data: { groupId } }));
+    await vi.waitFor(() => {
+      expect(
+        eventsA.some(
+          (e) =>
+            e.type === 'group.typing' &&
+            e.data.groupId === groupId &&
+            e.data.fromUserId === b.id,
+        ),
+      ).toBe(true);
+      expect(eventsB.some((e) => e.type === 'pin.updated')).toBe(true);
+    });
+
+    wsA.close();
+    wsB.close();
+  });
 });

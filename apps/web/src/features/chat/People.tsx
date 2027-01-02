@@ -1,24 +1,31 @@
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, useRef } from 'react';
 import {
   GROUP_AUTO_CLEAR_DAYS_MAX,
   GROUP_AUTO_CLEAR_DAYS_MIN,
   type GroupDetail,
+  type MemberPermissions,
+  type UserRole,
 } from '@seplex/shared';
 import {
   ArrowLeft,
+  Bookmark,
+  Camera,
   Check,
   ChevronRight,
   Clock,
   Copy,
   Ellipsis,
   ExternalLink,
+  FileText,
   Flame,
   Image as ImageIcon,
   Link2,
   LogOut,
+  Mic,
   Pencil,
   Search,
   ShieldCheck,
+  Trash2,
   UserMinus,
   UserPlus,
   Users,
@@ -26,8 +33,9 @@ import {
   X,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
-import { EntityAvatar } from '@/components/ui/entity-avatar';
+import { EntityAvatar, prepareAvatarBlob } from '@/components/ui/entity-avatar';
 import { Input } from '@/components/ui/input';
+import { Textarea } from '@/components/ui/textarea';
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -35,11 +43,18 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { api } from '@/lib/device';
-import { explain, formatDateTime } from '@/lib/account';
+import { explain, formatDateTime, userDisplayName } from '@/lib/account';
 import type { Payload } from '@/core/messaging';
 import { cn } from '@/lib/utils';
 import { add, createGroup, remove, rename, updateGroup } from './groups';
-import { MediaTile, type MediaPayload } from './Media';
+import {
+  FileCard,
+  MediaTile,
+  VoicePlayer,
+  type FilePayload,
+  type VisualMedia,
+  type VoicePayload,
+} from './Media';
 import type { Hub, Room, Person, Message } from './model';
 import { Panel } from './Panel';
 import { Verify } from './Verify';
@@ -75,7 +90,12 @@ export function autoClearLabel(days: number | null | undefined): string {
   return days ? `每 ${days} 天自动清空` : '不自动清空';
 }
 
-type Picker = { self: string; close: () => void } & (
+type Picker = {
+  self: string;
+  selfRole?: UserRole;
+  permissions?: MemberPermissions;
+  close: () => void;
+} & (
   | { mode: 'create' | 'direct'; enter: (room: Room) => void }
   | { mode: 'add'; group: GroupDetail; updated: () => void }
 );
@@ -104,11 +124,20 @@ export function People(props: Picker) {
   }, [attempt]);
 
   const term = filter.trim().toLowerCase();
+  const canDirectTarget = (u: Person) => {
+    if (props.mode !== 'direct' || props.selfRole === 'admin' || !props.permissions) return true;
+    return u.role === 'admin'
+      ? props.permissions.allowMemberAdminChat
+      : props.permissions.allowMemberPrivateChat;
+  };
   const list = users?.filter(
     (u) =>
       u.id !== props.self &&
+      canDirectTarget(u) &&
       (props.mode !== 'add' || !props.group.members.some((m) => m.userId === u.id)) &&
-      (!term || u.username.toLowerCase().includes(term)),
+      (!term ||
+        u.username.toLowerCase().includes(term) ||
+        (u.displayName ?? '').toLowerCase().includes(term)),
   );
   const title = { create: '创建群聊', direct: '发起私聊', add: '添加成员' }[props.mode];
 
@@ -188,20 +217,39 @@ export function People(props: Picker) {
         ) : (
           list.map((u) => {
             const checked = ids.includes(u.id);
+            const label = userDisplayName(u);
             return props.mode === 'direct' ? (
               <button
                 type="button"
                 key={u.id}
                 className="flex min-h-12 w-full items-center gap-3 rounded-2xl px-2.5 py-2 text-left transition-colors hover:bg-muted/80"
-                onClick={() => props.enter({ group: false, id: u.id, name: u.username })}
+                onClick={() =>
+                  props.enter({
+                    group: false,
+                    id: u.id,
+                    name: label,
+                    displayName: u.displayName,
+                    bio: u.bio,
+                    avatarId: u.avatarId,
+                    peerRole: u.role,
+                  })
+                }
               >
-                <EntityAvatar seed={u.id} name={u.username} size="sm" />
+                <EntityAvatar seed={u.id} name={label} avatarId={u.avatarId} size="sm" />
                 <span className="min-w-0 flex-1">
-                  <span className="block truncate font-medium" title={u.username}>
-                    {u.username}
+                  <span className="flex items-center gap-1.5">
+                    <span className="truncate font-medium" title={label}>
+                      {label}
+                    </span>
+                    {u.role === 'admin' && (
+                      <span className="shrink-0 rounded bg-accent px-1.5 py-0.5 text-[10px] font-medium text-accent-foreground">
+                        管理员
+                      </span>
+                    )}
                   </span>
-                  <span className="block text-xs text-muted-foreground">
-                    {u.devices.length} 台活跃设备
+                  <span className="block truncate text-xs text-muted-foreground">
+                    {u.displayName ? `@${u.username} · ` : ''}
+                    {u.bio ? u.bio : `${u.devices.length} 台活跃设备`}
                   </span>
                 </span>
               </button>
@@ -221,12 +269,13 @@ export function People(props: Picker) {
                     pick(e.target.checked ? [...ids, u.id] : ids.filter((id) => id !== u.id))
                   }
                 />
-                <EntityAvatar seed={u.id} name={u.username} size="sm" />
+                <EntityAvatar seed={u.id} name={label} avatarId={u.avatarId} size="sm" />
                 <span className="min-w-0 flex-1">
-                  <span className="block truncate font-medium" title={u.username}>
-                    {u.username}
+                  <span className="block truncate font-medium" title={label}>
+                    {label}
                   </span>
-                  <span className="block text-xs text-muted-foreground">
+                  <span className="block truncate text-xs text-muted-foreground">
+                    {u.displayName ? `@${u.username} · ` : ''}
                     {u.devices.length} 台活跃设备
                   </span>
                 </span>
@@ -355,7 +404,7 @@ export function GroupAutoClearPanel({
   );
 }
 
-type SharedCategory = 'images' | 'videos' | 'links' | 'burns';
+type SharedCategory = 'images' | 'videos' | 'files' | 'links' | 'voices' | 'burns';
 
 /**
  * Telegram Desktop 风格的右侧详情栏（含分类共享内容统计与单独查看 + 单群定时清空设置）
@@ -365,6 +414,7 @@ export function RoomInfoPanel({
   group,
   hub,
   self,
+  selfRole,
   messages,
   payloads,
   hasMoreHistory,
@@ -378,6 +428,7 @@ export function RoomInfoPanel({
   group?: GroupDetail;
   hub: Hub;
   self: string;
+  selfRole: UserRole;
   messages: Message[];
   payloads: ReadonlyMap<string, Payload>;
   hasMoreHistory: boolean;
@@ -387,26 +438,61 @@ export function RoomInfoPanel({
   updated: () => void;
   close: () => void;
 }) {
-  const [panel, show] = useState<'rename' | 'add' | 'remove' | 'leave' | 'verify' | 'clear'>(),
+  const [panel, show] = useState<'rename' | 'desc' | 'add' | 'remove' | 'leave' | 'verify' | 'clear'>(),
     [name, change] = useState(''),
+    [descDraft, setDescDraft] = useState(''),
     [target, choose] = useState(''),
     [activeCategory, setActiveCategory] = useState<SharedCategory | null>(null),
-    [copiedUrl, setCopiedUrl] = useState('');
+    [copiedUrl, setCopiedUrl] = useState(''),
+    [avatarBusy, setAvatarBusy] = useState(false);
+  const avatarPicker = useRef<HTMLInputElement>(null);
 
   const owner = !!group && group.ownerId === self;
+  const canEditAvatar = !!group && (owner || selfRole === 'admin');
   const member = group?.members.find((m) => m.userId === target);
   const closeModal = () => show(undefined);
 
+  async function uploadGroupAvatar(file: File) {
+    if (!group) return;
+    setAvatarBusy(true);
+    try {
+      const blob = await prepareAvatarBlob(file);
+      await api.uploadGroupAvatar(group.id, blob);
+      hub.notify('群头像已更新');
+      updated();
+    } catch (e) {
+      hub.notify(explain(e));
+    } finally {
+      setAvatarBusy(false);
+    }
+  }
+
+  async function clearGroupAvatar() {
+    if (!group) return;
+    setAvatarBusy(true);
+    try {
+      await api.deleteGroupAvatar(group.id);
+      hub.notify('已移除群头像');
+      updated();
+    } catch (e) {
+      hub.notify(explain(e));
+    } finally {
+      setAvatarBusy(false);
+    }
+  }
+
   const memberNames = useMemo(
-    () => new Map(group?.members.map((m) => [m.userId, m.username])),
+    () => new Map(group?.members.map((m) => [m.userId, userDisplayName(m)])),
     [group],
   );
 
   // 汇总当前会话中已加载并解码的各类共享内容
   const shared = useMemo(() => {
-    const images: Array<{ id: string; media: MediaPayload; sender: string; createdAt: string }> = [];
-    const videos: Array<{ id: string; media: MediaPayload; sender: string; createdAt: string }> = [];
+    const images: Array<{ id: string; media: VisualMedia; sender: string; createdAt: string }> = [];
+    const videos: Array<{ id: string; media: VisualMedia; sender: string; createdAt: string }> = [];
+    const files: Array<{ id: string; file: FilePayload; sender: string; createdAt: string }> = [];
     const links: Array<{ id: string; url: string; sender: string; createdAt: string }> = [];
+    const voices: Array<{ id: string; voice: VoicePayload; sender: string; createdAt: string }> = [];
     const burns: Array<{ m: Message; sender: string }> = [];
 
     for (let i = messages.length - 1; i >= 0; i--) {
@@ -427,31 +513,41 @@ export function RoomInfoPanel({
       if (!p) continue;
       if (p.type === 'image') {
         images.push({ id: m.id, media: p, sender, createdAt: m.createdAt });
-        if (p.text) {
-          for (const url of extractLinks(p.text)) {
-            links.push({ id: `${m.id}-${url}`, url, sender, createdAt: m.createdAt });
-          }
-        }
+      } else if (p.type === 'album') {
+        p.attachments.forEach((attachment, idx) => {
+          images.push({
+            id: `${m.id}-${idx}`,
+            media: { type: 'image', attachment },
+            sender,
+            createdAt: m.createdAt,
+          });
+        });
       } else if (p.type === 'video') {
         videos.push({ id: m.id, media: p, sender, createdAt: m.createdAt });
-        if (p.text) {
-          for (const url of extractLinks(p.text)) {
-            links.push({ id: `${m.id}-${url}`, url, sender, createdAt: m.createdAt });
-          }
-        }
-      } else if (p.type === 'text') {
+      } else if (p.type === 'file') {
+        files.push({ id: m.id, file: p, sender, createdAt: m.createdAt });
+      } else if (p.type === 'voice') {
+        voices.push({ id: m.id, voice: p, sender, createdAt: m.createdAt });
+      }
+      if ('text' in p && p.text) {
         for (const url of extractLinks(p.text)) {
           links.push({ id: `${m.id}-${url}`, url, sender, createdAt: m.createdAt });
         }
       }
     }
-    return { images, videos, links, burns };
+    return { images, videos, files, links, voices, burns };
   }, [messages, payloads, memberNames, room.group, room.name, self]);
 
   function editName() {
     if (!group) return;
     change(group.name);
     show('rename');
+  }
+
+  function editDesc() {
+    if (!group) return;
+    setDescDraft(group.description ?? '');
+    show('desc');
   }
 
   async function copyUrl(url: string) {
@@ -472,14 +568,18 @@ export function RoomInfoPanel({
   }> = [
     { id: 'images', Icon: ImageIcon, label: `${shared.images.length} 张图片`, count: shared.images.length },
     { id: 'videos', Icon: Video, label: `${shared.videos.length} 段视频`, count: shared.videos.length },
+    { id: 'files', Icon: FileText, label: `${shared.files.length} 个文件`, count: shared.files.length },
     { id: 'links', Icon: Link2, label: `${shared.links.length} 条分享的链接`, count: shared.links.length },
+    { id: 'voices', Icon: Mic, label: `${shared.voices.length} 条语音消息`, count: shared.voices.length },
     { id: 'burns', Icon: Flame, label: `${shared.burns.length} 条阅后即焚`, count: shared.burns.length },
   ];
 
   const categoryTitles: Record<SharedCategory, string> = {
     images: `图片（${shared.images.length}）`,
     videos: `视频（${shared.videos.length}）`,
+    files: `文件（${shared.files.length}）`,
     links: `分享的链接（${shared.links.length}）`,
+    voices: `语音消息（${shared.voices.length}）`,
     burns: `阅后即焚（${shared.burns.length}）`,
   };
 
@@ -623,6 +723,43 @@ export function RoomInfoPanel({
               </ul>
             ))}
 
+          {activeCategory === 'files' &&
+            (shared.files.length === 0 ? (
+              <p className="py-12 text-center text-sm text-muted-foreground">当前暂无文件</p>
+            ) : (
+              <ul className="space-y-2">
+                {shared.files.map((item) => (
+                  <li key={item.id} className="space-y-1">
+                    <FileCard file={item.file} compact />
+                    <div className="flex items-center justify-between px-1 text-[11px] text-muted-foreground">
+                      <span>{item.sender}</span>
+                      <span className="tabular-nums">{formatDateTime(item.createdAt)}</span>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            ))}
+
+          {activeCategory === 'voices' &&
+            (shared.voices.length === 0 ? (
+              <p className="py-12 text-center text-sm text-muted-foreground">当前暂无语音消息</p>
+            ) : (
+              <ul className="space-y-2">
+                {shared.voices.map((item) => (
+                  <li
+                    key={item.id}
+                    className="rounded-2xl border border-border/70 bg-muted/35 p-3"
+                  >
+                    <VoicePlayer voice={item.voice} />
+                    <div className="mt-1.5 flex items-center justify-between text-[11px] text-muted-foreground">
+                      <span>{item.sender}</span>
+                      <span className="tabular-nums">{formatDateTime(item.createdAt)}</span>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            ))}
+
           {activeCategory === 'burns' &&
             (shared.burns.length === 0 ? (
               <p className="py-12 text-center text-sm text-muted-foreground">
@@ -658,20 +795,87 @@ export function RoomInfoPanel({
         <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
           {/* 头部头像与基本信息 */}
           <div className="flex flex-col items-center border-b border-border/70 px-5 py-6 text-center">
-            <EntityAvatar
-              seed={room.id}
-              name={group?.name ?? room.name}
-              group={room.group}
-              size="xl"
-            />
+            <div className="relative">
+              {room.saved ? (
+                <span className="grid size-18 place-items-center rounded-full bg-gradient-to-br from-sky-500 to-blue-600 text-white shadow-sm">
+                  <Bookmark size={30} strokeWidth={2.1} />
+                </span>
+              ) : (
+                <EntityAvatar
+                  seed={room.id}
+                  name={group?.name ?? room.name}
+                  avatarId={group ? group.avatarId : room.avatarId}
+                  group={room.group}
+                  size="xl"
+                />
+              )}
+              {canEditAvatar && (
+                <>
+                  <input
+                    ref={avatarPicker}
+                    type="file"
+                    accept="image/png,image/jpeg,image/webp"
+                    className="sr-only"
+                    aria-label="上传群头像"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      e.target.value = '';
+                      if (f) void uploadGroupAvatar(f);
+                    }}
+                  />
+                  <button
+                    type="button"
+                    disabled={avatarBusy}
+                    title="更换群头像"
+                    aria-label="更换群头像"
+                    onClick={() => avatarPicker.current?.click()}
+                    className="absolute -right-1 -bottom-1 grid size-7 place-items-center rounded-full border-2 border-card bg-primary text-primary-foreground shadow-sm transition-transform hover:scale-105 disabled:opacity-50"
+                  >
+                    <Camera size={13} />
+                  </button>
+                </>
+              )}
+            </div>
             <h4 className="mt-3.5 max-w-full truncate text-lg font-bold">
               {group?.name ?? room.name}
             </h4>
             <p className="mt-1 text-xs text-muted-foreground">
-              {room.group ? `${group ? group.members.length : '…'} 名成员` : '私聊联系人'}
+              {room.saved
+                ? '个人加密备忘录'
+                : room.group
+                  ? `${group ? group.members.length : '…'} 名成员`
+                  : '私聊联系人'}
             </p>
+            {(room.group ? group?.description : room.bio) && (
+              <p className="mt-2.5 w-full rounded-xl bg-muted/50 px-3 py-2 text-left text-xs leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">
+                {room.group ? group?.description : room.bio}
+              </p>
+            )}
+            {canEditAvatar && (
+              <div className="mt-2 flex items-center gap-3">
+                <button
+                  type="button"
+                  onClick={editDesc}
+                  className="inline-flex items-center gap-1 text-xs text-primary hover:underline"
+                >
+                  <Pencil size={11.5} />
+                  {group?.description ? '编辑群简介' : '添加群简介'}
+                </button>
+                {group?.avatarId && (
+                  <button
+                    type="button"
+                    disabled={avatarBusy}
+                    onClick={() => void clearGroupAvatar()}
+                    className="inline-flex items-center gap-1 text-xs text-muted-foreground transition-colors hover:text-destructive"
+                  >
+                    <Trash2 size={12} />
+                    移除群头像
+                  </button>
+                )}
+              </div>
+            )}
 
-            {!room.group && (
+            {!room.group && !room.saved && (
               <Button
                 variant="outline"
                 className="mt-4 w-full rounded-2xl"
@@ -762,56 +966,64 @@ export function RoomInfoPanel({
                 <span className="font-normal">点击可核验设备</span>
               </div>
               <ul className="space-y-0.5">
-                {group.members.map((m) => (
-                  <li key={m.userId} className="flex items-center gap-1">
-                    <button
-                      type="button"
-                      className="flex min-h-12 min-w-0 flex-1 items-center gap-2.5 rounded-2xl px-2 py-1.5 text-left transition-colors hover:bg-muted/80"
-                      onClick={() => {
-                        choose(m.userId);
-                        show('verify');
-                      }}
-                    >
-                      <EntityAvatar seed={m.userId} name={m.username} size="sm" />
-                      <span className="min-w-0 flex-1">
-                        <span className="flex items-center gap-1.5">
-                          <span className="truncate text-sm font-medium" title={m.username}>
-                            {m.username}
-                            {m.userId === self ? '（我）' : ''}
-                          </span>
-                          {m.role === 'owner' && (
-                            <span className="shrink-0 rounded-md bg-primary/14 px-1.5 py-0.5 text-[10px] font-semibold text-primary">
-                              群主
-                            </span>
-                          )}
-                        </span>
-                        <span className="block text-xs text-muted-foreground">
-                          {m.devices.length} 台设备
-                        </span>
-                      </span>
-                      <ShieldCheck
-                        aria-hidden="true"
-                        size={16}
-                        className="shrink-0 text-primary/80"
-                      />
-                      <span className="sr-only">核验设备</span>
-                    </button>
-                    {owner && m.userId !== self && (
-                      <Button
-                        variant="ghost"
-                        aria-label={`移除 ${m.username}`}
-                        title={`移除 ${m.username}`}
-                        className="size-8 min-h-0 min-w-0 shrink-0 rounded-full p-0 text-destructive hover:bg-destructive/10"
+                {group.members.map((m) => {
+                  const display = userDisplayName(m);
+                  return (
+                    <li key={m.userId} className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        className="flex min-h-12 min-w-0 flex-1 items-center gap-2.5 rounded-2xl px-2 py-1.5 text-left transition-colors hover:bg-muted/80"
                         onClick={() => {
                           choose(m.userId);
-                          show('remove');
+                          show('verify');
                         }}
                       >
-                        <UserMinus size={15} />
-                      </Button>
-                    )}
-                  </li>
-                ))}
+                        <EntityAvatar
+                          seed={m.userId}
+                          name={display}
+                          avatarId={m.avatarId}
+                          size="sm"
+                        />
+                        <span className="min-w-0 flex-1">
+                          <span className="flex items-center gap-1.5">
+                            <span className="truncate text-sm font-medium" title={display}>
+                              {display}
+                              {m.userId === self ? '（我）' : ''}
+                            </span>
+                            {m.role === 'owner' && (
+                              <span className="shrink-0 rounded-md bg-primary/14 px-1.5 py-0.5 text-[10px] font-semibold text-primary">
+                                群主
+                              </span>
+                            )}
+                          </span>
+                          <span className="block truncate text-xs text-muted-foreground">
+                            {m.bio ? m.bio : `${m.devices.length} 台设备`}
+                          </span>
+                        </span>
+                        <ShieldCheck
+                          aria-hidden="true"
+                          size={16}
+                          className="shrink-0 text-primary/80"
+                        />
+                        <span className="sr-only">核验设备</span>
+                      </button>
+                      {owner && m.userId !== self && (
+                        <Button
+                          variant="ghost"
+                          aria-label={`移除 ${display}`}
+                          title={`移除 ${display}`}
+                          className="size-8 min-h-0 min-w-0 shrink-0 rounded-full p-0 text-destructive hover:bg-destructive/10"
+                          onClick={() => {
+                            choose(m.userId);
+                            show('remove');
+                          }}
+                        >
+                          <UserMinus size={15} />
+                        </Button>
+                      )}
+                    </li>
+                  );
+                })}
               </ul>
             </div>
           )}
@@ -856,6 +1068,26 @@ export function RoomInfoPanel({
             maxLength={64}
             value={name}
             onChange={(e) => change(e.target.value)}
+          />
+        </Panel>
+      )}
+      {canEditAvatar && group && panel === 'desc' && (
+        <Panel
+          title="群聊简介"
+          label="保存"
+          close={closeModal}
+          submit={async () => {
+            await updateGroup(group.id, { description: descDraft.trim() || null });
+            updated();
+          }}
+        >
+          <Textarea
+            aria-label="群简介"
+            rows={3}
+            maxLength={500}
+            placeholder="介绍一下这个群的主题或公告…"
+            value={descDraft}
+            onChange={(e) => setDescDraft(e.target.value)}
           />
         </Panel>
       )}

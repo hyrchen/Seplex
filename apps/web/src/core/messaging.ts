@@ -28,12 +28,81 @@ const media = ref.extend({
   duration: z.number().finite().nonnegative().optional(),
   thumbnail: ref.optional(),
 });
+export const replyQuoteSchema = z.object({
+  id: z.string().min(1),
+  senderId: z.string().min(1),
+  senderName: z.string().min(1),
+  preview: z.string(),
+  type: z.enum(['text', 'image', 'video', 'album', 'file', 'voice']),
+});
+export type ReplyQuote = z.infer<typeof replyQuoteSchema>;
+export type AttachmentRef = z.infer<typeof ref>;
+export type MediaAttachmentRef = z.infer<typeof media>;
+
+const commonMeta = {
+  replyTo: replyQuoteSchema.optional(),
+  mentions: z.array(z.string().min(1)).max(50).optional(),
+};
+
 export const payloadSchema = z.discriminatedUnion('type', [
-  z.object({ type: z.literal('text'), text: z.string().min(1) }),
-  z.object({ type: z.literal('image'), attachment: media, text: z.string().min(1).optional() }),
-  z.object({ type: z.literal('video'), attachment: media, text: z.string().min(1).optional() }),
+  z.object({
+    type: z.literal('text'),
+    text: z.string().min(1),
+    ...commonMeta,
+  }),
+  z.object({
+    type: z.literal('image'),
+    attachment: media,
+    text: z.string().min(1).optional(),
+    ...commonMeta,
+  }),
+  z.object({
+    type: z.literal('video'),
+    attachment: media,
+    text: z.string().min(1).optional(),
+    ...commonMeta,
+  }),
+  z.object({
+    type: z.literal('album'),
+    attachments: z.array(media).min(2).max(10),
+    text: z.string().min(1).optional(),
+    ...commonMeta,
+  }),
+  z.object({
+    type: z.literal('file'),
+    attachment: ref,
+    text: z.string().min(1).optional(),
+    ...commonMeta,
+  }),
+  z.object({
+    type: z.literal('voice'),
+    attachment: media,
+    waveform: z.array(z.number().min(0).max(1)).max(80).optional(),
+    ...commonMeta,
+  }),
 ]);
 export type Payload = z.infer<typeof payloadSchema>;
+
+export function extractAttachmentIds(payload: Payload): string[] {
+  switch (payload.type) {
+    case 'text':
+      return [];
+    case 'file':
+      return [payload.attachment.attachmentId];
+    case 'image':
+    case 'video':
+    case 'voice':
+      return [
+        payload.attachment.attachmentId,
+        ...(payload.attachment.thumbnail ? [payload.attachment.thumbnail.attachmentId] : []),
+      ];
+    case 'album':
+      return payload.attachments.flatMap((a) => [
+        a.attachmentId,
+        ...(a.thumbnail ? [a.thumbnail.attachmentId] : []),
+      ]);
+  }
+}
 export async function uploadEncrypted(
   api: ApiClient,
   file: Blob,
@@ -170,19 +239,15 @@ export async function openMessaging(
       if (!device || m.recipientId !== user.id) throw new Error('发送设备不存在或收件用户不匹配');
       return device.identityKey;
     }
-    async function send(
+    async function encryptForPeer(
       peerId: string,
-      input: Payload,
-      single?: RetentionPolicy,
-      policy: BurnPolicy = { mode: 'off' },
+      content: { payload: Payload; burn: BurnPolicy; retention: RetentionPolicy },
     ) {
-      const payload = payloadSchema.parse(input),
-        burn = burnPolicySchema.parse(policy);
-      const global = (await db.preference()) ?? { mode: 'forever' },
-        peer = await db.preference(peerId);
-      resolveRetention(global, peer, single);
-      const devices = (await api.users()).users.find((u) => u.id === peerId)?.devices;
-      if (!devices?.length) throw new Error('对方没有活跃设备');
+      const allDevices = (await api.users()).users.find((u) => u.id === peerId)?.devices ?? [];
+      const isSelf = peerId === user.id;
+      const devices = isSelf ? allDevices.filter((d) => d.id !== self.deviceId) : allDevices;
+      if (!isSelf && !devices.length) throw new Error('对方没有活跃设备');
+      if (!devices.length) return [];
       const missing = devices.filter((d) => !olm.has(d.identityKey));
       if (missing.length) {
         const claimed = await api.claim({ userId: peerId, deviceIds: missing.map((d) => d.id) });
@@ -193,20 +258,28 @@ export async function openMessaging(
           olm.outbound(d.identityKey, target.oneTimeKey.key);
         }
       }
-      const retention = resolveRetention(global, peer, single);
       const envelopes = devices.map((d) => ({
         recipientDeviceId: d.id,
-        ...olm.encrypt(d.identityKey, JSON.stringify({ payload, burn, retention })),
+        ...olm.encrypt(d.identityKey, JSON.stringify(content)),
       }));
       // 先提交发送链再交给网络，超时也不能回退重用旧状态。
       await save();
-      const attachmentIds =
-        payload.type === 'text'
-          ? []
-          : [
-              payload.attachment.attachmentId,
-              ...(payload.attachment.thumbnail ? [payload.attachment.thumbnail.attachmentId] : []),
-            ];
+      return envelopes;
+    }
+    async function send(
+      peerId: string,
+      input: Payload,
+      single?: RetentionPolicy,
+      policy: BurnPolicy = { mode: 'off' },
+      replyToId?: string | null,
+    ) {
+      const payload = payloadSchema.parse(input),
+        burn = burnPolicySchema.parse(policy);
+      const global = (await db.preference()) ?? { mode: 'forever' },
+        peer = await db.preference(peerId);
+      const retention = resolveRetention(global, peer, single);
+      const envelopes = await encryptForPeer(peerId, { payload, burn, retention });
+      const attachmentIds = extractAttachmentIds(payload);
       const { message } = await api.send({
         senderDeviceId: self.deviceId,
         toUserId: peerId,
@@ -214,11 +287,34 @@ export async function openMessaging(
         burn,
         retention,
         attachmentIds,
+        ...(replyToId ? { replyToId } : {}),
       });
       if (!dead(message) && burn.mode === 'off') {
         await db.put({ peerId, meta: message, payload });
         watch(message.id, message.expiresAt ? Date.parse(message.expiresAt) : null);
       }
+      return message;
+    }
+    async function edit(m: MessageMeta, input: Payload) {
+      if (m.burn.mode !== 'off' || m.status !== 'active') throw new Error('该消息不支持编辑');
+      const payload = payloadSchema.parse(input);
+      const envelopes = await encryptForPeer(m.recipientId, {
+        payload,
+        burn: m.burn,
+        retention: m.retention,
+      });
+      const { message } = await api.editMessage(m.id, {
+        senderDeviceId: self.deviceId,
+        envelopes,
+      });
+      const cached = await db.get(m.id);
+      const nextEdits = [
+        ...(cached?.edits ?? []),
+        ...(cached
+          ? [{ version: message.editCount, editedAt: message.editedAt ?? new Date().toISOString(), payload: cached.payload }]
+          : []),
+      ];
+      await db.put({ peerId: m.recipientId, meta: message, payload, edits: nextEdits });
       return message;
     }
     async function receive(m: MessageListItem, reveal: boolean) {
@@ -229,12 +325,15 @@ export async function openMessaging(
         return null;
       }
       const expiry = m.expiresAt ? Date.parse(m.expiresAt) : null;
+      let existingCache: Awaited<ReturnType<typeof db.get>> | undefined;
       if (m.burn.mode === 'off') {
         if (reveal) throw new Error('普通消息无需查看');
         watch(id, expiry);
-        const cached = await db.get(id);
-        if (cached) return dead(m) ? null : cached.payload;
-        if (direction === 'out' || !envelope) return null;
+        existingCache = await db.get(id);
+        const editedChanged =
+          existingCache && direction === 'in' && m.editCount > (existingCache.meta.editCount ?? 0) && !!envelope;
+        if (existingCache && !editedChanged) return dead(m) ? null : existingCache.payload;
+        if (direction === 'out' || !envelope) return existingCache?.payload ?? null;
       } else if (!reveal || direction === 'out') return null;
       let env = envelope;
       if (m.burn.mode !== 'off') {
@@ -263,7 +362,28 @@ export async function openMessaging(
       )
         throw new Error('消息策略与密文不一致');
       const payload = decoded.payload;
-      await save(m.burn.mode === 'off' ? { peerId: m.senderId, meta, payload } : undefined);
+      const prevEdits = existingCache?.edits ?? [];
+      const archived =
+        existingCache && m.editCount > (existingCache.meta.editCount ?? 0)
+          ? [
+              ...prevEdits,
+              {
+                version: m.editCount,
+                editedAt: m.editedAt ?? new Date().toISOString(),
+                payload: existingCache.payload,
+              },
+            ]
+          : prevEdits;
+      await save(
+        m.burn.mode === 'off'
+          ? {
+              peerId: m.senderId,
+              meta,
+              payload,
+              ...(archived.length ? { edits: archived } : {}),
+            }
+          : undefined,
+      );
       if (olm.replenishCount) await replenish().catch(onError);
       if (dead(m)) {
         await remove(id);
@@ -271,6 +391,40 @@ export async function openMessaging(
       }
       if (m.burn.mode !== 'off') visible.set(id, payload);
       return payload;
+    }
+    async function editHistory(m: MessageMeta) {
+      const { edits } = await api.messageEdits(m.id);
+      const cached = await db.get(m.id);
+      const byVersion = new Map((cached?.edits ?? []).map((e) => [e.version, e.payload]));
+      let identity: string | null = null;
+      const results: Array<{ version: number; editedAt: string; payload: Payload | null }> = [];
+      for (const item of edits) {
+        let payload: Payload | null = byVersion.get(item.version) ?? null;
+        if (!payload && item.envelope && m.recipientId === user.id) {
+          try {
+            if (!identity) identity = await sender(m);
+            const decoded = z
+              .object({ payload: payloadSchema })
+              .parse(JSON.parse(olm.decrypt(identity, item.envelope)));
+            payload = decoded.payload;
+            byVersion.set(item.version, payload);
+            await save();
+          } catch {
+            // 历史信封可能已被消费或加密给其他设备，保留占位提示。
+            payload = null;
+          }
+        }
+        results.push({ version: item.version, editedAt: item.editedAt, payload });
+      }
+      if (cached && byVersion.size > (cached.edits?.length ?? 0)) {
+        await db.put({
+          ...cached,
+          edits: results
+            .filter((r): r is { version: number; editedAt: string; payload: Payload } => !!r.payload)
+            .map((r) => ({ version: r.version, editedAt: r.editedAt, payload: r.payload })),
+        });
+      }
+      return results;
     }
     const { close: closeGroups, ...groups } = await createGroupMessaging({
       api,
@@ -304,6 +458,8 @@ export async function openMessaging(
       groups,
       deadline: (id: string) => deadlines.get(id) ?? null,
       send: (...args: Parameters<typeof send>) => run(() => send(...args)),
+      edit: (m: MessageMeta, input: Payload) => run(() => edit(m, input)),
+      editHistory: (m: MessageMeta) => run(() => editHistory(m)),
       receive: (m: MessageListItem) => run(() => receive(m, false)),
       prepare: (m: MessageListItem) => run(() => receive(m, true)),
       async confirm(m: MessageListItem) {

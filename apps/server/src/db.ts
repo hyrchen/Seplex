@@ -12,8 +12,11 @@ const SCHEMA_SQL = `
   CREATE TABLE IF NOT EXISTS users (
     id TEXT PRIMARY KEY,
     username TEXT NOT NULL UNIQUE,
+    display_name TEXT NULL,
+    bio TEXT NULL,
     password_hash TEXT NOT NULL,
     role TEXT NOT NULL CHECK(role IN ('admin','user')),
+    avatar_id TEXT NULL,
     created_at TEXT NOT NULL
   );
   CREATE TABLE IF NOT EXISTS sessions (
@@ -59,7 +62,10 @@ const SCHEMA_SQL = `
     sender_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     sender_device_id TEXT NOT NULL,
     recipient_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    reply_to_id TEXT NULL REFERENCES messages(id) ON DELETE SET NULL,
     created_at TEXT NOT NULL,
+    edited_at TEXT NULL,
+    edit_count INTEGER NOT NULL DEFAULT 0,
     expires_at TEXT,
     retention_mode TEXT NOT NULL,
     retention_seconds INTEGER,
@@ -73,6 +79,7 @@ const SCHEMA_SQL = `
   );
   CREATE INDEX IF NOT EXISTS idx_messages_pair ON messages(sender_id, recipient_id, created_at);
   CREATE INDEX IF NOT EXISTS idx_messages_expires ON messages(expires_at);
+  CREATE INDEX IF NOT EXISTS idx_messages_reply_to ON messages(reply_to_id) WHERE reply_to_id IS NOT NULL;
   CREATE TABLE IF NOT EXISTS message_envelopes (
     message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
     recipient_device_id TEXT NOT NULL,
@@ -87,10 +94,34 @@ const SCHEMA_SQL = `
     PRIMARY KEY (message_id, user_id)
   );
   CREATE INDEX IF NOT EXISTS idx_message_reads_user ON message_reads(user_id);
+  CREATE TABLE IF NOT EXISTS message_reactions (
+    message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    emoji TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (message_id, user_id, emoji)
+  );
+  CREATE INDEX IF NOT EXISTS idx_message_reactions_msg ON message_reactions(message_id);
+  CREATE TABLE IF NOT EXISTS message_edits (
+    id TEXT PRIMARY KEY,
+    message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    version INTEGER NOT NULL,
+    edited_at TEXT NOT NULL,
+    UNIQUE (message_id, version)
+  );
+  CREATE TABLE IF NOT EXISTS message_edit_envelopes (
+    edit_id TEXT NOT NULL REFERENCES message_edits(id) ON DELETE CASCADE,
+    recipient_device_id TEXT NOT NULL,
+    olm_type INTEGER NOT NULL CHECK(olm_type IN (0,1)),
+    ciphertext TEXT NOT NULL,
+    PRIMARY KEY (edit_id, recipient_device_id)
+  );
   CREATE TABLE IF NOT EXISTS groups (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
+    description TEXT NULL,
     owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    avatar_id TEXT NULL,
     auto_clear_days INTEGER NULL CHECK(auto_clear_days IS NULL OR auto_clear_days BETWEEN 1 AND 3650),
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -123,7 +154,10 @@ const SCHEMA_SQL = `
     sender_device_id TEXT NOT NULL,
     session_id TEXT NOT NULL,
     ciphertext TEXT,
+    reply_to_id TEXT NULL REFERENCES group_messages(id) ON DELETE SET NULL,
     created_at TEXT NOT NULL,
+    edited_at TEXT NULL,
+    edit_count INTEGER NOT NULL DEFAULT 0,
     expires_at TEXT,
     retention_mode TEXT NOT NULL,
     retention_seconds INTEGER,
@@ -138,6 +172,7 @@ const SCHEMA_SQL = `
   CREATE INDEX IF NOT EXISTS idx_group_messages_group ON group_messages(group_id, created_at);
   CREATE INDEX IF NOT EXISTS idx_group_messages_expires ON group_messages(expires_at);
   CREATE INDEX IF NOT EXISTS idx_group_messages_revealed ON group_messages(revealed_at) WHERE revealed_at IS NOT NULL;
+  CREATE INDEX IF NOT EXISTS idx_group_messages_reply_to ON group_messages(reply_to_id) WHERE reply_to_id IS NOT NULL;
   CREATE TABLE IF NOT EXISTS group_message_views (
     message_id TEXT NOT NULL REFERENCES group_messages(id) ON DELETE CASCADE,
     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -154,6 +189,25 @@ const SCHEMA_SQL = `
     PRIMARY KEY (message_id, user_id)
   );
   CREATE INDEX IF NOT EXISTS idx_group_message_reads_user ON group_message_reads(user_id);
+  CREATE TABLE IF NOT EXISTS group_message_reactions (
+    message_id TEXT NOT NULL REFERENCES group_messages(id) ON DELETE CASCADE,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    emoji TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (message_id, user_id, emoji)
+  );
+  CREATE INDEX IF NOT EXISTS idx_group_message_reactions_msg ON group_message_reactions(message_id);
+  CREATE TABLE IF NOT EXISTS group_message_edits (
+    id TEXT PRIMARY KEY,
+    message_id TEXT NOT NULL REFERENCES group_messages(id) ON DELETE CASCADE,
+    version INTEGER NOT NULL,
+    sender_device_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    ciphertext TEXT NOT NULL,
+    edited_at TEXT NOT NULL,
+    UNIQUE (message_id, version)
+  );
+  CREATE INDEX IF NOT EXISTS idx_group_message_edits_msg ON group_message_edits(message_id, version);
   CREATE TABLE IF NOT EXISTS attachments (
     id TEXT PRIMARY KEY,
     owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -174,11 +228,37 @@ const SCHEMA_SQL = `
     attachment_id TEXT NOT NULL REFERENCES attachments(id) ON DELETE CASCADE,
     PRIMARY KEY (group_message_id, attachment_id)
   );
+  CREATE TABLE IF NOT EXISTS room_preferences (
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    room_key TEXT NOT NULL,
+    pinned_at TEXT NULL,
+    muted INTEGER NOT NULL DEFAULT 0,
+    manual_unread INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (user_id, room_key)
+  );
+  CREATE TABLE IF NOT EXISTS chat_folders (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    room_keys TEXT NOT NULL DEFAULT '[]',
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_chat_folders_user ON chat_folders(user_id, sort_order);
+  CREATE TABLE IF NOT EXISTS pinned_messages (
+    room_key TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    pinned_by TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    pinned_at TEXT NOT NULL,
+    PRIMARY KEY (room_key, message_id)
+  );
+  CREATE INDEX IF NOT EXISTS idx_pinned_messages_room ON pinned_messages(room_key, pinned_at DESC);
 `;
 
 export function openDatabase(dataDir: string): Db {
   fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
   fs.mkdirSync(path.join(dataDir, 'blobs'), { recursive: true, mode: 0o700 });
+  fs.mkdirSync(path.join(dataDir, 'avatars'), { recursive: true, mode: 0o700 });
   const db = new Database(path.join(dataDir, 'seplex.db'));
   db.pragma('journal_mode = WAL');
   db.pragma('foreign_keys = ON');
@@ -191,7 +271,10 @@ export interface MessageRow {
   sender_id: string;
   sender_device_id: string;
   recipient_id: string;
+  reply_to_id: string | null;
   created_at: string;
+  edited_at: string | null;
+  edit_count: number;
   expires_at: string | null;
   retention_mode: string;
   retention_seconds: number | null;
@@ -211,7 +294,10 @@ export interface GroupMessageRow {
   sender_device_id: string;
   session_id: string;
   ciphertext: string | null;
+  reply_to_id: string | null;
   created_at: string;
+  edited_at: string | null;
+  edit_count: number;
   expires_at: string | null;
   retention_mode: string;
   retention_seconds: number | null;

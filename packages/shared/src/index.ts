@@ -29,17 +29,25 @@ export const DEVICE_HEADER = 'x-seplex-device-id';
 export const WS_EVENTS = {
   MESSAGE_NEW: 'message.new',
   MESSAGE_READ: 'message.read',
+  MESSAGE_EDITED: 'message.edited',
+  MESSAGE_REACTION: 'message.reaction',
   MESSAGE_REVEALED: 'message.revealed',
   MESSAGE_DESTROYED: 'message.destroyed',
   MESSAGE_EXPIRED: 'message.expired',
   MESSAGE_RECALLED: 'message.recalled',
   DEVICE_KEY_CHANGED: 'device.key_changed',
+  USER_UPDATED: 'user.updated',
+  SYSTEM_PERMISSIONS: 'system.permissions',
   PRESENCE: 'presence',
   TYPING: 'typing',
+  GROUP_TYPING: 'group.typing',
+  PIN_UPDATED: 'pin.updated',
   GROUP_UPDATED: 'group.updated',
   GROUP_DELETED: 'group.deleted',
   GROUP_MESSAGE_NEW: 'group.message.new',
   GROUP_MESSAGE_READ: 'group.message.read',
+  GROUP_MESSAGE_EDITED: 'group.message.edited',
+  GROUP_MESSAGE_REACTION: 'group.message.reaction',
   GROUP_MESSAGE_REVEALED: 'group.message.revealed',
   GROUP_MESSAGE_DESTROYED: 'group.message.destroyed',
   GROUP_MESSAGE_RECALLED: 'group.message.recalled',
@@ -118,9 +126,61 @@ export type RetentionPolicy = z.infer<typeof retentionPolicySchema>;
 export const publicUserSchema = z.object({
   id: z.string(),
   username: z.string(),
+  displayName: z.string().nullable(),
+  bio: z.string().nullable(),
   role: userRoleSchema,
+  avatarId: z.string().nullable(),
 });
 export type PublicUser = z.infer<typeof publicUserSchema>;
+
+export const updateProfileRequestSchema = z
+  .object({
+    displayName: z.string().trim().max(48).nullable().optional(),
+    bio: z.string().trim().max(200).nullable().optional(),
+  })
+  .refine((v) => v.displayName !== undefined || v.bio !== undefined, {
+    message: '请至少修改一项个人资料',
+  });
+export type UpdateProfileRequest = z.infer<typeof updateProfileRequestSchema>;
+
+export const updateRoomPreferenceRequestSchema = z
+  .object({
+    pinned: z.boolean().optional(),
+    muted: z.boolean().optional(),
+    manualUnread: z.boolean().optional(),
+  })
+  .refine((v) => v.pinned !== undefined || v.muted !== undefined || v.manualUnread !== undefined, {
+    message: '请至少指定一项会话偏好',
+  });
+export type UpdateRoomPreferenceRequest = z.infer<typeof updateRoomPreferenceRequestSchema>;
+
+export const saveChatFolderRequestSchema = z.object({
+  name: z.string().trim().min(1).max(24),
+  roomKeys: z.array(z.string().min(1)).max(200),
+});
+export type SaveChatFolderRequest = z.infer<typeof saveChatFolderRequestSchema>;
+
+export interface ChatFolder {
+  id: string;
+  name: string;
+  roomKeys: string[];
+  sortOrder: number;
+  createdAt: string;
+}
+
+export interface PinnedMessageInfo {
+  messageId: string;
+  pinnedBy: string;
+  pinnedAt: string;
+}
+
+// 普通成员权限开关
+export const memberPermissionsSchema = z.object({
+  allowMemberPrivateChat: z.boolean(),
+  allowMemberAdminChat: z.boolean(),
+  allowGroupCreate: z.boolean(),
+});
+export type MemberPermissions = z.infer<typeof memberPermissionsSchema>;
 
 // 请求 schema
 export const MAX_UPLOAD_MB_MIN = 1;
@@ -129,10 +189,11 @@ export const MAX_GROUP_MEMBERS_MIN = 1;
 export const MAX_GROUP_MEMBERS_MAX = 1000;
 export const SESSION_DAYS_MIN = 1;
 export const SESSION_DAYS_MAX = 365;
+export const AVATAR_MAX_BYTES = 2 * 1024 * 1024;
 
 export const systemTitleSchema = z.string().trim().min(1).max(64);
 export const registrationSettingsSchema = z.object({ publicRegistration: z.boolean() });
-export const adminSettingsSchema = z.object({
+export const adminSettingsSchema = memberPermissionsSchema.extend({
   title: systemTitleSchema,
   trustProxy: z.boolean(),
   maxUploadMb: z.number().int().min(MAX_UPLOAD_MB_MIN).max(MAX_UPLOAD_MB_MAX),
@@ -140,7 +201,7 @@ export const adminSettingsSchema = z.object({
   sessionDays: z.number().int().min(SESSION_DAYS_MIN).max(SESSION_DAYS_MAX),
 });
 export type AdminSettings = z.infer<typeof adminSettingsSchema>;
-export const setupStatusSchema = registrationSettingsSchema.extend({
+export const setupStatusSchema = registrationSettingsSchema.merge(memberPermissionsSchema).extend({
   title: systemTitleSchema,
   needsSetup: z.boolean(),
 });
@@ -211,15 +272,33 @@ export const createMessageRequestSchema = z.object({
   senderDeviceId: z.string().min(1),
   burn: burnPolicySchema,
   retention: retentionPolicySchema,
-  envelopes: z.array(messageEnvelopeInputSchema).min(1).max(200),
+  envelopes: z.array(messageEnvelopeInputSchema).max(200),
   attachmentIds: z.array(z.string().min(1)).max(50).optional(),
+  replyToId: z.string().min(1).nullable().optional(),
 });
 export type CreateMessageRequest = z.infer<typeof createMessageRequestSchema>;
+
+export const editMessageRequestSchema = z.object({
+  senderDeviceId: z.string().min(1),
+  envelopes: z.array(messageEnvelopeInputSchema).max(200),
+});
+export type EditMessageRequest = z.infer<typeof editMessageRequestSchema>;
+
+export const reactionEmojiSchema = z.string().trim().min(1).max(16);
+export const toggleReactionRequestSchema = z.object({
+  emoji: reactionEmojiSchema,
+});
+export type ToggleReactionRequest = z.infer<typeof toggleReactionRequestSchema>;
 
 export const typingRequestSchema = z.object({
   toUserId: z.string().min(1),
 });
 export type TypingRequest = z.infer<typeof typingRequestSchema>;
+
+export const groupTypingRequestSchema = z.object({
+  groupId: z.string().min(1),
+});
+export type GroupTypingRequest = z.infer<typeof groupTypingRequestSchema>;
 
 export const markReadRequestSchema = z.object({
   messageIds: z.array(z.string().min(1)).min(1).max(200),
@@ -246,12 +325,16 @@ export type CreateGroupRequest = z.infer<typeof createGroupRequestSchema>;
 export const updateGroupRequestSchema = z
   .object({
     name: z.string().trim().min(1).max(64).optional(),
+    description: z.string().trim().max(300).nullable().optional(),
     autoClearDays: groupAutoClearDaysSchema.optional(),
     applyToExisting: z.boolean().optional(),
   })
-  .refine((v) => v.name !== undefined || v.autoClearDays !== undefined, {
-    message: '请至少指定一项群设置',
-  });
+  .refine(
+    (v) => v.name !== undefined || v.description !== undefined || v.autoClearDays !== undefined,
+    {
+      message: '请至少指定一项群设置',
+    },
+  );
 export type UpdateGroupRequest = z.infer<typeof updateGroupRequestSchema>;
 
 export const updateAdminUserRoleRequestSchema = z.object({
@@ -286,13 +369,27 @@ export const createGroupMessageRequestSchema = z.object({
   burn: burnPolicySchema,
   retention: retentionPolicySchema,
   attachmentIds: z.array(z.string().min(1)).max(50).optional(),
+  replyToId: z.string().min(1).nullable().optional(),
 });
 export type CreateGroupMessageRequest = z.infer<typeof createGroupMessageRequestSchema>;
 
-export const wsClientFrameSchema = z.object({
-  type: z.literal(WS_EVENTS.TYPING),
-  data: typingRequestSchema,
+export const editGroupMessageRequestSchema = z.object({
+  senderDeviceId: z.string().min(1),
+  sessionId: z.string().min(1).max(512),
+  ciphertext: base64CiphertextSchema,
 });
+export type EditGroupMessageRequest = z.infer<typeof editGroupMessageRequestSchema>;
+
+export const wsClientFrameSchema = z.discriminatedUnion('type', [
+  z.object({
+    type: z.literal(WS_EVENTS.TYPING),
+    data: typingRequestSchema,
+  }),
+  z.object({
+    type: z.literal(WS_EVENTS.GROUP_TYPING),
+    data: groupTypingRequestSchema,
+  }),
+]);
 export type WsClientFrame = z.infer<typeof wsClientFrameSchema>;
 
 // 响应与元数据类型
@@ -323,12 +420,22 @@ export interface InviteInfo {
 
 export type MessageStatus = 'active' | 'viewed' | 'destroyed' | 'recalled';
 
+export interface MessageReactionSummary {
+  emoji: string;
+  count: number;
+  reacted: boolean;
+}
+
 export interface MessageMeta {
   id: string;
   senderId: string;
   senderDeviceId: string;
   recipientId: string;
+  replyToId: string | null;
+  replyCount: number;
   createdAt: string;
+  editedAt: string | null;
+  editCount: number;
   expiresAt: string | null;
   burn: BurnPolicy;
   retention: RetentionPolicy;
@@ -338,6 +445,7 @@ export interface MessageMeta {
   destroyedAt: string | null;
   hasAttachments: boolean;
   readCount: number;
+  reactions: MessageReactionSummary[];
 }
 
 export interface MessageListItem extends MessageMeta {
@@ -345,9 +453,27 @@ export interface MessageListItem extends MessageMeta {
   envelope: { olmType: 0 | 1; ciphertext: string } | null;
 }
 
+export interface PrivateMessageEditItem {
+  id: string;
+  version: number;
+  editedAt: string;
+  envelope: { olmType: 0 | 1; ciphertext: string } | null;
+}
+
 export interface ConversationSummary {
-  peer: { id: string; username: string };
+  peer: {
+    id: string;
+    username: string;
+    displayName: string | null;
+    bio: string | null;
+    role: UserRole;
+    avatarId: string | null;
+  };
   lastMessageAt: string;
+  unreadCount: number;
+  pinnedAt: string | null;
+  muted: boolean;
+  manualUnread: boolean;
 }
 
 export interface ApiErrorBody {
@@ -419,6 +545,7 @@ export interface AdminUserInfo {
   id: string;
   username: string;
   role: UserRole;
+  avatarId: string | null;
   createdAt: string;
   deviceCount: number;
   groupCount: number;
@@ -432,6 +559,7 @@ export interface AdminGroupInfo {
   name: string;
   ownerId: string;
   ownerName: string;
+  avatarId: string | null;
   createdAt: string;
   updatedAt: string;
   autoClearDays: number | null;
@@ -482,16 +610,25 @@ export type HealthResponse = { status: 'ok' };
 export interface GroupSummary {
   id: string;
   name: string;
+  description: string | null;
   ownerId: string;
+  avatarId: string | null;
   autoClearDays: number | null;
   createdAt: string;
   memberCount: number;
   lastMessageAt: string | null;
+  unreadCount: number;
+  pinnedAt: string | null;
+  muted: boolean;
+  manualUnread: boolean;
 }
 
 export interface GroupMemberInfo {
   userId: string;
   username: string;
+  displayName: string | null;
+  bio: string | null;
+  avatarId: string | null;
   role: 'owner' | 'member';
   joinedAt: string;
   devices: Array<Omit<DeviceInfo, 'lastSeenAt'>>;
@@ -500,7 +637,9 @@ export interface GroupMemberInfo {
 export interface GroupDetail {
   id: string;
   name: string;
+  description: string | null;
   ownerId: string;
+  avatarId: string | null;
   autoClearDays: number | null;
   createdAt: string;
   members: GroupMemberInfo[];
@@ -512,7 +651,11 @@ export interface GroupMessageMeta {
   senderId: string;
   senderDeviceId: string;
   sessionId: string;
+  replyToId: string | null;
+  replyCount: number;
   createdAt: string;
+  editedAt: string | null;
+  editCount: number;
   expiresAt: string | null;
   retention: RetentionPolicy;
   burn: BurnPolicy;
@@ -522,10 +665,20 @@ export interface GroupMessageMeta {
   destroyedAt: string | null;
   hasAttachments: boolean;
   readCount: number;
+  reactions: MessageReactionSummary[];
 }
 
 export interface GroupMessageListItem extends GroupMessageMeta {
   ciphertext: string | null;
+}
+
+export interface GroupMessageEditItem {
+  id: string;
+  version: number;
+  senderDeviceId: string;
+  sessionId: string;
+  ciphertext: string;
+  editedAt: string;
 }
 
 export type GroupSessionKey = Omit<MessageEnvelopeInput, 'recipientDeviceId'> & {
@@ -549,6 +702,22 @@ export interface WsEventData {
     readerId: string;
     items: Array<{ id: string; messageId: string; readCount: number }>;
   };
+  'message.edited': {
+    id: string;
+    messageId: string;
+    senderId: string;
+    recipientId: string;
+    editedAt: string;
+    editCount: number;
+  };
+  'message.reaction': {
+    id: string;
+    messageId: string;
+    peerId: string;
+    userId: string;
+    emoji: string;
+    active: boolean;
+  };
   'message.revealed': { id: string; messageId: string; recipientId: string; revealedAt: string };
   'message.destroyed': { id: string; messageId: string; destroyedAt: string };
   'message.recalled': { id: string; messageId: string; recalledAt: string };
@@ -558,13 +727,31 @@ export interface WsEventData {
     deviceId: string;
     reason: 'device_added' | 'device_removed';
   };
+  'user.updated': {
+    userId: string;
+    displayName: string | null;
+    bio: string | null;
+    avatarId: string | null;
+    role: UserRole;
+  };
+  'system.permissions': MemberPermissions;
   presence: { userId: string; online: boolean };
   typing: { fromUserId: string; toUserId: string };
+  'group.typing': { groupId: string; fromUserId: string };
+  'pin.updated': {
+    roomKey: string;
+    messageId: string;
+    pinned: boolean;
+    pinnedBy: string;
+    pinnedAt: string | null;
+  };
   'group.updated': {
     groupId: string;
     id: string;
     name: string;
+    description: string | null;
     ownerId: string;
+    avatarId: string | null;
     memberIds: string[];
   };
   'group.deleted': { groupId: string; id: string };
@@ -573,6 +760,23 @@ export interface WsEventData {
     groupId: string;
     readerId: string;
     items: Array<{ id: string; messageId: string; readCount: number }>;
+  };
+  'group.message.edited': {
+    groupId: string;
+    id: string;
+    messageId: string;
+    senderDeviceId: string;
+    sessionId: string;
+    editedAt: string;
+    editCount: number;
+  };
+  'group.message.reaction': {
+    groupId: string;
+    id: string;
+    messageId: string;
+    userId: string;
+    emoji: string;
+    active: boolean;
   };
   'group.message.revealed': {
     groupId: string;

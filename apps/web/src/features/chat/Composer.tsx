@@ -1,15 +1,33 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { Film, Flame, Paperclip, Send, Smile, Timer, UploadCloud, X } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import {
+  Check,
+  FileText,
+  Film,
+  Flame,
+  Lock,
+  Mic,
+  Paperclip,
+  Pencil,
+  Reply,
+  Send,
+  Smile,
+  Timer,
+  Trash2,
+  UploadCloud,
+  X,
+} from 'lucide-react';
 import { Popover } from 'radix-ui';
 import { Button } from '@/components/ui/button';
+import { EntityAvatar } from '@/components/ui/entity-avatar';
 import { Textarea } from '@/components/ui/textarea';
 import { resolveRetention } from '@/core/policy';
-import type { Payload } from '@/core/messaging';
-import { explain } from '@/lib/account';
+import type { Payload, ReplyQuote } from '@/core/messaging';
+import { explain, userDisplayName } from '@/lib/account';
+import { getDraft, setDraft } from '@/lib/chat-prefs';
 import { cn } from '@/lib/utils';
-import { type Hub, type Room, type Message, roomKey } from './model';
+import { payloadPreview, type Hub, type Room, type Message, roomKey } from './model';
 import { OptionsPanel, type Options, burnLabel, retentionLabel } from './Options';
-import { upload } from './Media';
+import { isRasterImage, uploadFiles, uploadVoice } from './Media';
 
 const EMOJI_GROUPS = [
   {
@@ -50,20 +68,48 @@ const EMOJI_GROUPS = [
   },
 ] as const;
 
+export interface MentionMember {
+  userId: string;
+  username: string;
+  displayName?: string | null;
+  avatarId?: string | null;
+}
+
 function formatFileSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1048576) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / 1048576).toFixed(2)} MB`;
 }
 
+function formatRecTime(sec: number): string {
+  const s = Math.max(0, Math.floor(sec));
+  return `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
+}
+
 export function Composer({
   hub,
   room,
+  groupMembers,
+  replyTo,
+  onCancelReply,
+  editing,
+  onCancelEdit,
+  onEdited,
+  onEditLastOwn,
+  disabledReason,
   sent,
   children,
 }: {
   hub: Hub;
   room: Room;
+  groupMembers?: MentionMember[];
+  replyTo?: ReplyQuote;
+  onCancelReply?: () => void;
+  editing?: { message: Message; payload: Payload };
+  onCancelEdit?: () => void;
+  onEdited?: (m: Message, p: Payload) => void;
+  onEditLastOwn?: () => void;
+  disabledReason?: string;
   sent: (m: Message, p: Payload) => void;
   children: ReactNode;
 }) {
@@ -72,17 +118,52 @@ export function Composer({
   const [options, set] = useState<Options>(),
     [panel, show] = useState(false),
     [busy, progress] = useState(''),
-    [text, edit] = useState(''),
-    [draftFile, setDraftFile] = useState<File | null>(null),
-    [draftPreview, setDraftPreview] = useState(''),
+    [text, edit] = useState(() => getDraft(key)),
+    [draftFiles, setDraftFiles] = useState<File[]>([]),
+    [draftPreviews, setDraftPreviews] = useState<string[]>([]),
     [error, fail] = useState(''),
     [attempt, retry] = useState(0),
     [dragging, setDragging] = useState(false),
     [emojiTab, setEmojiTab] = useState<(typeof EMOJI_GROUPS)[number]['id']>('common');
+
+  // @提及自动补全状态
+  const [mentionQuery, setMentionQuery] = useState<string | null>(null);
+  const [mentionIdx, setMentionIdx] = useState(0);
+  const mentionedIds = useRef(new Set<string>());
+
+  // 语音录制状态
+  const [recording, setRecording] = useState(false);
+  const [recSec, setRecSec] = useState(0);
+  const [recBars, setRecBars] = useState<number[]>([]);
+  const recorderRef = useRef<MediaRecorder | null>(null);
+  const recStreamRef = useRef<MediaStream | null>(null);
+  const recChunksRef = useRef<Blob[]>([]);
+  const recWaveformRef = useRef<number[]>([]);
+  const recStartRef = useRef(0);
+  const recTimerRef = useRef<number | null>(null);
+  const recAnalyserCleanup = useRef<(() => void) | null>(null);
+
   const input = useRef<HTMLTextAreaElement>(null),
     picker = useRef<HTMLInputElement>(null),
     live = useRef(true),
-    dragDepth = useRef(0);
+    dragDepth = useRef(0),
+    lastTypingAt = useRef(0);
+
+  // 切换房间时恢复该房间的草稿
+  useEffect(() => {
+    const saved = getDraft(key);
+    edit(saved);
+    setDraftFiles([]);
+    mentionedIds.current.clear();
+    setMentionQuery(null);
+    requestAnimationFrame(() => {
+      const field = input.current;
+      if (field) {
+        field.style.height = 'auto';
+        field.style.height = `${Math.min(field.scrollHeight, 160)}px`;
+      }
+    });
+  }, [key]);
 
   useEffect(() => {
     live.current = true;
@@ -93,50 +174,255 @@ export function Composer({
       .catch((e) => fail(explain(e)));
     return () => {
       live.current = false;
+      stopRecordingCleanup();
     };
   }, [chat, key, attempt]);
 
+  // 为选中的图片文件生成预览 URL
   useEffect(() => {
-    if (!draftFile || !draftFile.type.startsWith('image/')) {
-      setDraftPreview('');
-      return;
-    }
-    const url = URL.createObjectURL(draftFile);
-    // 对象 URL 不应包含 HTML 元字符；发现异常时放弃预览，避免 DOM 来源文本被解释为 HTML
-    if (/["'&<>]/.test(url)) {
-      URL.revokeObjectURL(url);
-      setDraftPreview('');
-      return;
-    }
-    setDraftPreview(url);
-    return () => URL.revokeObjectURL(url);
-  }, [draftFile]);
+    const urls = draftFiles.map((f) => {
+      if (!isRasterImage(f)) return '';
+      const url = URL.createObjectURL(f);
+      if (/["'&<>]/.test(url)) {
+        URL.revokeObjectURL(url);
+        return '';
+      }
+      return url;
+    });
+    setDraftPreviews(urls);
+    return () => {
+      for (const u of urls) if (u) URL.revokeObjectURL(u);
+    };
+  }, [draftFiles]);
 
-  function attachFile(file: File) {
-    if (
-      (!file.type.startsWith('image/') && !file.type.startsWith('video/')) ||
-      file.type === 'image/svg+xml'
-    ) {
-      fail('请选择照片或视频');
-      return;
+  // 进入/退出编辑模式
+  const prevEditingId = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    const curId = editing?.message.id;
+    if (curId && curId !== prevEditingId.current) {
+      prevEditingId.current = curId;
+      setDraftFiles([]);
+      setMentionQuery(null);
+      const nextText = 'text' in editing.payload ? (editing.payload.text ?? '') : '';
+      edit(nextText);
+      requestAnimationFrame(() => {
+        const field = input.current;
+        if (field) {
+          field.style.height = 'auto';
+          field.style.height = `${Math.min(field.scrollHeight, 160)}px`;
+          field.focus();
+          field.setSelectionRange(nextText.length, nextText.length);
+        }
+      });
+    } else if (!curId && prevEditingId.current) {
+      prevEditingId.current = undefined;
+      edit(getDraft(key));
     }
-    fail('');
-    setDraftFile(file);
-    input.current?.focus();
+  }, [editing?.message.id, key]);
+
+  useEffect(() => {
+    if (replyTo) input.current?.focus();
+  }, [replyTo?.id]);
+
+  // 过滤 @提及候选成员
+  const mentionCandidates = useMemo(() => {
+    if (mentionQuery === null || !room.group || !groupMembers?.length) return [];
+    const q = mentionQuery.trim().toLowerCase();
+    return groupMembers
+      .filter((m) => {
+        if (!q) return true;
+        return (
+          m.username.toLowerCase().includes(q) ||
+          (m.displayName ?? '').toLowerCase().includes(q)
+        );
+      })
+      .slice(0, 8);
+  }, [mentionQuery, room.group, groupMembers]);
+
+  useEffect(() => {
+    setMentionIdx(0);
+  }, [mentionQuery]);
+
+  function emitTypingSignal() {
+    if (room.saved) return;
+    const now = Date.now();
+    if (now - lastTypingAt.current < 2400) return;
+    lastTypingAt.current = now;
+    if (room.group) hub.sendGroupTyping(room.id);
+    else hub.sendTyping(room.id);
   }
 
-  async function send() {
-    const file = draftFile ?? undefined;
-    const trimmed = text.trim();
-    if (!options || busy || (!file && !trimmed)) return;
-    progress(file ? `上传中… ${formatFileSize(file.size)}` : '发送中…');
+  function attachFiles(incoming: FileList | File[]) {
+    if (editing) return;
+    const list = Array.from(incoming);
+    if (list.length === 0) return;
+    fail('');
+
+    // 若本次全是普通图片且已有草稿也全是普通图片，则合并为相册（最多 10 张）
+    if (list.every(isRasterImage) && draftFiles.every(isRasterImage)) {
+      const merged = [...draftFiles, ...list].slice(0, 10);
+      if (draftFiles.length + list.length > 10) {
+        fail('单条相册消息最多包含 10 张图片，已截取前 10 张');
+      }
+      setDraftFiles(merged);
+      input.current?.focus();
+      return;
+    }
+
+    // 单个视频或任意文件（PDF / ZIP / 文档等）
+    if (list.length === 1) {
+      setDraftFiles([list[0]!]);
+      input.current?.focus();
+      return;
+    }
+
+    fail('多选发送仅支持多张图片组成相册；视频或普通文件请逐个发送');
+  }
+
+  function stopRecordingCleanup() {
+    if (recTimerRef.current !== null) {
+      window.clearInterval(recTimerRef.current);
+      recTimerRef.current = null;
+    }
+    recAnalyserCleanup.current?.();
+    recAnalyserCleanup.current = null;
+    if (recorderRef.current && recorderRef.current.state !== 'inactive') {
+      try {
+        recorderRef.current.stop();
+      } catch {
+        // ignore
+      }
+    }
+    recorderRef.current = null;
+    if (recStreamRef.current) {
+      for (const track of recStreamRef.current.getTracks()) track.stop();
+      recStreamRef.current = null;
+    }
+  }
+
+  async function startRecording() {
+    if (disabledReason || busy || recording || editing) return;
+    fail('');
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+      fail('当前浏览器不支持语音录制');
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      recStreamRef.current = stream;
+      const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+        ? 'audio/webm;codecs=opus'
+        : MediaRecorder.isTypeSupported('audio/webm')
+          ? 'audio/webm'
+          : MediaRecorder.isTypeSupported('audio/mp4')
+            ? 'audio/mp4'
+            : '';
+      const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+      recChunksRef.current = [];
+      recWaveformRef.current = [];
+      recorder.ondataavailable = (ev) => {
+        if (ev.data.size > 0) recChunksRef.current.push(ev.data);
+      };
+      recorderRef.current = recorder;
+      recStartRef.current = Date.now();
+      setRecSec(0);
+      setRecBars([]);
+      setRecording(true);
+
+      // 采样实时音量波形
+      try {
+        const Ctx =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+        if (Ctx) {
+          const ctx = new Ctx();
+          const src = ctx.createMediaStreamSource(stream);
+          const analyser = ctx.createAnalyser();
+          analyser.fftSize = 256;
+          src.connect(analyser);
+          const buf = new Uint8Array(analyser.frequencyBinCount);
+          const sampleTimer = window.setInterval(() => {
+            analyser.getByteTimeDomainData(buf);
+            let sum = 0;
+            for (let i = 0; i < buf.length; i++) {
+              const v = (buf[i]! - 128) / 128;
+              sum += v * v;
+            }
+            const rms = Math.sqrt(sum / buf.length);
+            const level = Math.max(12, Math.min(100, Math.round(rms * 340)));
+            recWaveformRef.current.push(level);
+            setRecBars((prev) => [...prev.slice(-27), level]);
+          }, 120);
+          recAnalyserCleanup.current = () => {
+            window.clearInterval(sampleTimer);
+            void ctx.close().catch(() => undefined);
+          };
+        }
+      } catch {
+        // 波形采样失败不阻断录音
+      }
+
+      recTimerRef.current = window.setInterval(() => {
+        setRecSec((Date.now() - recStartRef.current) / 1000);
+      }, 200);
+
+      recorder.start(200);
+    } catch {
+      stopRecordingCleanup();
+      setRecording(false);
+      fail('无法访问麦克风，请检查浏览器权限');
+    }
+  }
+
+  function cancelRecording() {
+    stopRecordingCleanup();
+    recChunksRef.current = [];
+    setRecording(false);
+    setRecSec(0);
+    setRecBars([]);
+  }
+
+  async function finishAndSendVoice() {
+    const recorder = recorderRef.current;
+    if (!recorder || !options || busy) return;
+    const duration = Math.max(0.6, (Date.now() - recStartRef.current) / 1000);
+    const rawWave = recWaveformRef.current;
+    const sampleCount = 28;
+    const waveform: number[] = [];
+    if (rawWave.length > 0) {
+      for (let i = 0; i < sampleCount; i++) {
+        const idx = Math.min(rawWave.length - 1, Math.floor((i / sampleCount) * rawWave.length));
+        waveform.push(rawWave[idx] ?? 24);
+      }
+    }
+
+    const blob = await new Promise<Blob>((resolve) => {
+      recorder.onstop = () => {
+        resolve(new Blob(recChunksRef.current, { type: recorder.mimeType || 'audio/webm' }));
+      };
+      try {
+        recorder.stop();
+      } catch {
+        resolve(new Blob(recChunksRef.current, { type: recorder.mimeType || 'audio/webm' }));
+      }
+    });
+    stopRecordingCleanup();
+    setRecording(false);
+    setRecSec(0);
+    setRecBars([]);
+
+    if (blob.size < 256) {
+      fail('录音时间过短');
+      return;
+    }
+
+    progress('上传语音中…');
     fail('');
     try {
       const { global, pref, single, burn } = options;
       resolveRetention(global, pref, single);
-      const payload: Payload = file
-        ? await upload(file, trimmed || undefined)
-        : { type: 'text', text: trimmed };
+      const basePayload = await uploadVoice(blob, duration, waveform);
+      const payload: Payload = replyTo ? { ...basePayload, replyTo } : basePayload;
       if (!live.current) return;
       const m: Message = room.group
         ? {
@@ -146,19 +432,174 @@ export function Composer({
               payload,
               retention: single,
               burn,
+              replyToId: replyTo?.id ?? null,
             })),
             ciphertext: null,
           }
         : {
-            ...(await chat.send(room.id, payload, single, burn)),
+            ...(await chat.send(room.id, payload, single, burn, replyTo?.id ?? null)),
             direction: 'out',
             envelope: null,
           };
       if (!live.current) return;
       sent(m, payload);
+      onCancelReply?.();
       set({ global, pref, burn: { mode: 'off' } });
-      setDraftFile(null);
+    } catch (e) {
+      fail(explain(e));
+    } finally {
+      progress('');
+    }
+  }
+
+  function applyMention(member: MentionMember) {
+    const field = input.current;
+    if (!field) return;
+    const pos = field.selectionStart ?? text.length;
+    const before = text.slice(0, pos);
+    const after = text.slice(pos);
+    const match = /(^|\s)@([^\s@]{0,24})$/.exec(before);
+    if (!match) {
+      setMentionQuery(null);
+      return;
+    }
+    const label = userDisplayName(member);
+    const replaceStart = before.length - match[0].length + match[1]!.length;
+    const nextText = `${before.slice(0, replaceStart)}@${label} ${after}`;
+    const cursor = replaceStart + label.length + 2;
+    mentionedIds.current.add(member.userId);
+    edit(nextText);
+    if (!editing) setDraft(key, nextText);
+    setMentionQuery(null);
+    requestAnimationFrame(() => {
+      field.focus();
+      field.setSelectionRange(cursor, cursor);
+      field.style.height = 'auto';
+      field.style.height = `${Math.min(field.scrollHeight, 160)}px`;
+    });
+  }
+
+  async function send() {
+    if (disabledReason) return;
+    const trimmed = text.trim();
+    const mentions =
+      room.group && mentionedIds.current.size > 0 ? [...mentionedIds.current] : undefined;
+
+    if (editing) {
+      if (busy) return;
+      if (editing.payload.type === 'text' && !trimmed) {
+        fail('文本消息不能为空');
+        return;
+      }
+      progress('保存编辑中…');
+      fail('');
+      try {
+        const prev = editing.payload;
+        let nextPayload: Payload;
+        if (prev.type === 'text') {
+          nextPayload = {
+            type: 'text',
+            text: trimmed,
+            ...(prev.replyTo ? { replyTo: prev.replyTo } : {}),
+            ...(mentions ? { mentions } : prev.mentions ? { mentions: prev.mentions } : {}),
+          };
+        } else if (prev.type === 'image' || prev.type === 'video') {
+          nextPayload = {
+            type: prev.type,
+            attachment: prev.attachment,
+            ...(trimmed ? { text: trimmed } : {}),
+            ...(prev.replyTo ? { replyTo: prev.replyTo } : {}),
+          } as Payload;
+        } else if (prev.type === 'album') {
+          nextPayload = {
+            type: 'album',
+            attachments: prev.attachments,
+            ...(trimmed ? { text: trimmed } : {}),
+            ...(prev.replyTo ? { replyTo: prev.replyTo } : {}),
+          };
+        } else if (prev.type === 'file') {
+          nextPayload = {
+            type: 'file',
+            attachment: prev.attachment,
+            ...(trimmed ? { text: trimmed } : {}),
+            ...(prev.replyTo ? { replyTo: prev.replyTo } : {}),
+          };
+        } else {
+          nextPayload = prev;
+        }
+        const updated: Message =
+          'groupId' in editing.message
+            ? {
+                ...(await chat.groups.editGroupMessage(editing.message, nextPayload)),
+                ciphertext: null,
+              }
+            : {
+                ...(await chat.edit(editing.message, nextPayload)),
+                direction: 'out',
+                envelope: null,
+              };
+        if (!live.current) return;
+        onEdited?.(updated, nextPayload);
+        onCancelEdit?.();
+        mentionedIds.current.clear();
+        edit(getDraft(key));
+        if (input.current) input.current.style.height = 'auto';
+      } catch (e) {
+        fail(explain(e));
+      } finally {
+        progress('');
+        if (live.current) input.current?.focus();
+      }
+      return;
+    }
+
+    if (!options || busy || (draftFiles.length === 0 && !trimmed)) return;
+    const totalSize = draftFiles.reduce((acc, f) => acc + f.size, 0);
+    progress(
+      draftFiles.length > 0
+        ? `加密上传中… (${draftFiles.length} 个 · ${formatFileSize(totalSize)})`
+        : '发送中…',
+    );
+    fail('');
+    try {
+      const { global, pref, single, burn } = options;
+      resolveRetention(global, pref, single);
+      const basePayload: Payload =
+        draftFiles.length > 0
+          ? await uploadFiles(draftFiles, trimmed || undefined)
+          : { type: 'text', text: trimmed };
+      const payload: Payload = {
+        ...basePayload,
+        ...(replyTo ? { replyTo } : {}),
+        ...(mentions ? { mentions } : {}),
+      };
+      if (!live.current) return;
+      const m: Message = room.group
+        ? {
+            ...(await chat.groups.sendGroupMessage({
+              groupId: room.id,
+              senderDeviceId: chat.deviceId,
+              payload,
+              retention: single,
+              burn,
+              replyToId: replyTo?.id ?? null,
+            })),
+            ciphertext: null,
+          }
+        : {
+            ...(await chat.send(room.id, payload, single, burn, replyTo?.id ?? null)),
+            direction: 'out',
+            envelope: null,
+          };
+      if (!live.current) return;
+      sent(m, payload);
+      onCancelReply?.();
+      set({ global, pref, burn: { mode: 'off' } });
+      setDraftFiles([]);
+      mentionedIds.current.clear();
+      setMentionQuery(null);
       edit('');
+      setDraft(key, '');
       if (input.current) input.current.style.height = 'auto';
     } catch (e) {
       fail(explain(e));
@@ -169,14 +610,30 @@ export function Composer({
   }
 
   function updateDraft(field: HTMLTextAreaElement) {
-    edit(field.value);
+    const val = field.value;
+    edit(val);
+    if (!editing) setDraft(key, val);
     field.style.height = 'auto';
     field.style.height = `${Math.min(field.scrollHeight, 160)}px`;
+
+    if (val.trim()) emitTypingSignal();
+
+    if (room.group && groupMembers?.length) {
+      const pos = field.selectionStart ?? val.length;
+      const before = val.slice(0, pos);
+      const match = /(?:^|\s)@([^\s@]{0,24})$/.exec(before);
+      setMentionQuery(match ? (match[1] ?? '') : null);
+    } else {
+      setMentionQuery(null);
+    }
   }
 
   const inserted = useRef(false);
-  const disabled = !!busy || !options;
-  const canSend = !disabled && (!!draftFile || !!text.trim());
+  const disabled = !!busy || !options || !!disabledReason;
+  const canSend = editing
+    ? !busy && (editing.payload.type !== 'text' || !!text.trim())
+    : !disabled && (draftFiles.length > 0 || !!text.trim());
+  const showVoiceBtn = !editing && !recording && draftFiles.length === 0 && !text.trim();
   const effectiveRetention = options ? (options.single ?? options.pref ?? options.global) : undefined;
   const hasSpecialPolicy =
     options && (options.burn.mode !== 'off' || effectiveRetention?.mode !== 'forever');
@@ -203,9 +660,7 @@ export function Composer({
         e.preventDefault();
         dragDepth.current = 0;
         setDragging(false);
-        const files = e.dataTransfer.files;
-        if (files.length === 1 && files[0]) attachFile(files[0]);
-        else if (files.length > 1) fail('请一次拖入一个图片或视频');
+        if (e.dataTransfer.files.length > 0) attachFiles(e.dataTransfer.files);
       }}
     >
       {children}
@@ -215,14 +670,52 @@ export function Composer({
           <div className="grid size-14 place-items-center rounded-2xl bg-primary/14 text-primary">
             <UploadCloud size={28} />
           </div>
-          <p className="mt-3 text-base font-semibold">松开以添加图片或视频</p>
-          <p className="mt-1 text-xs text-muted-foreground">添加后可继续输入配文，合并为同一条消息发送</p>
+          <p className="mt-3 text-base font-semibold">松开以添加图片、视频或任意文件</p>
+          <p className="mt-1 text-xs text-muted-foreground">
+            支持多图合集（最多 10 张）及 PDF / ZIP / 代码等端到端加密文件
+          </p>
         </div>
       )}
 
-      {/* 底部输入区：悬浮圆角输入岛 + 圆形发送按钮 */}
+      {/* 底部输入区：悬浮圆角输入岛 + 圆形发送/语音按钮 */}
       <footer className="shrink-0 px-2.5 pt-1.5 pb-[max(0.65rem,env(safe-area-inset-bottom))] md:px-5 md:pb-4">
-        <div className="mx-auto max-w-[46rem]">
+        <div className="relative mx-auto max-w-[46rem]">
+          {/* 群聊 @提及 自动补全浮层 */}
+          {mentionCandidates.length > 0 && !recording && (
+            <div
+              role="listbox"
+              aria-label="提及群成员"
+              className="tg-animate-pop tg-menu-shadow absolute right-0 bottom-full left-0 z-30 mb-2 max-h-56 overflow-y-auto rounded-2xl border border-border/75 bg-popover/96 p-1.5 backdrop-blur-xl"
+            >
+              {mentionCandidates.map((m, idx) => {
+                const name = userDisplayName(m);
+                const selected = idx === mentionIdx;
+                return (
+                  <button
+                    key={m.userId}
+                    type="button"
+                    role="option"
+                    aria-selected={selected}
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      applyMention(m);
+                    }}
+                    className={cn(
+                      'flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-sm transition-colors',
+                      selected ? 'bg-[var(--chat-active)] text-[var(--chat-active-fg)]' : 'hover:bg-muted',
+                    )}
+                  >
+                    <EntityAvatar seed={m.userId} name={name} avatarId={m.avatarId} size="xs" />
+                    <span className="truncate font-medium">{name}</span>
+                    {m.displayName && (
+                      <span className="truncate text-xs text-muted-foreground">@{m.username}</span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
           {/* 特殊策略 / 上传 / 错误提示条 */}
           {(hasSpecialPolicy || busy || error) && (
             <div className="mb-1.5 flex flex-wrap items-center gap-1.5 px-1">
@@ -283,202 +776,429 @@ export function Composer({
             </div>
           )}
 
-          {/* 待发送图片/视频预览条（支持图文同一条消息发送） */}
-          {draftFile && (
-            <div className="tg-animate-in tg-float mb-2 flex items-center gap-3 rounded-2xl border border-border/65 bg-card px-3 py-2">
-              {draftPreview ? (
-                <img
-                  src={draftPreview}
-                  alt="待发送图片预览"
-                  className="size-12 shrink-0 rounded-xl object-cover"
-                />
-              ) : (
-                <span className="grid size-12 shrink-0 place-items-center rounded-xl bg-muted text-muted-foreground">
-                  <Film size={20} />
-                </span>
-              )}
-              <div className="min-w-0 flex-1">
-                <p className="truncate text-sm font-medium">{draftFile.name || '已选择媒体'}</p>
-                <p className="text-xs text-muted-foreground">
-                  {formatFileSize(draftFile.size)} · 可继续输入文字作为配文
+          {/* 编辑状态提示条 */}
+          {editing && (
+            <div className="tg-animate-in tg-float mb-2 flex items-center gap-3 rounded-2xl border border-border/65 bg-card px-3.5 py-2">
+              <span className="grid size-8 shrink-0 place-items-center rounded-xl bg-primary/12 text-primary">
+                <Pencil size={15} />
+              </span>
+              <div className="min-w-0 flex-1 border-l-2 border-primary pl-2.5">
+                <p className="text-xs font-semibold text-primary">正在编辑消息</p>
+                <p className="truncate text-xs text-muted-foreground">
+                  {payloadPreview(editing.payload)}
                 </p>
               </div>
               <Button
                 type="button"
                 variant="ghost"
-                aria-label="移除待发附件"
-                title="移除待发附件"
+                aria-label="取消编辑"
+                title="取消编辑"
                 disabled={!!busy}
                 className="size-8 min-h-0 min-w-0 shrink-0 rounded-full p-0 text-muted-foreground hover:text-foreground"
-                onClick={() => setDraftFile(null)}
+                onClick={() => {
+                  onCancelEdit?.();
+                  edit(getDraft(key));
+                  if (input.current) input.current.style.height = 'auto';
+                }}
               >
                 <X size={16} />
               </Button>
             </div>
           )}
 
-          <div className="flex min-w-0 items-end gap-2">
-            {/* 左侧输入岛（同心圆角 + 双层环境阴影） */}
-            <div className="tg-float flex min-w-0 flex-1 items-end gap-0.5 rounded-[24px] border border-border/60 bg-card p-1 transition-[border-color,box-shadow] focus-within:border-primary/50">
-              <Popover.Root>
-                <Popover.Trigger asChild>
+          {/* 引用回复预览条 */}
+          {!editing && replyTo && (
+            <div className="tg-animate-in tg-float mb-2 flex items-center gap-3 rounded-2xl border border-border/65 bg-card px-3.5 py-2">
+              <span className="grid size-8 shrink-0 place-items-center rounded-xl bg-primary/12 text-primary">
+                <Reply size={15} />
+              </span>
+              <div className="min-w-0 flex-1 border-l-2 border-primary pl-2.5">
+                <p className="truncate text-xs font-semibold text-primary">
+                  回复 {replyTo.senderName}
+                </p>
+                <p className="truncate text-xs text-muted-foreground">{replyTo.preview}</p>
+              </div>
+              <Button
+                type="button"
+                variant="ghost"
+                aria-label="取消回复"
+                title="取消回复"
+                disabled={!!busy}
+                className="size-8 min-h-0 min-w-0 shrink-0 rounded-full p-0 text-muted-foreground hover:text-foreground"
+                onClick={() => onCancelReply?.()}
+              >
+                <X size={16} />
+              </Button>
+            </div>
+          )}
+
+          {/* 待发送附件预览条（单图/多图相册/视频/任意文件） */}
+          {!editing && draftFiles.length > 0 && (
+            <div className="tg-animate-in tg-float mb-2 rounded-2xl border border-border/65 bg-card px-3 py-2">
+              {draftFiles.length === 1 ? (
+                <div className="flex items-center gap-3">
+                  {draftPreviews[0] ? (
+                    <img
+                      src={draftPreviews[0]}
+                      alt="待发送图片预览"
+                      className="size-12 shrink-0 rounded-xl object-cover"
+                    />
+                  ) : (
+                    <span className="grid size-12 shrink-0 place-items-center rounded-xl bg-muted text-muted-foreground">
+                      {draftFiles[0]!.type.startsWith('video/') ? (
+                        <Film size={20} />
+                      ) : (
+                        <FileText size={20} />
+                      )}
+                    </span>
+                  )}
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate text-sm font-medium">
+                      {draftFiles[0]!.name || '已选择附件'}
+                    </p>
+                    <p className="text-xs text-muted-foreground">
+                      {formatFileSize(draftFiles[0]!.size)} · 可继续输入文字作为配文
+                    </p>
+                  </div>
                   <Button
                     type="button"
                     variant="ghost"
-                    aria-label="插入表情"
-                    title="插入表情"
+                    aria-label="移除待发附件"
+                    title="移除待发附件"
                     disabled={!!busy}
-                    className="size-10 min-h-0 min-w-0 shrink-0 rounded-full p-0 text-muted-foreground hover:text-primary"
+                    className="size-8 min-h-0 min-w-0 shrink-0 rounded-full p-0 text-muted-foreground hover:text-foreground"
+                    onClick={() => setDraftFiles([])}
                   >
-                    <Smile size={21} />
+                    <X size={16} />
                   </Button>
-                </Popover.Trigger>
-                <Popover.Portal>
-                  <Popover.Content
-                    aria-label="常用表情"
-                    side="top"
-                    align="start"
-                    sideOffset={10}
-                    collisionPadding={10}
-                    className="tg-animate-pop z-50 w-[min(20rem,92vw)] overflow-hidden rounded-2xl border border-border/80 bg-card shadow-2xl"
-                    onCloseAutoFocus={(e) => {
-                      if (!inserted.current) return;
-                      inserted.current = false;
-                      e.preventDefault();
-                      input.current?.focus();
-                    }}
-                  >
-                    <div className="flex border-b border-border/70 px-1.5 pt-1.5">
-                      {EMOJI_GROUPS.map((g) => (
+                </div>
+              ) : (
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between text-xs text-muted-foreground">
+                    <span>多图相册 · 已选 {draftFiles.length} / 10 张图片</span>
+                    <button
+                      type="button"
+                      className="text-destructive hover:underline"
+                      onClick={() => setDraftFiles([])}
+                    >
+                      清空全部
+                    </button>
+                  </div>
+                  <div className="no-scrollbar flex gap-2 overflow-x-auto py-0.5">
+                    {draftFiles.map((f, idx) => (
+                      <div key={`${f.name}-${idx}`} className="relative size-14 shrink-0">
+                        {draftPreviews[idx] && (
+                          <img
+                            src={draftPreviews[idx]}
+                            alt={f.name}
+                            className="size-full rounded-xl object-cover"
+                          />
+                        )}
                         <button
-                          key={g.id}
                           type="button"
-                          onClick={() => setEmojiTab(g.id)}
-                          className={cn(
-                            'flex-1 rounded-t-xl px-2 py-2 text-xs font-medium transition-colors',
-                            emojiTab === g.id
-                              ? 'border-b-2 border-primary text-primary'
-                              : 'text-muted-foreground hover:text-foreground',
-                          )}
+                          aria-label={`移除第 ${idx + 1} 张图片`}
+                          onClick={() =>
+                            setDraftFiles((prev) => prev.filter((_, i) => i !== idx))
+                          }
+                          className="absolute -top-1 -right-1 grid size-5 place-items-center rounded-full bg-black/70 text-white hover:bg-black"
                         >
-                          {g.label}
+                          <X size={11} />
                         </button>
-                      ))}
-                    </div>
-                    <div className="grid max-h-52 grid-cols-6 gap-0.5 overflow-y-auto p-2">
-                      {activeEmojiGroup.items.map((emoji) => (
-                        <Popover.Close
-                          key={emoji}
-                          className="grid h-10 place-items-center rounded-xl text-xl transition-transform hover:scale-110 hover:bg-muted"
-                          disabled={!!busy}
-                          onClick={() => {
-                            const field = input.current;
-                            if (!field) return;
-                            field.setRangeText(emoji, field.selectionStart, field.selectionEnd, 'end');
-                            updateDraft(field);
-                            inserted.current = true;
-                          }}
-                        >
-                          {emoji}
-                        </Popover.Close>
-                      ))}
-                    </div>
-                  </Popover.Content>
-                </Popover.Portal>
-              </Popover.Root>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
 
-              <input
-                ref={picker}
-                type="file"
-                className="hidden"
-                accept="image/*,video/*"
-                onChange={(e) => {
-                  const file = e.target.files?.[0];
-                  e.target.value = '';
-                  if (file) attachFile(file);
-                }}
-              />
-
-              <Textarea
-                ref={input}
-                rows={1}
-                aria-label="消息内容"
-                placeholder={draftFile ? '添加说明文字（可选，支持 Markdown）…' : '输入消息（支持 Markdown）…'}
-                className="max-h-40 min-h-10 min-w-0 flex-1 resize-none border-0 bg-transparent px-2 py-2 text-[15px] leading-6 focus-visible:outline-none md:text-[14.5px]"
-                value={text}
-                readOnly={!!busy}
-                onChange={(e) => updateDraft(e.currentTarget)}
-                onPaste={(e) => {
-                  const item = Array.from(e.clipboardData.items).find((it) =>
-                    it.type.startsWith('image/'),
-                  );
-                  const pasted = item?.getAsFile();
-                  if (pasted) {
-                    e.preventDefault();
-                    attachFile(pasted);
-                  }
-                }}
-                onKeyDown={(e) => {
-                  if (
-                    e.key === 'Enter' &&
-                    !e.shiftKey &&
-                    !e.nativeEvent.isComposing &&
-                    matchMedia('(min-width:768px) and (pointer:fine)').matches
-                  ) {
-                    e.preventDefault();
-                    void send();
-                  }
-                }}
-              />
-
+          {disabledReason ? (
+            <div className="tg-float flex items-center justify-center gap-2 rounded-[24px] border border-border/65 bg-card/95 px-4 py-3 text-sm text-muted-foreground">
+              <Lock size={15} className="shrink-0" />
+              <span>{disabledReason}</span>
+            </div>
+          ) : recording ? (
+            /* 语音录制状态条 */
+            <div className="flex min-w-0 items-center gap-2">
+              <div className="tg-float flex min-h-12 min-w-0 flex-1 items-center gap-3 rounded-[24px] border border-destructive/40 bg-card px-4 py-2">
+                <span className="size-2.5 shrink-0 animate-pulse rounded-full bg-destructive" />
+                <span className="shrink-0 font-mono text-sm font-semibold tabular-nums text-destructive">
+                  {formatRecTime(recSec)}
+                </span>
+                <div className="flex h-6 min-w-0 flex-1 items-end gap-[2.5px] overflow-hidden">
+                  {Array.from({ length: 28 }, (_, i) => {
+                    const h = recBars[recBars.length - 28 + i] ?? 18;
+                    return (
+                      <span
+                        key={i}
+                        style={{ height: `${h}%` }}
+                        className="w-[3px] flex-1 rounded-full bg-primary/70 transition-all duration-100"
+                      />
+                    );
+                  })}
+                </div>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  aria-label="取消录音"
+                  title="取消录音"
+                  onClick={cancelRecording}
+                  className="size-9 min-h-0 min-w-0 shrink-0 rounded-full p-0 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                >
+                  <Trash2 size={18} />
+                </Button>
+              </div>
               <Button
                 type="button"
-                variant="ghost"
-                aria-label="发送选项"
-                title="发送选项（阅后即焚 / 定时自动删除）"
-                aria-haspopup="dialog"
-                disabled={disabled}
-                onClick={() => show(true)}
-                className={cn(
-                  'size-10 min-h-0 min-w-0 shrink-0 rounded-full p-0',
-                  options && options.burn.mode !== 'off'
-                    ? 'bg-orange-500/15 text-orange-600 hover:bg-orange-500/20 dark:text-orange-300'
-                    : effectiveRetention && effectiveRetention.mode !== 'forever'
-                      ? 'text-primary'
-                      : 'text-muted-foreground hover:text-primary',
-                )}
+                aria-label="发送语音"
+                title="发送语音消息"
+                className="tg-float size-12 min-h-0 min-w-0 shrink-0 rounded-full p-0"
+                onClick={() => void finishAndSendVoice()}
               >
-                {options && options.burn.mode !== 'off' ? <Flame size={20} /> : <Timer size={20} />}
-              </Button>
-
-              <Button
-                type="button"
-                variant="ghost"
-                aria-label="发送图片或视频"
-                title="添加图片或视频（可与文字同发）"
-                className={cn(
-                  'size-10 min-h-0 min-w-0 shrink-0 rounded-full p-0',
-                  draftFile ? 'text-primary' : 'text-muted-foreground hover:text-primary',
-                )}
-                disabled={disabled}
-                onClick={() => picker.current?.click()}
-              >
-                <Paperclip size={20} />
+                <Send size={19} className="-ml-0.5" />
               </Button>
             </div>
+          ) : (
+            <div className="flex min-w-0 items-end gap-2">
+              {/* 左侧输入岛（同心圆角 + 双层环境阴影） */}
+              <div className="tg-float flex min-w-0 flex-1 items-end gap-0.5 rounded-[24px] border border-border/60 bg-card p-1 transition-[border-color,box-shadow] focus-within:border-primary/50">
+                <Popover.Root>
+                  <Popover.Trigger asChild>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      aria-label="插入表情"
+                      title="插入表情"
+                      disabled={!!busy}
+                      className="size-10 min-h-0 min-w-0 shrink-0 rounded-full p-0 text-muted-foreground hover:text-primary"
+                    >
+                      <Smile size={21} />
+                    </Button>
+                  </Popover.Trigger>
+                  <Popover.Portal>
+                    <Popover.Content
+                      aria-label="常用表情"
+                      side="top"
+                      align="start"
+                      sideOffset={10}
+                      collisionPadding={10}
+                      className="tg-animate-pop z-50 w-[min(20rem,92vw)] overflow-hidden rounded-2xl border border-border/80 bg-card shadow-2xl"
+                      onCloseAutoFocus={(e) => {
+                        if (!inserted.current) return;
+                        inserted.current = false;
+                        e.preventDefault();
+                        input.current?.focus();
+                      }}
+                    >
+                      <div className="flex border-b border-border/70 px-1.5 pt-1.5">
+                        {EMOJI_GROUPS.map((g) => (
+                          <button
+                            key={g.id}
+                            type="button"
+                            onClick={() => setEmojiTab(g.id)}
+                            className={cn(
+                              'flex-1 rounded-t-xl px-2 py-2 text-xs font-medium transition-colors',
+                              emojiTab === g.id
+                                ? 'border-b-2 border-primary text-primary'
+                                : 'text-muted-foreground hover:text-foreground',
+                            )}
+                          >
+                            {g.label}
+                          </button>
+                        ))}
+                      </div>
+                      <div className="grid max-h-52 grid-cols-6 gap-0.5 overflow-y-auto p-2">
+                        {activeEmojiGroup.items.map((emoji) => (
+                          <Popover.Close
+                            key={emoji}
+                            className="grid h-10 place-items-center rounded-xl text-xl transition-transform hover:scale-110 hover:bg-muted"
+                            disabled={!!busy}
+                            onClick={() => {
+                              const field = input.current;
+                              if (!field) return;
+                              field.setRangeText(emoji, field.selectionStart, field.selectionEnd, 'end');
+                              updateDraft(field);
+                              inserted.current = true;
+                            }}
+                          >
+                            {emoji}
+                          </Popover.Close>
+                        ))}
+                      </div>
+                    </Popover.Content>
+                  </Popover.Portal>
+                </Popover.Root>
 
-            {/* 独立圆形发送按钮 */}
-            <Button
-              type="button"
-              aria-label="发送"
-              title="发送消息"
-              className="tg-float size-12 min-h-0 min-w-0 shrink-0 rounded-full p-0 transition-transform hover:scale-[1.03] disabled:scale-100 disabled:opacity-40"
-              disabled={!canSend}
-              onClick={() => void send()}
-            >
-              <Send size={19} className="-ml-0.5" />
-            </Button>
-          </div>
+                <input
+                  ref={picker}
+                  type="file"
+                  multiple
+                  className="hidden"
+                  onChange={(e) => {
+                    if (e.target.files && e.target.files.length > 0) attachFiles(e.target.files);
+                    e.target.value = '';
+                  }}
+                />
+
+                <Textarea
+                  ref={input}
+                  rows={1}
+                  aria-label="消息内容"
+                  placeholder={
+                    draftFiles.length > 0
+                      ? '添加说明文字（可选，支持 Markdown 与 ||隐藏||）…'
+                      : room.group
+                        ? '输入消息（支持 Markdown、||隐藏|| 与 @提及）…'
+                        : '输入消息（支持 Markdown 与 ||隐藏||）…'
+                  }
+                  className="max-h-40 min-h-10 min-w-0 flex-1 resize-none border-0 bg-transparent px-2 py-2 text-[15px] leading-6 focus-visible:outline-none md:text-[14.5px]"
+                  value={text}
+                  readOnly={!!busy}
+                  onChange={(e) => updateDraft(e.currentTarget)}
+                  onPaste={(e) => {
+                    const files = Array.from(e.clipboardData.items)
+                      .filter((it) => it.kind === 'file')
+                      .map((it) => it.getAsFile())
+                      .filter((f): f is File => !!f);
+                    if (files.length > 0) {
+                      e.preventDefault();
+                      attachFiles(files);
+                    }
+                  }}
+                  onKeyDown={(e) => {
+                    // @提及菜单键盘导航
+                    if (mentionCandidates.length > 0) {
+                      if (e.key === 'ArrowDown') {
+                        e.preventDefault();
+                        setMentionIdx((i) => (i + 1) % mentionCandidates.length);
+                        return;
+                      }
+                      if (e.key === 'ArrowUp') {
+                        e.preventDefault();
+                        setMentionIdx(
+                          (i) => (i - 1 + mentionCandidates.length) % mentionCandidates.length,
+                        );
+                        return;
+                      }
+                      if (e.key === 'Enter' || e.key === 'Tab') {
+                        e.preventDefault();
+                        const hit = mentionCandidates[mentionIdx];
+                        if (hit) applyMention(hit);
+                        return;
+                      }
+                      if (e.key === 'Escape') {
+                        e.preventDefault();
+                        setMentionQuery(null);
+                        return;
+                      }
+                    }
+
+                    // Esc 取消编辑或引用回复
+                    if (e.key === 'Escape') {
+                      if (editing) {
+                        e.preventDefault();
+                        onCancelEdit?.();
+                        edit(getDraft(key));
+                        return;
+                      }
+                      if (replyTo) {
+                        e.preventDefault();
+                        onCancelReply?.();
+                        return;
+                      }
+                    }
+
+                    // 空输入框按 ↑ 快速编辑自己最后一条消息
+                    if (
+                      e.key === 'ArrowUp' &&
+                      !text &&
+                      !editing &&
+                      draftFiles.length === 0 &&
+                      onEditLastOwn
+                    ) {
+                      e.preventDefault();
+                      onEditLastOwn();
+                      return;
+                    }
+
+                    if (
+                      e.key === 'Enter' &&
+                      !e.shiftKey &&
+                      !e.nativeEvent.isComposing &&
+                      matchMedia('(min-width:768px) and (pointer:fine)').matches
+                    ) {
+                      e.preventDefault();
+                      void send();
+                    }
+                  }}
+                />
+
+                {!editing && (
+                  <>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      aria-label="发送选项"
+                      title="发送选项（阅后即焚 / 定时自动删除）"
+                      aria-haspopup="dialog"
+                      disabled={disabled}
+                      onClick={() => show(true)}
+                      className={cn(
+                        'size-10 min-h-0 min-w-0 shrink-0 rounded-full p-0',
+                        options && options.burn.mode !== 'off'
+                          ? 'bg-orange-500/15 text-orange-600 hover:bg-orange-500/20 dark:text-orange-300'
+                          : effectiveRetention && effectiveRetention.mode !== 'forever'
+                            ? 'text-primary'
+                            : 'text-muted-foreground hover:text-primary',
+                      )}
+                    >
+                      {options && options.burn.mode !== 'off' ? <Flame size={20} /> : <Timer size={20} />}
+                    </Button>
+
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      aria-label="添加图片、视频或文件"
+                      title="添加图片（可多选相册）、视频或任意文件"
+                      className={cn(
+                        'size-10 min-h-0 min-w-0 shrink-0 rounded-full p-0',
+                        draftFiles.length > 0 ? 'text-primary' : 'text-muted-foreground hover:text-primary',
+                      )}
+                      disabled={disabled}
+                      onClick={() => picker.current?.click()}
+                    >
+                      <Paperclip size={20} />
+                    </Button>
+                  </>
+                )}
+              </div>
+
+              {/* 独立圆形发送 / 保存编辑 / 录制语音按钮 */}
+              {showVoiceBtn ? (
+                <Button
+                  type="button"
+                  aria-label="录制语音消息"
+                  title="点击录制语音消息"
+                  className="tg-float size-12 min-h-0 min-w-0 shrink-0 rounded-full bg-card p-0 text-muted-foreground hover:bg-primary hover:text-primary-foreground"
+                  disabled={disabled}
+                  onClick={() => void startRecording()}
+                >
+                  <Mic size={20} />
+                </Button>
+              ) : (
+                <Button
+                  type="button"
+                  aria-label={editing ? '保存编辑' : '发送'}
+                  title={editing ? '保存编辑' : '发送消息'}
+                  className="tg-float size-12 min-h-0 min-w-0 shrink-0 rounded-full p-0 transition-transform hover:scale-[1.03] disabled:scale-100 disabled:opacity-40"
+                  disabled={!canSend}
+                  onClick={() => void send()}
+                >
+                  {editing ? <Check size={20} /> : <Send size={19} className="-ml-0.5" />}
+                </Button>
+              )}
+            </div>
+          )}
         </div>
       </footer>
 

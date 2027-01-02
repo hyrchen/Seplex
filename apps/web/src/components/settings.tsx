@@ -1,6 +1,10 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import type { MemberPermissions, PublicUser } from '@seplex/shared';
 import {
+  Bell,
+  Camera,
   HardDrive,
+  Image as ImageIcon,
   Laptop,
   LayoutDashboard,
   LogOut,
@@ -8,71 +12,122 @@ import {
   Monitor,
   MonitorSmartphone,
   Moon,
+  Palette,
   RefreshCw,
+  ShieldCheck,
   SlidersHorizontal,
   Sun,
   Ticket,
   Trash2,
   UserRound,
   Users,
+  Volume2,
 } from 'lucide-react';
 import { api, signOut, type Session, type Device } from '@/lib/device';
-import { explain, formatDateTime, retentionOptions, policyFromValue } from '@/lib/account';
+import {
+  explain,
+  formatDateTime,
+  retentionOptions,
+  policyFromValue,
+  userDisplayName,
+} from '@/lib/account';
 import { useTheme, type ThemeMode } from '@/lib/theme';
+import {
+  ACCENT_PRESETS,
+  WALLPAPER_PRESETS,
+  prepareWallpaperDataUrl,
+  useAppearance,
+  type AccentId,
+} from '@/lib/chat-prefs';
 import { cn } from '@/lib/utils';
+import { Input } from './ui/input';
 import {
   AdminFiles,
   AdminGroups,
   AdminOverview,
+  AdminPermissions,
   AdminSystemSettings,
   AdminUsers,
 } from './admin';
 import { Invites } from './invites';
 import { Button } from './ui/button';
-import { EntityAvatar } from './ui/entity-avatar';
+import { EntityAvatar, prepareAvatarBlob } from './ui/entity-avatar';
 import { Label } from './ui/label';
 import { Sheet, SheetContent, SheetTitle, SheetDescription, SheetClose } from './ui/sheet';
 import { Skeleton } from './ui/skeleton';
 import { Toast } from './ui/toast';
 
-export function Settings({
+function SectionNavButton({
+  label,
+  Icon,
+  active,
+  onClick,
+}: {
+  label: string;
+  Icon: typeof Sun;
+  active: boolean;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      aria-current={active ? 'page' : undefined}
+      className={cn(
+        'relative flex h-9.5 shrink-0 items-center gap-2.5 rounded-xl px-3 text-[13.5px] transition-colors',
+        active
+          ? 'bg-[var(--chat-active)] font-medium text-[var(--chat-active-fg)] md:before:absolute md:before:top-2 md:before:bottom-2 md:before:left-0 md:before:w-[2.5px] md:before:rounded-r-full md:before:bg-primary'
+          : 'font-normal text-muted-foreground hover:bg-[var(--chat-hover)] hover:text-foreground',
+      )}
+      onClick={onClick}
+    >
+      <Icon size={16} className={active ? 'text-primary' : 'text-muted-foreground/85'} />
+      {label}
+    </button>
+  );
+}
+
+/**
+ * 用户设置页（点击个人头像进入）：管理员与普通成员界面完全一致，仅管理个人资料、偏好与本机设备。
+ */
+export function UserProfilePage({
   session,
   onReset,
-  onTitleChange,
+  onUserChange,
 }: {
   session: Session;
   onReset: (logout: boolean) => void;
-  onTitleChange?: (title: string) => void;
+  onUserChange: (user: PublicUser) => void;
 }) {
   const { user, storage, deviceId } = session;
   const { mode, setMode } = useTheme();
-  const [section, setSection] = useState(user.role === 'admin' ? 'overview' : 'account');
+  const { prefs, update: updateAppearance } = useAppearance();
+  const [section, setSection] = useState<'account' | 'appearance' | 'devices'>('account');
+  const avatarPicker = useRef<HTMLInputElement>(null);
+  const wallpaperPicker = useRef<HTMLInputElement>(null);
 
-  const userSections = [
-    { id: 'account', label: '账号与偏好', Icon: UserRound },
-    { id: 'devices', label: '我的设备', Icon: MonitorSmartphone },
+  const [displayName, setDisplayName] = useState(user.displayName ?? '');
+  const [bio, setBio] = useState(user.bio ?? '');
+  const [profileBusy, setProfileBusy] = useState(false);
+
+  useEffect(() => {
+    setDisplayName(user.displayName ?? '');
+    setBio(user.bio ?? '');
+  }, [user.displayName, user.bio]);
+
+  const sections = [
+    { id: 'account' as const, label: '个人资料与偏好', Icon: UserRound },
+    { id: 'appearance' as const, label: '主题与壁纸', Icon: Palette },
+    { id: 'devices' as const, label: '我的设备', Icon: MonitorSmartphone },
   ];
-  const adminSections =
-    user.role === 'admin'
-      ? [
-          { id: 'overview', label: '管理概览', Icon: LayoutDashboard },
-          { id: 'users', label: '成员管理', Icon: Users },
-          { id: 'groups', label: '群聊管理', Icon: MessagesSquare },
-          { id: 'system', label: '系统设置', Icon: SlidersHorizontal },
-          { id: 'files', label: '服务器文件', Icon: HardDrive },
-          { id: 'invites', label: '注册与邀请', Icon: Ticket },
-        ]
-      : [];
-  const allSections = [...userSections, ...adminSections];
 
   const [devices, setDevices] = useState<Device[]>(),
     [preference, setPreference] = useState(0);
   const [error, setError] = useState(''),
     [notice, setNotice] = useState(''),
-    [busy, setBusy] = useState(false);
+    [busy, setBusy] = useState(false),
+    [avatarBusy, setAvatarBusy] = useState(false);
   const [action, setAction] = useState<Device | 'logout'>(),
-    [reload, setReload] = useState(0),
-    [overviewReload, setOverviewReload] = useState(0);
+    [reload, setReload] = useState(0);
   const logout = action === 'logout',
     local = logout || action?.id === deviceId;
 
@@ -93,6 +148,78 @@ export function Settings({
       active = false;
     };
   }, [reload, storage]);
+
+  async function uploadAvatar(file: File) {
+    setAvatarBusy(true);
+    setError('');
+    try {
+      const blob = await prepareAvatarBlob(file);
+      const { user: updated } = await api.uploadMyAvatar(blob);
+      onUserChange(updated);
+      setNotice('个人头像已更新');
+    } catch (e) {
+      setError(explain(e));
+    } finally {
+      setAvatarBusy(false);
+    }
+  }
+
+  async function removeAvatar() {
+    setAvatarBusy(true);
+    setError('');
+    try {
+      const { user: updated } = await api.deleteMyAvatar();
+      onUserChange(updated);
+      setNotice('已移除个人头像');
+    } catch (e) {
+      setError(explain(e));
+    } finally {
+      setAvatarBusy(false);
+    }
+  }
+
+  async function saveProfile(e: React.FormEvent) {
+    e.preventDefault();
+    if (profileBusy) return;
+    setProfileBusy(true);
+    setError('');
+    try {
+      const { user: updated } = await api.updateMyProfile({
+        displayName: displayName.trim() || null,
+        bio: bio.trim() || null,
+      });
+      onUserChange(updated);
+      setNotice('个人资料已保存');
+    } catch (err) {
+      setError(explain(err));
+    } finally {
+      setProfileBusy(false);
+    }
+  }
+
+  async function uploadWallpaper(file: File) {
+    setError('');
+    try {
+      const dataUrl = await prepareWallpaperDataUrl(file);
+      updateAppearance({ wallpaper: 'custom', customWallpaper: dataUrl });
+      setNotice('已应用自定义聊天壁纸');
+    } catch (err) {
+      setError(explain(err));
+    }
+  }
+
+  async function toggleDesktopNotify(enabled: boolean) {
+    if (enabled && typeof Notification !== 'undefined' && Notification.permission === 'default') {
+      const perm = await Notification.requestPermission().catch(() => 'denied');
+      if (perm !== 'granted') {
+        setNotice('浏览器未授予桌面通知权限');
+        updateAppearance({ desktopNotify: false });
+        return;
+      }
+    }
+    updateAppearance({ desktopNotify: enabled });
+    setNotice(enabled ? '已开启桌面通知' : '已关闭桌面通知');
+  }
 
   async function change(value: string) {
     setBusy(true);
@@ -135,73 +262,38 @@ export function Settings({
     { value: 'dark', label: '深色', Icon: Moon },
   ];
 
-  function renderNavItem({ id, label, Icon }: { id: string; label: string; Icon: typeof Sun }) {
-    const active = section === id;
-    return (
-      <button
-        key={id}
-        type="button"
-        aria-current={active ? 'page' : undefined}
-        className={cn(
-          'relative flex h-9.5 shrink-0 items-center gap-2.5 rounded-xl px-3 text-[13.5px] transition-colors',
-          active
-            ? 'bg-[var(--chat-active)] font-medium text-[var(--chat-active-fg)] md:before:absolute md:before:top-2 md:before:bottom-2 md:before:left-0 md:before:w-[2.5px] md:before:rounded-r-full md:before:bg-primary'
-            : 'font-normal text-muted-foreground hover:bg-[var(--chat-hover)] hover:text-foreground',
-        )}
-        onClick={() => setSection(id)}
-      >
-        <Icon size={16} className={active ? 'text-primary' : 'text-muted-foreground/85'} />
-        {label}
-      </button>
-    );
-  }
-
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-background md:flex-row">
-      {/* 左侧微暖极淡目录栏（移动端折叠为单行横向标签栏，不重复头像） */}
       <aside className="shrink-0 border-b border-border/80 bg-surface md:w-[252px] md:border-r md:border-b-0">
         <div className="hidden items-center gap-3 px-4 pt-4 pb-3 md:flex md:px-5 md:pt-5">
-          <EntityAvatar seed={user.id} name={user.username} size="sm" />
+          <EntityAvatar seed={user.id} name={userDisplayName(user)} avatarId={user.avatarId} size="sm" />
           <div className="min-w-0">
-            <h1 className="truncate text-[15px] font-semibold leading-tight">{user.username}</h1>
-            <p className="mt-0.5 text-xs text-muted-foreground">
-              {user.role === 'admin' ? '系统管理员' : '普通成员'}
-            </p>
+            <h1 className="truncate text-[15px] font-semibold leading-tight">{userDisplayName(user)}</h1>
+            <p className="mt-0.5 truncate text-xs text-muted-foreground">@{user.username}</p>
           </div>
         </div>
         <nav
-          aria-label="设置分类"
+          aria-label="用户设置分类"
           className="no-scrollbar flex gap-1 overflow-x-auto px-3 py-2 md:flex-col md:px-3 md:pt-0 md:pb-4"
         >
-          {userSections.map(renderNavItem)}
-          {adminSections.length > 0 && (
-            <>
-              <div className="hidden px-3 pt-4 pb-1.5 text-[11px] font-medium tracking-[0.06em] text-muted-foreground/75 uppercase md:block">
-                系统管理
-              </div>
-              {adminSections.map(renderNavItem)}
-            </>
-          )}
+          {sections.map(({ id, label, Icon }) => (
+            <SectionNavButton
+              key={id}
+              label={label}
+              Icon={Icon}
+              active={section === id}
+              onClick={() => setSection(id)}
+            />
+          ))}
         </nav>
       </aside>
 
-      {/* 右侧通透主画布（去多白卡堆叠，靠留白与细线分层） */}
       <div key={section} className="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain">
-        <div className="mx-auto grid max-w-5xl gap-5 p-4 pb-24 [overflow-wrap:anywhere] md:gap-6 md:px-10 md:py-8 md:pb-28">
+        <div className="mx-auto grid max-w-4xl gap-5 p-4 pb-24 [overflow-wrap:anywhere] md:gap-6 md:px-10 md:py-8 md:pb-28">
           <header className="flex items-center justify-between gap-3 border-b border-border/75 pb-3.5 md:pb-4">
             <h2 className="text-[20px] font-semibold tracking-[-0.025em] md:text-[22px]">
-              {allSections.find(({ id }) => id === section)?.label}
+              {sections.find(({ id }) => id === section)?.label}
             </h2>
-            {section === 'overview' && user.role === 'admin' && (
-              <Button
-                variant="outline"
-                className="h-8.5 min-h-0 shrink-0 rounded-xl px-3 text-xs"
-                onClick={() => setOverviewReload((n) => n + 1)}
-              >
-                <RefreshCw size={13.5} />
-                刷新
-              </Button>
-            )}
             {section === 'devices' && (
               <Button
                 variant="ghost"
@@ -223,53 +315,155 @@ export function Settings({
                 </p>
               )}
 
-              {/* 个人资料行 */}
-              <div className="flex items-center gap-4 pb-6">
-                <EntityAvatar seed={user.id} name={user.username} size="lg" />
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-2">
+              {/* 个人头像与资料 */}
+              <div className="flex flex-wrap items-center gap-4 pb-6">
+                <div className="relative">
+                  <EntityAvatar
+                    seed={user.id}
+                    name={user.username}
+                    avatarId={user.avatarId}
+                    size="xl"
+                  />
+                  <input
+                    ref={avatarPicker}
+                    type="file"
+                    accept="image/png,image/jpeg,image/webp"
+                    className="sr-only"
+                    aria-label="上传个人头像"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      e.target.value = '';
+                      if (f) void uploadAvatar(f);
+                    }}
+                  />
+                </div>
+                <div className="min-w-0 flex-1 space-y-2">
+                  <div>
                     <h3 className="text-base font-semibold">{user.username}</h3>
-                    {user.role === 'admin' && (
-                      <span className="rounded-md bg-accent px-2 py-0.5 text-[11.5px] font-medium text-accent-foreground">
-                        管理员
-                      </span>
+                    <p className="mt-0.5 text-xs text-muted-foreground">
+                      头像会在聊天消息、会话列表与群成员中展示（自动裁剪为正方形）。
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button
+                      type="button"
+                      variant="outline"
+                      disabled={avatarBusy}
+                      className="h-9 min-h-0 rounded-xl px-3.5 text-xs"
+                      onClick={() => avatarPicker.current?.click()}
+                    >
+                      <Camera size={14} />
+                      {avatarBusy ? '上传中…' : user.avatarId ? '更换头像' : '上传头像'}
+                    </Button>
+                    {user.avatarId && (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        disabled={avatarBusy}
+                        className="h-9 min-h-0 rounded-xl px-3 text-xs text-muted-foreground hover:text-destructive"
+                        onClick={() => void removeAvatar()}
+                      >
+                        移除头像
+                      </Button>
                     )}
                   </div>
-                  <p className="mt-0.5 text-sm text-muted-foreground">
-                    {user.role === 'admin' ? '系统管理员账号' : '普通成员账号'}
-                  </p>
                 </div>
               </div>
 
-              {/* 外观主题分段控件（嵌套同心圆角） */}
-              <div className="grid gap-3 py-6 sm:grid-cols-[1fr_auto] sm:items-center">
-                <div>
-                  <h3 className="text-sm font-medium">外观主题</h3>
-                  <p className="mt-0.5 text-xs text-muted-foreground">
-                    选择浅色、深色或自动跟随系统外观。
-                  </p>
+              {/* 个人昵称与简介 */}
+              <form onSubmit={(e) => void saveProfile(e)} className="grid gap-4 py-6">
+                <div className="grid gap-4 sm:grid-cols-2">
+                  <div className="space-y-1.5">
+                    <Label htmlFor="profile-display-name" className="text-sm font-medium">
+                      显示昵称
+                    </Label>
+                    <Input
+                      id="profile-display-name"
+                      maxLength={48}
+                      placeholder={user.username}
+                      disabled={profileBusy}
+                      value={displayName}
+                      onChange={(e) => setDisplayName(e.target.value)}
+                    />
+                    <p className="text-xs text-muted-foreground">
+                      留空则显示登录用户名 @{user.username}。
+                    </p>
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label htmlFor="profile-bio" className="text-sm font-medium">
+                      个人简介
+                    </Label>
+                    <Input
+                      id="profile-bio"
+                      maxLength={200}
+                      placeholder="写一句签名或简介…"
+                      disabled={profileBusy}
+                      value={bio}
+                      onChange={(e) => setBio(e.target.value)}
+                    />
+                    <p className="text-xs text-muted-foreground">
+                      展示在联系人与群成员详情栏中。
+                    </p>
+                  </div>
                 </div>
-                <div className="inline-grid grid-cols-3 gap-1 rounded-xl bg-muted/85 p-1">
-                  {themeOptions.map(({ value, label, Icon }) => {
-                    const active = mode === value;
-                    return (
-                      <button
-                        key={value}
-                        type="button"
-                        aria-pressed={active}
-                        onClick={() => setMode(value)}
-                        className={cn(
-                          'inline-flex h-8.5 items-center justify-center gap-1.5 rounded-[8px] px-3 text-xs font-medium transition-all',
-                          active
-                            ? 'bg-background text-foreground shadow-xs'
-                            : 'text-muted-foreground hover:text-foreground',
-                        )}
-                      >
-                        <Icon size={14} />
-                        <span>{label}</span>
-                      </button>
-                    );
-                  })}
+                <div className="flex justify-end">
+                  <Button
+                    type="submit"
+                    disabled={
+                      profileBusy ||
+                      (displayName.trim() === (user.displayName ?? '') &&
+                        bio.trim() === (user.bio ?? ''))
+                    }
+                    className="h-9 min-h-0 rounded-xl px-4 text-xs"
+                  >
+                    {profileBusy ? '保存中…' : '保存资料'}
+                  </Button>
+                </div>
+              </form>
+
+              {/* 通知与提示音 */}
+              <div className="grid gap-4 py-6">
+                <div className="flex items-center justify-between gap-4">
+                  <div className="flex items-start gap-2.5">
+                    <Bell size={16} className="mt-0.5 shrink-0 text-muted-foreground" />
+                    <div>
+                      <Label htmlFor="pref-notify" className="text-sm font-medium">
+                        浏览器桌面通知
+                      </Label>
+                      <p className="mt-0.5 text-xs text-muted-foreground">
+                        页面位于后台时，未免打扰会话的新消息弹出系统提醒。
+                      </p>
+                    </div>
+                  </div>
+                  <input
+                    id="pref-notify"
+                    type="checkbox"
+                    role="switch"
+                    checked={prefs.desktopNotify}
+                    onChange={(e) => void toggleDesktopNotify(e.target.checked)}
+                    className="h-6 w-11 shrink-0 cursor-pointer appearance-none rounded-full bg-input p-0.5 transition-colors before:block before:size-5 before:rounded-full before:bg-white before:shadow-sm before:transition-transform checked:bg-primary checked:before:translate-x-5"
+                  />
+                </div>
+                <div className="flex items-center justify-between gap-4">
+                  <div className="flex items-start gap-2.5">
+                    <Volume2 size={16} className="mt-0.5 shrink-0 text-muted-foreground" />
+                    <div>
+                      <Label htmlFor="pref-sound" className="text-sm font-medium">
+                        新消息提示音
+                      </Label>
+                      <p className="mt-0.5 text-xs text-muted-foreground">
+                        收到非免打扰会话消息时播放轻柔提示音。
+                      </p>
+                    </div>
+                  </div>
+                  <input
+                    id="pref-sound"
+                    type="checkbox"
+                    role="switch"
+                    checked={prefs.soundEnabled}
+                    onChange={(e) => updateAppearance({ soundEnabled: e.target.checked })}
+                    className="h-6 w-11 shrink-0 cursor-pointer appearance-none rounded-full bg-input p-0.5 transition-colors before:block before:size-5 before:rounded-full before:bg-white before:shadow-sm before:transition-transform checked:bg-primary checked:before:translate-x-5"
+                  />
                 </div>
               </div>
 
@@ -318,6 +512,160 @@ export function Settings({
                   <LogOut size={14} />
                   退出登录
                 </Button>
+              </div>
+            </div>
+          )}
+
+          {section === 'appearance' && (
+            <div className="max-w-2xl divide-y divide-border/75">
+              {error && (
+                <p role="alert" className="mb-4 rounded-xl bg-destructive/10 p-3 text-sm text-destructive">
+                  {error}
+                </p>
+              )}
+
+              {/* 浅色 / 深色模式 */}
+              <div className="grid gap-3 pb-6 sm:grid-cols-[1fr_auto] sm:items-center">
+                <div>
+                  <h3 className="text-sm font-medium">外观主题</h3>
+                  <p className="mt-0.5 text-xs text-muted-foreground">
+                    选择浅色、深色或自动跟随系统外观。
+                  </p>
+                </div>
+                <div className="inline-grid grid-cols-3 gap-1 rounded-xl bg-muted/85 p-1">
+                  {themeOptions.map(({ value, label, Icon }) => {
+                    const active = mode === value;
+                    return (
+                      <button
+                        key={value}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => setMode(value)}
+                        className={cn(
+                          'inline-flex h-8.5 items-center justify-center gap-1.5 rounded-[8px] px-3 text-xs font-medium transition-all',
+                          active
+                            ? 'bg-background text-foreground shadow-xs'
+                            : 'text-muted-foreground hover:text-foreground',
+                        )}
+                      >
+                        <Icon size={14} />
+                        <span>{label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* 聊天气泡与强调色 */}
+              <div className="space-y-3 py-6">
+                <div>
+                  <h3 className="text-sm font-medium">聊天气泡与主题色</h3>
+                  <p className="mt-0.5 text-xs text-muted-foreground">
+                    即时切换发送气泡与全站强调色。
+                  </p>
+                </div>
+                <div className="flex flex-wrap gap-2.5">
+                  {(Object.keys(ACCENT_PRESETS) as AccentId[]).map((key) => {
+                    const item = ACCENT_PRESETS[key];
+                    const active = prefs.accent === key;
+                    return (
+                      <button
+                        key={key}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => updateAppearance({ accent: key })}
+                        className={cn(
+                          'inline-flex items-center gap-2 rounded-xl border px-3 py-2 text-xs font-medium transition-all',
+                          active
+                            ? 'border-primary bg-accent text-accent-foreground shadow-2xs'
+                            : 'border-border/80 bg-card hover:bg-muted/70',
+                        )}
+                      >
+                        <span
+                          className="size-3.5 rounded-full shadow-2xs"
+                          style={{ backgroundColor: item.swatch }}
+                        />
+                        {item.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* 聊天背景壁纸 */}
+              <div className="space-y-3 py-6">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-sm font-medium">聊天背景壁纸</h3>
+                    <p className="mt-0.5 text-xs text-muted-foreground">
+                      选择预设渐变画布，或上传本地图片作为本机专属壁纸。
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <input
+                      ref={wallpaperPicker}
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp"
+                      className="sr-only"
+                      aria-label="上传自定义壁纸"
+                      onChange={(e) => {
+                        const f = e.target.files?.[0];
+                        e.target.value = '';
+                        if (f) void uploadWallpaper(f);
+                      }}
+                    />
+                    <Button
+                      type="button"
+                      variant="outline"
+                      className="h-8.5 min-h-0 rounded-xl px-3 text-xs"
+                      onClick={() => wallpaperPicker.current?.click()}
+                    >
+                      <ImageIcon size={14} />
+                      上传图片
+                    </Button>
+                  </div>
+                </div>
+                <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+                  {WALLPAPER_PRESETS.map((w) => {
+                    const active = prefs.wallpaper === w.id;
+                    return (
+                      <button
+                        key={w.id}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => updateAppearance({ wallpaper: w.id })}
+                        className={cn(
+                          'group overflow-hidden rounded-2xl border text-left transition-all',
+                          active
+                            ? 'border-primary ring-2 ring-primary/25'
+                            : 'border-border/80 hover:border-primary/45',
+                        )}
+                      >
+                        <div className="h-16 w-full" style={{ background: w.preview }} />
+                        <div className="bg-card px-3 py-2 text-xs font-medium">{w.label}</div>
+                      </button>
+                    );
+                  })}
+                  {prefs.customWallpaper && (
+                    <button
+                      type="button"
+                      aria-pressed={prefs.wallpaper === 'custom'}
+                      onClick={() => updateAppearance({ wallpaper: 'custom' })}
+                      className={cn(
+                        'group overflow-hidden rounded-2xl border text-left transition-all',
+                        prefs.wallpaper === 'custom'
+                          ? 'border-primary ring-2 ring-primary/25'
+                          : 'border-border/80 hover:border-primary/45',
+                      )}
+                    >
+                      <div
+                        className="h-16 w-full bg-cover bg-center"
+                        style={{ backgroundImage: `url("${prefs.customWallpaper}")` }}
+                      />
+                      <div className="bg-card px-3 py-2 text-xs font-medium">自定义图片</div>
+                    </button>
+                  )}
+                </div>
               </div>
             </div>
           )}
@@ -386,21 +734,6 @@ export function Settings({
               )}
             </div>
           )}
-
-          {section === 'overview' && user.role === 'admin' && (
-            <AdminOverview
-              reloadKey={overviewReload}
-              onRefresh={() => setOverviewReload((n) => n + 1)}
-              onShowFiles={() => setSection('files')}
-            />
-          )}
-          {section === 'users' && user.role === 'admin' && <AdminUsers selfId={user.id} />}
-          {section === 'groups' && user.role === 'admin' && <AdminGroups />}
-          {section === 'system' && user.role === 'admin' && (
-            <AdminSystemSettings onTitleChange={onTitleChange} />
-          )}
-          {section === 'files' && user.role === 'admin' && <AdminFiles />}
-          {section === 'invites' && user.role === 'admin' && <Invites />}
         </div>
       </div>
 
@@ -440,6 +773,99 @@ export function Settings({
         </SheetContent>
       </Sheet>
       <Toast message={notice} onClose={() => setNotice('')} />
+    </div>
+  );
+}
+
+/**
+ * 专属系统管理后台（仅管理员可见，从导航栏「系统」进入）。
+ */
+export function AdminConsolePage({
+  session,
+  onTitleChange,
+  onPermissionsChange,
+}: {
+  session: Session;
+  onTitleChange?: (title: string) => void;
+  onPermissionsChange?: (perms: MemberPermissions) => void;
+}) {
+  const { user } = session;
+  const [section, setSection] = useState('overview');
+  const [overviewReload, setOverviewReload] = useState(0);
+
+  const adminSections = [
+    { id: 'overview', label: '管理概览', Icon: LayoutDashboard },
+    { id: 'users', label: '成员管理', Icon: Users },
+    { id: 'groups', label: '群聊管理', Icon: MessagesSquare },
+    { id: 'permissions', label: '权限管理', Icon: ShieldCheck },
+    { id: 'invites', label: '注册与邀请', Icon: Ticket },
+    { id: 'system', label: '系统设置', Icon: SlidersHorizontal },
+    { id: 'files', label: '服务器文件', Icon: HardDrive },
+  ];
+
+  return (
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-background md:flex-row">
+      <aside className="shrink-0 border-b border-border/80 bg-surface md:w-[252px] md:border-r md:border-b-0">
+        <div className="hidden items-center gap-3 px-4 pt-4 pb-3 md:flex md:px-5 md:pt-5">
+          <span className="grid size-9 shrink-0 place-items-center rounded-xl bg-primary/12 text-primary">
+            <SlidersHorizontal size={18} />
+          </span>
+          <div className="min-w-0">
+            <h1 className="truncate text-[15px] font-semibold leading-tight">系统后台</h1>
+            <p className="mt-0.5 text-xs text-muted-foreground">管理员控制台</p>
+          </div>
+        </div>
+        <nav
+          aria-label="系统管理分类"
+          className="no-scrollbar flex gap-1 overflow-x-auto px-3 py-2 md:flex-col md:px-3 md:pt-0 md:pb-4"
+        >
+          {adminSections.map(({ id, label, Icon }) => (
+            <SectionNavButton
+              key={id}
+              label={label}
+              Icon={Icon}
+              active={section === id}
+              onClick={() => setSection(id)}
+            />
+          ))}
+        </nav>
+      </aside>
+
+      <div key={section} className="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain">
+        <div className="mx-auto grid max-w-5xl gap-5 p-4 pb-24 [overflow-wrap:anywhere] md:gap-6 md:px-10 md:py-8 md:pb-28">
+          <header className="flex items-center justify-between gap-3 border-b border-border/75 pb-3.5 md:pb-4">
+            <h2 className="text-[20px] font-semibold tracking-[-0.025em] md:text-[22px]">
+              {adminSections.find(({ id }) => id === section)?.label}
+            </h2>
+            {section === 'overview' && (
+              <Button
+                variant="outline"
+                className="h-8.5 min-h-0 shrink-0 rounded-xl px-3 text-xs"
+                onClick={() => setOverviewReload((n) => n + 1)}
+              >
+                <RefreshCw size={13.5} />
+                刷新
+              </Button>
+            )}
+          </header>
+
+          {section === 'overview' && (
+            <AdminOverview
+              reloadKey={overviewReload}
+              onRefresh={() => setOverviewReload((n) => n + 1)}
+              onShowFiles={() => setSection('files')}
+            />
+          )}
+          {section === 'users' && <AdminUsers selfId={user.id} />}
+          {section === 'groups' && <AdminGroups />}
+          {section === 'permissions' && (
+            <AdminPermissions onPermissionsChange={onPermissionsChange} />
+          )}
+          {section === 'invites' && <Invites />}
+          {section === 'system' && <AdminSystemSettings onTitleChange={onTitleChange} />}
+          {section === 'files' && <AdminFiles />}
+        </div>
+      </div>
     </div>
   );
 }
