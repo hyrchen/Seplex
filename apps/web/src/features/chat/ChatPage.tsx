@@ -40,6 +40,7 @@ import {
 import { cn } from '@/lib/utils';
 import { listGroups } from './groups';
 import { filterRooms, roomKey, stamp, type Hub, type Room, type Signal } from './model';
+import { Outbox } from './outbox';
 import { People } from './People';
 import { Conversation } from './Conversation';
 
@@ -98,6 +99,7 @@ function SessionChat({
   useEffect(() => {
     let live = true,
       socket: ReturnType<typeof connectWebSocket> | undefined;
+    const outbox = new Outbox();
     const listeners: Hub['listeners'] = new Set();
     const emit = (event: Signal) => {
       if (live) for (const fn of listeners) fn(event);
@@ -105,8 +107,14 @@ function SessionChat({
     const report = (e: unknown) => {
       if (live) notify(explain(e));
     };
+    // 发送确认与同一消息的 WebSocket 通知通常相邻，合并它们触发的目录请求。
+    let refreshTimer: number | undefined;
     const refresh = () => {
-      if (live) update((v) => v + 1);
+      if (!live || refreshTimer !== undefined) return;
+      refreshTimer = window.setTimeout(() => {
+        refreshTimer = undefined;
+        if (live) update((v) => v + 1);
+      }, 100);
     };
     const markTyping = (rk: string, userId: string) => {
       const timerKey = `${rk}|${userId}`;
@@ -170,6 +178,7 @@ function SessionChat({
         );
         if (live) {
           setHubBase({
+            outbox,
             chat,
             listeners,
             notify,
@@ -271,6 +280,8 @@ function SessionChat({
       });
     return () => {
       live = false;
+      window.clearTimeout(refreshTimer);
+      outbox.close();
       socket?.close();
       listeners.clear();
       for (const timer of typingTimers.current.values()) window.clearTimeout(timer);

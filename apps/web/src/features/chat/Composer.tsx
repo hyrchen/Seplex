@@ -36,7 +36,6 @@ import {
   type Hub,
   type Room,
   type Message,
-  type PendingMessage,
   roomKey,
 } from './model';
 import { OptionsPanel, type Options, burnLabel, retentionLabel } from './Options';
@@ -184,11 +183,8 @@ export function Composer({
   onCancelEdit,
   onEdited,
   onEditLastOwn,
-  onPending,
-  onPendingResolve,
-  onPendingFail,
+  onQueued,
   disabledReason,
-  sent,
   children,
 }: {
   hub: Hub;
@@ -200,11 +196,8 @@ export function Composer({
   onCancelEdit?: () => void;
   onEdited?: (m: Message, p: Payload) => void;
   onEditLastOwn?: () => void;
-  onPending?: (item: PendingMessage) => void;
-  onPendingResolve?: (tempId: string, m: Message, p: Payload) => void;
-  onPendingFail?: (tempId: string, error: string, retry: () => void) => void;
+  onQueued: () => void;
   disabledReason?: string;
-  sent: (m: Message, p: Payload) => void;
   children: ReactNode;
 }) {
   const { chat } = hub,
@@ -212,7 +205,6 @@ export function Composer({
   const [options, set] = useState<Options>(),
     [panel, show] = useState(false),
     [busy, progress] = useState(''),
-    [uploadPct, setUploadPct] = useState<number | null>(null),
     [originalImage, setOriginalImage] = useState(false),
     [text, edit] = useState(() => getDraft(key)),
     [draftFiles, setDraftFiles] = useState<File[]>([]),
@@ -223,7 +215,6 @@ export function Composer({
     [emojiTab, setEmojiTab] = useState<'recent' | (typeof EMOJI_GROUPS)[number]['id']>('common'),
     [emojiQuery, setEmojiQuery] = useState(''),
     [recentEmojis, setRecentEmojis] = useState<string[]>(() => getRecentEmojis());
-  const uploadAbortRef = useRef<AbortController | null>(null);
 
   // @提及自动补全状态
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
@@ -515,48 +506,60 @@ export function Composer({
       return;
     }
 
-    progress('上传语音中…');
-    setUploadPct(0);
-    fail('');
-    const controller = new AbortController();
-    uploadAbortRef.current = controller;
+    if (!live.current) return;
     try {
-      const { global, pref, single, burn } = options;
-      resolveRetention(global, pref, single);
-      const basePayload = await uploadVoice(blob, duration, waveform, {
-        onProgress: setUploadPct,
-        signal: controller.signal,
-      });
-      const payload: Payload = replyTo ? { ...basePayload, replyTo } : basePayload;
-      if (!live.current) return;
-      const m: Message = room.group
-        ? {
+      enqueue(options, `语音 · ${Math.ceil(duration)} 秒`, [], (signal, onProgress) =>
+        uploadVoice(blob, duration, waveform, { signal, onProgress }),
+      );
+    } catch (e) {
+      fail(explain(e));
+    }
+  }
+
+  function enqueue(
+    { global, pref, single, burn }: Options,
+    label: string,
+    files: File[],
+    build: (signal: AbortSignal, progress: (pct: number) => void) => Promise<Payload>,
+  ) {
+    resolveRetention(global, pref, single);
+    const replyToId = replyTo?.id ?? null;
+    const concealed = burn.mode !== 'off';
+    onQueued();
+    hub.outbox.enqueue(key, {
+      text: concealed ? '阅后即焚消息' : label,
+      files: concealed ? undefined : files,
+      async prepare(signal, onProgress) {
+        // 预热失败不阻断上传；真正发送时仍由消息层重新获取和校验设备。
+        if (!room.group && files.length) void chat.directory().catch(() => undefined);
+        const base = await build(signal, onProgress);
+        return replyTo ? { ...base, replyTo } : base;
+      },
+      async deliver(payload, clientMessageId): Promise<Message> {
+        if (room.group) {
+          return {
             ...(await chat.groups.sendGroupMessage({
               groupId: room.id,
               senderDeviceId: chat.deviceId,
               payload,
               retention: single,
               burn,
-              replyToId: replyTo?.id ?? null,
+              replyToId,
+              clientMessageId,
             })),
             ciphertext: null,
-          }
-        : {
-            ...(await chat.send(room.id, payload, single, burn, replyTo?.id ?? null)),
-            direction: 'out',
-            envelope: null,
           };
-      if (!live.current) return;
-      sent(m, payload);
-      onCancelReply?.();
-      set({ global, pref, burn: { mode: 'off' } });
-    } catch (e) {
-      fail(explain(e));
-    } finally {
-      uploadAbortRef.current = null;
-      setUploadPct(null);
-      progress('');
-    }
+        }
+        return {
+          ...(await chat.send(room.id, payload, single, burn, replyToId, clientMessageId)),
+          direction: 'out',
+          envelope: null,
+        };
+      },
+    });
+    fail('');
+    onCancelReply?.();
+    set({ global, pref, burn: { mode: 'off' } });
   }
 
   function applyMention(member: MentionMember) {
@@ -661,126 +664,29 @@ export function Composer({
     }
 
     if (!options || busy || (draftFiles.length === 0 && !trimmed)) return;
-    const { global, pref, single, burn } = options;
-    resolveRetention(global, pref, single);
-
-    // 纯文本普通消息走乐观上屏（立刻展示发送中气泡，失败可在气泡旁一键重试）
-    if (draftFiles.length === 0 && burn.mode === 'off' && onPending && onPendingResolve && onPendingFail) {
-      const payload: Payload = {
-        type: 'text',
-        text: trimmed,
-        ...(replyTo ? { replyTo } : {}),
-        ...(mentions ? { mentions } : {}),
-      };
-      const snapReplyId = replyTo?.id ?? null;
-      const tempId = 'pending-' + crypto.randomUUID();
-      fail('');
-      onCancelReply?.();
-      set({ global, pref, burn: { mode: 'off' } });
-      mentionedIds.current.clear();
-      setMentionQuery(null);
-      edit('');
-      setDraft(key, '');
-      if (input.current) input.current.style.height = 'auto';
-
-      const dispatch = async () => {
-        onPending({
-          tempId,
-          payload,
-          createdAt: new Date().toISOString(),
-          status: 'sending',
-          cancel: () => onPendingResolve(tempId, undefined as unknown as Message, payload),
-        });
-        try {
-          const m: Message = room.group
-            ? {
-                ...(await chat.groups.sendGroupMessage({
-                  groupId: room.id,
-                  senderDeviceId: chat.deviceId,
-                  payload,
-                  retention: single,
-                  burn,
-                  replyToId: snapReplyId,
-                })),
-                ciphertext: null,
-              }
-            : {
-                ...(await chat.send(room.id, payload, single, burn, snapReplyId)),
-                direction: 'out',
-                envelope: null,
-              };
-          if (!live.current) return;
-          onPendingResolve(tempId, m, payload);
-        } catch (e) {
-          if (!live.current) return;
-          onPendingFail(tempId, explain(e), () => void dispatch());
-        }
-      };
-      void dispatch();
-      input.current?.focus();
-      return;
-    }
-
-    const totalSize = draftFiles.reduce((acc, f) => acc + f.size, 0);
-    const controller = new AbortController();
-    uploadAbortRef.current = controller;
-    if (draftFiles.length > 0) setUploadPct(0);
-    progress(
-      draftFiles.length > 0
-        ? `加密上传中… (${draftFiles.length} 个 · ${formatFileSize(totalSize)})`
-        : '发送中…',
-    );
-    fail('');
     try {
-      const basePayload: Payload =
-        draftFiles.length > 0
+      enqueue(options, trimmed, draftFiles, async (signal, onProgress) => {
+        const base: Payload = draftFiles.length
           ? await uploadFiles(draftFiles, trimmed || undefined, {
               originalImage,
-              onProgress: setUploadPct,
-              signal: controller.signal,
+              localPreview: options.burn.mode === 'off',
+              onProgress,
+              signal,
             })
           : { type: 'text', text: trimmed };
-      const payload: Payload = {
-        ...basePayload,
-        ...(replyTo ? { replyTo } : {}),
-        ...(mentions ? { mentions } : {}),
-      };
-      if (!live.current) return;
-      const m: Message = room.group
-        ? {
-            ...(await chat.groups.sendGroupMessage({
-              groupId: room.id,
-              senderDeviceId: chat.deviceId,
-              payload,
-              retention: single,
-              burn,
-              replyToId: replyTo?.id ?? null,
-            })),
-            ciphertext: null,
-          }
-        : {
-            ...(await chat.send(room.id, payload, single, burn, replyTo?.id ?? null)),
-            direction: 'out',
-            envelope: null,
-          };
-      if (!live.current) return;
-      sent(m, payload);
-      onCancelReply?.();
-      set({ global, pref, burn: { mode: 'off' } });
-      setDraftFiles([]);
-      mentionedIds.current.clear();
-      setMentionQuery(null);
-      edit('');
-      setDraft(key, '');
-      if (input.current) input.current.style.height = 'auto';
+        return mentions ? { ...base, mentions } : base;
+      });
     } catch (e) {
       fail(explain(e));
-    } finally {
-      uploadAbortRef.current = null;
-      setUploadPct(null);
-      progress('');
-      if (live.current) input.current?.focus();
+      return;
     }
+    setDraftFiles([]);
+    mentionedIds.current.clear();
+    setMentionQuery(null);
+    edit('');
+    setDraft(key, '');
+    if (input.current) input.current.style.height = 'auto';
+    input.current?.focus();
   }
 
   function updateDraft(field: HTMLTextAreaElement) {
@@ -950,26 +856,6 @@ export function Composer({
                 >
                   <span className="size-2 animate-pulse rounded-full bg-primary" />
                   <span>{busy}</span>
-                  {uploadPct !== null && (
-                    <>
-                      <span className="h-1.5 w-16 overflow-hidden rounded-full bg-primary/18">
-                        <span
-                          className="block h-full rounded-full bg-primary transition-all duration-150"
-                          style={{ width: `${uploadPct}%` }}
-                        />
-                      </span>
-                      <span className="tabular-nums">{uploadPct}%</span>
-                      <button
-                        type="button"
-                        aria-label="取消上传"
-                        title="取消上传"
-                        onClick={() => uploadAbortRef.current?.abort()}
-                        className="rounded-full p-0.5 text-muted-foreground hover:bg-muted hover:text-destructive"
-                      >
-                        <X size={12} />
-                      </button>
-                    </>
-                  )}
                 </span>
               )}
               {error && (

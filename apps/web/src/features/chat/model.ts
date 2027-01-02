@@ -28,16 +28,8 @@ export type Room = {
 export type Message = GroupMessageListItem | MessageListItem;
 export type Signal =
   WsEvent | { type: 'remove'; id: string } | { type: 'refresh' } | { type: 'keys'; id: string };
-export type PendingMessage = {
-  tempId: string;
-  payload: Payload;
-  createdAt: string;
-  status: 'sending' | 'failed';
-  error?: string;
-  retry?: () => void;
-  cancel: () => void;
-};
 export type Hub = {
+  outbox: import('./outbox').Outbox;
   chat: Chat;
   listeners: Set<(event: Signal) => void>;
   notify: (text: string) => void;

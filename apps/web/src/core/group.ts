@@ -26,6 +26,7 @@ export interface GroupSend {
   retention?: RetentionPolicy;
   attachmentIds?: string[];
   replyToId?: string | null;
+  clientMessageId?: string;
 }
 export function needsRotation(state: {
   createdAt: number;
@@ -100,7 +101,7 @@ export async function createGroupMessaging(ctx: {
   self: LocalDevice;
   olm: OlmDevice;
   schema: typeof payloadSchema;
-  run: <T>(job: () => Promise<T>) => Promise<T>;
+  run: <T>(job: () => Promise<T>, priority?: 'send') => Promise<T>;
   saveGroup: (update?: GroupUpdate) => Promise<void>;
   replenish: () => Promise<void>;
   onError: (e: unknown) => void;
@@ -201,6 +202,7 @@ export async function createGroupMessaging(ctx: {
     return imported;
   }
   async function send(input: GroupSend) {
+    const start = performance.now();
     const { groupId } = input;
     if (input.senderDeviceId !== senderDeviceId) throw new GroupError('UNTRUSTED_DEVICE');
     const payload = ctx.schema.parse(input.payload),
@@ -231,17 +233,20 @@ export async function createGroupMessaging(ctx: {
       JSON.stringify({ payload, burn, retention, groupId, senderDeviceId }),
     );
     await saveGroup({ outbound: { ...out, pickle, messageCount: messageIndex + 1 } });
-    return (
-      await api.sendGroupMessage(groupId, {
-        senderDeviceId,
-        sessionId,
-        ciphertext,
-        burn,
-        retention,
-        attachmentIds,
-        ...(input.replyToId ? { replyToId: input.replyToId } : {}),
-      })
-    ).message;
+    performance.measure('seplex:group-encrypt', { start });
+    const posted = performance.now();
+    const { message } = await api.sendGroupMessage(groupId, {
+      senderDeviceId,
+      sessionId,
+      ciphertext,
+      burn,
+      retention,
+      attachmentIds,
+      ...(input.replyToId ? { replyToId: input.replyToId } : {}),
+      ...(input.clientMessageId !== undefined ? { clientMessageId: input.clientMessageId } : {}),
+    });
+    performance.measure('seplex:group-post', { start: posted });
+    return message;
   }
   async function editMessage(m: GroupMessageMeta, input: Payload) {
     if (m.burn.mode !== 'off' || m.status !== 'active') throw new Error('该消息不支持编辑');
@@ -386,7 +391,7 @@ export async function createGroupMessaging(ctx: {
     return end;
   }
   return {
-    sendGroupMessage: (input: GroupSend) => run(() => send(input)),
+    sendGroupMessage: (input: GroupSend) => run(() => send(input), 'send'),
     editGroupMessage: (m: GroupMessageMeta, input: Payload) => run(() => editMessage(m, input)),
     groupMessageEditHistory: (m: GroupMessageMeta) => run(() => editHistory(m)),
     syncGroupSessionKeys: (id: string) => run(() => sync(id)),

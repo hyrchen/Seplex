@@ -8,7 +8,7 @@ import {
   type MessageListItem,
   type MessageMeta,
 } from '@seplex/shared';
-import { ApiClient, type WsEvent } from './api.js';
+import { ApiClient, ApiError, watchDeviceConnection, type WsEvent } from './api.js';
 import { OlmDevice } from './olm.js';
 import { createGroupMessaging } from './group.js';
 import { openStorage, type Storage, type LocalDevice } from './storage.js';
@@ -114,13 +114,17 @@ export async function uploadEncrypted(
   const opts =
     typeof streamingOrOpts === 'boolean' ? { streaming: streamingOrOpts } : streamingOrOpts;
   const aadId = crypto.randomUUID();
+  const start = performance.now();
   const { key, stream } = await encryptStream(file, aadId);
   // HTTP/1.1 和部分浏览器不支持 fetch 流式请求，用密文 Blob 兼容并支持上传进度。
   const body = opts.streaming ? stream : await new Response(stream).blob();
+  const posted = performance.now();
+  performance.measure('seplex:attachment-prepare', { start });
   const { id } = await api.upload(body, {
     onProgress: opts.onProgress,
     signal: opts.signal,
   });
+  performance.measure('seplex:attachment-post', { start: posted });
   return {
     attachmentId: id,
     aadId,
@@ -182,17 +186,51 @@ export async function openMessaging(
       visible = new Map<string, Payload>();
     let stopped = false;
     // 在同一实例内串行推进棘轮；并发标签页由存储层版本检查拦截。
+    const sends: Array<() => Promise<void>> = [];
+    const background: Array<() => Promise<void>> = [];
     let queue = Promise.resolve();
-    function run<T>(job: () => Promise<T>) {
-      const result = queue.then(() => {
-        if (stopped) throw new Error('设备已关闭');
-        return job();
+    function run<T>(job: () => Promise<T>, priority?: 'send') {
+      const start = performance.now();
+      return new Promise<T>((resolve, reject) => {
+        const pending = priority ? sends : background;
+        pending.push(async () => {
+          try {
+            if (stopped) throw new Error('设备已关闭');
+            if (priority) performance.measure('seplex:send-queue', { start });
+            resolve(await job());
+          } catch (error) {
+            reject(error);
+          }
+        });
+        // 每次入队增加一个执行槽，直到上一项完成才按优先级取队首。
+        queue = queue.then(() => (sends.shift() ?? background.shift()!)());
       });
-      queue = result.then(
-        () => undefined,
-        () => undefined,
-      );
-      return result;
+    }
+
+    let directory: ReturnType<ApiClient['users']> | undefined;
+    let expires = 0;
+    function invalidateDevices() {
+      directory = undefined;
+    }
+    async function devices(): ReturnType<ApiClient['users']> {
+      if (stopped) throw new Error('设备已关闭');
+      if (!directory || Date.now() >= expires) {
+        const start = performance.now();
+        expires = Date.now() + 30_000;
+        directory = api.users().then(({ users }) => {
+          performance.measure('seplex:devices', { start });
+          return { users };
+        });
+      }
+      const request = directory;
+      try {
+        const result = await request;
+        // 失效前发出的请求即使后返回，也不能用于新一轮加密。
+        return request === directory ? result : devices();
+      } catch (error) {
+        if (request === directory) invalidateDevices();
+        throw error;
+      }
     }
     async function save(cache?: Parameters<Storage['save']>[1]) {
       self.snapshot = olm.snapshot();
@@ -240,10 +278,15 @@ export async function openMessaging(
       );
     }
     async function sender(m: MessageMeta) {
-      const { users } = await api.users();
-      const device = users
+      const lookup = async () => (await devices()).users
         .find((u) => u.id === m.senderId)
         ?.devices.find((d) => d.id === m.senderDeviceId);
+      const cached = !!directory;
+      let device = await lookup();
+      if (!device && cached) {
+        invalidateDevices();
+        device = await lookup();
+      }
       if (!device || (m.recipientId !== user.id && m.senderId !== user.id))
         throw new Error('发送设备不存在或收件用户不匹配');
       return device.identityKey;
@@ -251,6 +294,7 @@ export async function openMessaging(
     async function ensureSessionsForUser(
       targetUserId: string,
       devices: Array<{ id: string; identityKey: string }>,
+      optionalSync = false,
     ) {
       const missing = devices.filter((d) => !olm.has(d.identityKey));
       if (!missing.length) return devices;
@@ -260,8 +304,14 @@ export async function openMessaging(
       });
       for (const d of missing) {
         const target = claimed.devices.find((t) => t.id === d.id && t.userId === targetUserId);
-        if (!target?.oneTimeKey || target.identityKey !== d.identityKey)
-          throw new Error('设备身份变化或一次性密钥不足');
+        if (!target || target.identityKey !== d.identityKey) {
+          invalidateDevices();
+          throw new Error('设备身份变化，请重新发送');
+        }
+        if (!target.oneTimeKey) {
+          if (optionalSync) continue;
+          throw new Error('一次性密钥不足');
+        }
         olm.outbound(d.identityKey, target.oneTimeKey.key);
       }
       return devices;
@@ -270,8 +320,13 @@ export async function openMessaging(
       peerId: string,
       content: { payload: Payload; burn: BurnPolicy; retention: RetentionPolicy },
     ) {
-      const { users } = await api.users();
       const isSelf = peerId === user.id;
+      const cached = !!directory;
+      let { users } = await devices();
+      if (cached && !isSelf && !users.find((u) => u.id === peerId)?.devices.length) {
+        invalidateDevices();
+        ({ users } = await devices());
+      }
       const peerAll = users.find((u) => u.id === peerId)?.devices ?? [];
       const peerDevices = isSelf ? peerAll.filter((d) => d.id !== self.deviceId) : peerAll;
       if (!isSelf && !peerDevices.length) throw new Error('对方没有活跃设备');
@@ -285,15 +340,9 @@ export async function openMessaging(
           (d) => d.id !== self.deviceId,
         );
         if (ownOther.length > 0) {
-          try {
-            await ensureSessionsForUser(user.id, ownOther);
-            targetDevices.push(...ownOther);
-          } catch {
-            // 己方其他离线设备 OTPK 耗尽时不阻断给对方发消息
-            for (const d of ownOther) {
-              if (olm.has(d.identityKey)) targetDevices.push(d);
-            }
-          }
+          // 仅跳过密钥耗尽的己方设备，不丢弃同批次其他设备已领取的密钥。
+          await ensureSessionsForUser(user.id, ownOther, true);
+          targetDevices.push(...ownOther.filter((d) => olm.has(d.identityKey)));
         }
       }
 
@@ -313,23 +362,41 @@ export async function openMessaging(
       single?: RetentionPolicy,
       policy: BurnPolicy = { mode: 'off' },
       replyToId?: string | null,
+      clientMessageId?: string,
     ) {
       const payload = payloadSchema.parse(input),
         burn = burnPolicySchema.parse(policy);
       const global = (await db.preference()) ?? { mode: 'forever' },
         peer = await db.preference(peerId);
       const retention = resolveRetention(global, peer, single);
-      const envelopes = await encryptForPeer(peerId, { payload, burn, retention });
       const attachmentIds = extractAttachmentIds(payload);
-      const { message } = await api.send({
-        senderDeviceId: self.deviceId,
-        toUserId: peerId,
-        envelopes,
-        burn,
-        retention,
-        attachmentIds,
-        ...(replyToId ? { replyToId } : {}),
-      });
+      let message: MessageMeta;
+      for (let attempt = 0; ; attempt++) {
+        const start = performance.now();
+        const envelopes = await encryptForPeer(peerId, { payload, burn, retention });
+        performance.measure('seplex:direct-encrypt', { start });
+        const posted = performance.now();
+        try {
+          ({ message } = await api.send({
+            senderDeviceId: self.deviceId,
+            toUserId: peerId,
+            validateDevices: true,
+            envelopes,
+            burn,
+            retention,
+            attachmentIds,
+            ...(clientMessageId !== undefined ? { clientMessageId } : {}),
+            ...(replyToId ? { replyToId } : {}),
+          }));
+          performance.measure('seplex:direct-post', { start: posted });
+          break;
+        } catch (error) {
+          if (!(error instanceof ApiError && error.status === 409 && error.code === 'VALIDATION_ERROR'))
+            throw error;
+          invalidateDevices();
+          if (attempt) throw error;
+        }
+      }
       if (!dead(message) && burn.mode === 'off') {
         await db.put({ peerId, meta: message, payload });
         watch(message.id, message.expiresAt ? Date.parse(message.expiresAt) : null);
@@ -339,6 +406,8 @@ export async function openMessaging(
     async function edit(m: MessageMeta, input: Payload) {
       if (m.burn.mode !== 'off' || m.status !== 'active') throw new Error('该消息不支持编辑');
       const payload = payloadSchema.parse(input);
+      // 编辑接口不校验完整设备集合，不能沿用旧快照。
+      invalidateDevices();
       const envelopes = await encryptForPeer(m.recipientId, {
         payload,
         burn: m.burn,
@@ -482,8 +551,11 @@ export async function openMessaging(
         await db.save(self, undefined, update);
       },
     });
+    const unwatch = watchDeviceConnection(self.deviceId, invalidateDevices);
     async function close() {
       stopped = true;
+      unwatch();
+      invalidateDevices();
       for (const cancel of timers.values()) cancel();
       visible.clear();
       await queue;
@@ -498,7 +570,8 @@ export async function openMessaging(
       store: db,
       groups,
       deadline: (id: string) => deadlines.get(id) ?? null,
-      send: (...args: Parameters<typeof send>) => run(() => send(...args)),
+      directory: devices,
+      send: (...args: Parameters<typeof send>) => run(() => send(...args), 'send'),
       edit: (m: MessageMeta, input: Payload) => run(() => edit(m, input)),
       editHistory: (m: MessageMeta) => run(() => editHistory(m)),
       receive: (m: MessageListItem) => run(() => receive(m, false)),
@@ -521,6 +594,7 @@ export async function openMessaging(
         await remove(id);
       },
       async handleEvent(event: WsEvent) {
+        if (event.type === 'device.key_changed' || event.type === 'user.updated') invalidateDevices();
         groups.handleEvent(event);
         if (
           event.type === 'message.destroyed' ||

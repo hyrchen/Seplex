@@ -918,6 +918,18 @@ export function parseWsEvent(text: string): WsEvent | null {
   }
 }
 export type WsConnectionStatus = 'connecting' | 'connected' | 'reconnecting' | 'offline';
+// 连接与消息实例独立创建；断线期间可能漏掉设备变更，重连时也要丢弃旧快照。
+const deviceWatchers = new Map<string, Set<() => void>>();
+export function watchDeviceConnection(deviceId: string, invalidate: () => void) {
+  const watchers = deviceWatchers.get(deviceId) ?? new Set<() => void>();
+  deviceWatchers.set(deviceId, watchers);
+  watchers.add(invalidate);
+  return () => {
+    watchers.delete(invalidate);
+    if (!watchers.size) deviceWatchers.delete(deviceId);
+  };
+}
+
 // 原生 ping/pong 由浏览器响应；应用层心跳额外检测半开连接。
 export function connectWebSocket(
   deviceId: string,
@@ -936,7 +948,9 @@ export function connectWebSocket(
     pulse: ReturnType<typeof setInterval>;
 
   function setStatus(next: WsConnectionStatus) {
-    if (!closed) onStatus?.(next);
+    if (closed) return;
+    for (const invalidate of deviceWatchers.get(deviceId) ?? []) invalidate();
+    onStatus?.(next);
   }
 
   function open() {
@@ -1007,6 +1021,7 @@ export function connectWebSocket(
     },
     close() {
       closed = true;
+      for (const invalidate of deviceWatchers.get(deviceId) ?? []) invalidate();
       clearTimeout(retry);
       clearInterval(pulse);
       if (typeof window !== 'undefined') {

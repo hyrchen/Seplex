@@ -30,6 +30,7 @@ import type { Db, GroupMessageRow } from './db.js';
 import type { ServerConfig } from './config.js';
 import type { WsHub } from './ws.js';
 import { AppError } from './errors.js';
+import { messageIdForSend } from './message-id.js';
 
 type GroupRoute = { Params: { id: string } };
 type MessageRoute = { Params: { id: string; messageId: string } };
@@ -47,6 +48,13 @@ interface Context<User> {
   parseBody<S extends z.ZodTypeAny>(schema: S, body: unknown): z.infer<S>;
   rowToBurn(row: GroupMessageRow): BurnPolicy;
   rowToRetention(row: GroupMessageRow): RetentionPolicy;
+  bindAttachment(
+    messageId: string | null,
+    groupMessageId: string | null,
+    attachmentId: string,
+    ownerId: string,
+    now: number,
+  ): void;
   sweepExpired(): number;
   unlinkBlob(id: string): void;
   isMessageExpired(row: ExpiryRow, now: number): boolean;
@@ -562,9 +570,19 @@ export function registerGroups<User extends { id: string; role: 'admin' | 'user'
   const read = db.prepare('SELECT * FROM group_messages WHERE group_id=? AND id=?');
   app.post<GroupRoute>(messages, async (req, reply) => {
     const { user, deviceId, groupId } = device(req);
-    sweepExpired();
     const body = parseBody(createGroupMessageRequestSchema, req.body);
     checkSender(deviceId, body.senderDeviceId);
+    const id = messageIdForSend('group', user.id, deviceId, groupId, body.clientMessageId);
+    if (body.clientMessageId) {
+      const existing = read.get(groupId, id) as GroupMessageRow | undefined;
+      if (existing && existing.sender_id === user.id && existing.sender_device_id === deviceId) {
+        if (existing.status === 'destroyed' || existing.status === 'recalled' || ctx.isMessageExpired(existing, nowMs())) {
+          throw new AppError(409, 'MESSAGE_GONE', '消息已过期、销毁或撤回');
+        }
+        reply.code(201);
+        return { message: metadata(existing, user.id) };
+      }
+    }
     const { retention, burn } = body;
     const replyToId = body.replyToId ?? null;
     if (replyToId) {
@@ -572,7 +590,6 @@ export function registerGroups<User extends { id: string; role: 'admin' | 'user'
       if (!target) throw invalid('被引用的消息不存在');
     }
     const now = nowMs();
-    const id = randomUUID();
     const requestedExpiry =
       retention.mode === 'duration'
         ? now + retention.seconds * 1000
@@ -618,12 +635,7 @@ export function registerGroups<User extends { id: string; role: 'admin' | 'user'
         ).run(id, groupId);
       }
       for (const aid of new Set(body.attachmentIds)) {
-        const result = db
-          .prepare(
-            `UPDATE attachments SET group_message_id=? WHERE id=? AND owner_id=? AND message_id IS NULL AND group_message_id IS NULL`,
-          )
-          .run(id, aid, user.id);
-        if (!result.changes) throw invalid('附件归属无效或已被消息绑定');
+        ctx.bindAttachment(null, id, aid, user.id, now);
         db.prepare(
           'INSERT INTO group_message_attachments(group_message_id,attachment_id) VALUES (?,?)',
         ).run(id, aid);

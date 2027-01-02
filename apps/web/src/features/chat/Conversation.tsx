@@ -56,7 +56,6 @@ import {
   type Terminal,
   deadline,
   type Message,
-  type PendingMessage,
   type Room,
   type Hub,
   type Signal,
@@ -65,7 +64,7 @@ import { Management, RoomInfoPanel } from './People';
 import { Verify } from './Verify';
 import { MessageBubble } from './MessageBubble';
 import { Composer } from './Composer';
-import { Content } from './Media';
+import { Content, isRasterImage } from './Media';
 import { Panel } from './Panel';
 import {
   EditHistoryModal,
@@ -76,6 +75,21 @@ import {
   UserProfileModal,
   type ContextMenuState,
 } from './MessageActions';
+
+function LocalPreview({ file }: { file: File }) {
+  const [url, setUrl] = useState('');
+  useEffect(() => {
+    if (!isRasterImage(file)) return;
+    const src = URL.createObjectURL(file);
+    setUrl(src);
+    return () => URL.revokeObjectURL(src);
+  }, [file]);
+  return url ? (
+    <img src={url} alt={file.name} className="max-h-48 max-w-full rounded-lg object-contain" />
+  ) : (
+    <span className="break-all">{file.name}</span>
+  );
+}
 
 function dayKey(iso: string): string {
   const d = new Date(iso);
@@ -160,7 +174,7 @@ export function Conversation({
   // 置顶消息、群动态时间线、乐观发送队列、会话内搜索、滚动日期浮标、未读分割线、@提及与底部新消息计数
   const [pins, setPins] = useState<PinnedMessageInfo[]>([]),
     [groupEvents, setGroupEvents] = useState<GroupSystemEvent[]>([]),
-    [pendingMsgs, setPendingMsgs] = useState<PendingMessage[]>([]),
+    [pendingMsgs, setPendingMsgs] = useState(() => hub.outbox.list(roomKey(room))),
     [unreadMentions, setUnreadMentions] = useState<string[]>(() => getRoomMentions(roomKey(room))),
     [detailsTarget, setDetailsTarget] = useState<Message>(),
     [profileUserId, setProfileUserId] = useState<string>(),
@@ -206,8 +220,8 @@ export function Conversation({
   const syncVersion = useRef(0);
 
   const loadDirectory = useCallback(() => {
-    void api
-      .users()
+    void chat
+      .directory()
       .then((res) => {
         if (!active.current) return;
         const next = new Map<
@@ -234,7 +248,7 @@ export function Conversation({
       .catch(() => {
         // 头像目录加载失败时退回字母头像，不阻塞消息主流程
       });
-  }, []);
+  }, [chat]);
 
   const loadPins = useCallback(() => {
     const req = room.group ? api.groupPins(room.id) : api.conversationPins(room.id);
@@ -417,6 +431,7 @@ export function Conversation({
           }
           break;
         case 'device.key_changed':
+          loadDirectory();
           updateGroup();
           break;
         case 'group.message.new':
@@ -512,6 +527,7 @@ export function Conversation({
           break;
       }
     }
+    // 仅订阅稳定的监听器集合，在线状态和输入提示变化时无需重新加载历史和群密钥。
     hub.listeners.add(event);
     refresh();
     return () => {
@@ -520,7 +536,7 @@ export function Conversation({
       clearTimeout(stickyTimer.current);
       hub.listeners.delete(event);
     };
-  }, [hub, room.id, room.group, self, load, loadDirectory, loadPins, loadGroupEvents]);
+  }, [hub.listeners, room.id, room.group, self, load, loadDirectory, loadPins, loadGroupEvents]);
 
   // 自动上报当前可见会话中他人发送的普通消息为已查看（阅后即焚仅在真正 reveal 时统计）
   useEffect(() => {
@@ -617,7 +633,7 @@ export function Conversation({
     set((old) => {
       const next = merge(old, [m], removed.current);
       // 同步递增被回复消息的 replyCount
-      if (!m.replyToId) return next;
+      if (!m.replyToId || old.some((item) => item.id === m.id)) return next;
       return next.map((item) =>
         item.id === m.replyToId ? { ...item, replyCount: item.replyCount + 1 } : item,
       );
@@ -1009,27 +1025,14 @@ export function Conversation({
     }
   }
 
-  function handlePendingAdd(item: PendingMessage) {
-    pinned.current = true;
-    setShowJump(false);
-    setPendingMsgs((prev) => {
-      const exists = prev.some((p) => p.tempId === item.tempId);
-      return exists ? prev.map((p) => (p.tempId === item.tempId ? item : p)) : [...prev, item];
+  useLayoutEffect(() => {
+    const key = roomKey(room);
+    setPendingMsgs(hub.outbox.list(key));
+    return hub.outbox.subscribe(key, (message, payload) => {
+      setPendingMsgs(hub.outbox.list(key));
+      if (message && payload) sent(message, payload);
     });
-  }
-
-  function handlePendingResolve(tempId: string, m: Message | undefined, payload: Payload) {
-    setPendingMsgs((prev) => prev.filter((p) => p.tempId !== tempId));
-    if (m) sent(m, payload);
-  }
-
-  function handlePendingFail(tempId: string, errMsg: string, retryFn: () => void) {
-    setPendingMsgs((prev) =>
-      prev.map((p) =>
-        p.tempId === tempId ? { ...p, status: 'failed', error: errMsg, retry: retryFn } : p,
-      ),
-    );
-  }
+  }, [hub.outbox, room.id, room.group]);
 
   function jumpToNextMention() {
     const rk = roomKey(room);
@@ -1373,11 +1376,11 @@ export function Conversation({
           onCancelEdit={() => setEditing(undefined)}
           onEdited={handleEdited}
           onEditLastOwn={editLastOwn}
-          onPending={handlePendingAdd}
-          onPendingResolve={handlePendingResolve}
-          onPendingFail={handlePendingFail}
+          onQueued={() => {
+            pinned.current = true;
+            setShowJump(false);
+          }}
           disabledReason={disabledReason}
-          sent={sent}
         >
           <div className="relative flex min-h-0 flex-1 flex-col">
             {/* 滚动时吸顶悬浮的日期胶囊 */}
@@ -1447,7 +1450,7 @@ export function Conversation({
                   </div>
                 )}
 
-                {!messages.length && !visibleError && (
+                {!messages.length && !pendingMsgs.length && !visibleError && (
                   <div className="flex flex-col items-center justify-center py-16 text-center">
                     <div className="tg-glass rounded-3xl border border-border/50 px-6 py-5 shadow-sm">
                       <MessageSquare size={22} className="mx-auto text-primary" />
@@ -1597,12 +1600,20 @@ export function Conversation({
                     <div
                       className={cn(
                         'tg-bubble-out relative max-w-[82%] min-w-0 rounded-[16px] rounded-br-none px-3.5 py-2 leading-[1.48] md:max-w-[min(80%,34rem)]',
-                        pm.status === 'sending' && 'opacity-80',
+                        (pm.status === 'queued' || pm.status === 'preparing' || pm.status === 'sending') &&
+                          'opacity-80',
                         pm.status === 'failed' && 'ring-2 ring-destructive/75',
                       )}
                     >
-                      <Content payload={pm.payload} inverse />
-                      <div className="mt-1 flex items-center justify-end gap-1 text-[11px] text-[var(--bubble-out-meta)]">
+                      {pm.files && pm.files.length > 0 && (
+                        <div className="mb-1 space-y-1 text-xs font-medium text-white/90">
+                          {pm.files.map((f, idx) => (
+                            <LocalPreview key={`${f.name}-${idx}`} file={f} />
+                          ))}
+                        </div>
+                      )}
+                      {pm.text && <Content payload={{ type: 'text', text: pm.text }} inverse />}
+                      <div className="mt-1 flex items-center justify-end gap-1.5 text-[11px] text-[var(--bubble-out-meta)]">
                         {pm.status === 'failed' ? (
                           <span className="inline-flex items-center gap-1 text-amber-200">
                             <AlertCircle size={12} />
@@ -1611,7 +1622,23 @@ export function Conversation({
                         ) : (
                           <span className="inline-flex items-center gap-1">
                             <Clock size={11.5} />
-                            发送中…
+                            {pm.status === 'preparing'
+                              ? pm.progress !== undefined
+                                ? `加密上传中 ${pm.progress}%`
+                                : '加密准备中…'
+                              : pm.status === 'queued'
+                                ? '等待发送…'
+                                : '发送中…'}
+                            {pm.status !== 'sending' && (
+                              <button
+                                type="button"
+                                aria-label="取消发送"
+                                className="rounded-full p-1 hover:bg-black/10"
+                                onClick={pm.cancel}
+                              >
+                                <X size={14} />
+                              </button>
+                            )}
                           </span>
                         )}
                       </div>

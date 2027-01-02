@@ -68,6 +68,7 @@ import {
 } from '@seplex/shared';
 import { defaultConfig, type ServerConfig } from './config.js';
 import { registerGroups } from './groups.js';
+import { messageIdForSend } from './message-id.js';
 import { openDatabase, type Db, type MessageRow } from './db.js';
 import { AppError, errorPayload } from './errors.js';
 import { writeAccessLog, type LogSink } from './logger.js';
@@ -666,7 +667,27 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     allowGroupCreate: readBoolSetting('perm_group_create', true),
   });
 
+  // 发送不触发全局清理，在消息事务内原子校验归属、未绑定状态和孤儿附件期限。
+  const claimAttachment = db.prepare(
+    `UPDATE attachments SET message_id = ?, group_message_id = ?
+     WHERE id = ? AND owner_id = ? AND message_id IS NULL AND group_message_id IS NULL
+       AND created_at > ?`,
+  );
+  const bindAttachment = (
+    messageId: string | null,
+    groupMessageId: string | null,
+    attachmentId: string,
+    ownerId: string,
+    now: number,
+  ) => {
+    const cutoff = toIso(now - ORPHAN_ATTACHMENT_MS);
+    if (!claimAttachment.run(messageId, groupMessageId, attachmentId, ownerId, cutoff).changes) {
+      throw new AppError(400, API_ERROR_CODES.VALIDATION_ERROR, '附件归属无效或已被消息绑定');
+    }
+  };
+
   const sweepGroups = registerGroups(app, {
+    bindAttachment,
     db,
     hub,
     config,
@@ -1681,13 +1702,14 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       role: 'admin' | 'user';
       avatarId: string | null;
     }>;
-    const devStmt = db.prepare('SELECT * FROM devices WHERE user_id = ? ORDER BY created_at ASC');
-    return {
-      users: users.map((u) => ({
-        ...u,
-        devices: (devStmt.all(u.id) as DeviceRow[]).map(devicePublic),
-      })),
-    };
+    const devicesByUser = new Map<string, ReturnType<typeof devicePublic>[]>();
+    const devices = db.prepare('SELECT * FROM devices ORDER BY created_at, rowid').all() as DeviceRow[];
+    for (const device of devices) {
+      const list = devicesByUser.get(device.user_id);
+      if (list) list.push(devicePublic(device));
+      else devicesByUser.set(device.user_id, [devicePublic(device)]);
+    }
+    return { users: users.map((u) => ({ ...u, devices: devicesByUser.get(u.id) ?? [] })) };
   });
 
   app.get('/api/devices', async (req) => {
@@ -1940,7 +1962,6 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     },
     async (req, reply) => {
       const user = requireUser(req);
-      sweepExpired();
       const body = parseBody(createMessageRequestSchema, req.body);
       const senderDeviceId = requireDevice(user, req);
       if (body.senderDeviceId !== senderDeviceId) {
@@ -1960,6 +1981,47 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
           throw new AppError(403, API_ERROR_CODES.FORBIDDEN, '管理员已关闭普通成员互相私聊权限');
         }
       }
+      const id = messageIdForSend(
+        'direct',
+        user.id,
+        senderDeviceId,
+        body.toUserId,
+        body.clientMessageId,
+      );
+      // 确认权限后先查已落库消息：重试时设备、附件绑定和到期时间都可能已经变化。
+      if (body.clientMessageId) {
+        const existing = db
+          .prepare(
+            `SELECT * FROM messages WHERE id = ? AND sender_id = ?
+             AND sender_device_id = ? AND recipient_id = ?`,
+          )
+          .get(id, user.id, senderDeviceId, body.toUserId) as MessageRow | undefined;
+        if (existing) {
+          if (existing.status === 'destroyed' || existing.status === 'recalled' || isMessageExpired(existing, nowMs())) {
+            throw new AppError(409, API_ERROR_CODES.MESSAGE_GONE, '消息已过期、销毁或撤回');
+          }
+          reply.code(201);
+          return { message: messageMeta(existing, user.id) };
+        }
+      }
+      const deviceIds = body.envelopes.map((e) => e.recipientDeviceId);
+      if (body.validateDevices) {
+        // 收件设备必须齐全；阅后即焚不自同步，普通自同步允许跳过密钥耗尽的己方设备。
+        const expected = db
+          .prepare('SELECT id, user_id FROM devices WHERE user_id IN (?, ?) AND id <> ?')
+          .all(user.id, body.toUserId, senderDeviceId) as { id: string; user_id: string }[];
+        const supplied = new Set(deviceIds);
+        const hasKey = db.prepare('SELECT 1 FROM one_time_keys WHERE device_id=? AND claimed_at IS NULL LIMIT 1');
+        const mismatch = expected.some((device) => {
+          const included = supplied.delete(device.id);
+          if (device.user_id === body.toUserId) return !included;
+          if (body.burn.mode !== 'off') return included;
+          return !included && !!hasKey.get(device.id);
+        });
+        if (mismatch || supplied.size > 0) {
+          throw new AppError(409, API_ERROR_CODES.VALIDATION_ERROR, '设备列表已变化，请刷新后重试');
+        }
+      }
       if (!isSelf && body.envelopes.length === 0) {
         throw new AppError(400, API_ERROR_CODES.VALIDATION_ERROR, '至少需要一个收件设备信封');
       }
@@ -1977,7 +2039,6 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       const burn = parseBody(burnPolicySchema, body.burn);
       const retention = parseBody(retentionPolicySchema, body.retention);
 
-      const deviceIds = body.envelopes.map((e) => e.recipientDeviceId);
       if (new Set(deviceIds).size !== deviceIds.length) {
         throw new AppError(400, API_ERROR_CODES.VALIDATION_ERROR, '收件设备不能重复');
       }
@@ -2000,17 +2061,6 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       }
 
       const attIds = [...new Set(body.attachmentIds ?? [])];
-      for (const aid of attIds) {
-        const att = db
-          .prepare(
-            'SELECT owner_id, message_id FROM attachments WHERE id = ? AND group_message_id IS NULL',
-          )
-          .get(aid) as { owner_id: string; message_id: string | null } | undefined;
-        if (!att || att.owner_id !== user.id || att.message_id !== null) {
-          throw new AppError(400, API_ERROR_CODES.VALIDATION_ERROR, '附件归属无效或已被消息绑定');
-        }
-      }
-
       const createdMs = nowMs();
       let expiresAt: string | null = null;
       if (retention.mode === 'duration') {
@@ -2026,7 +2076,6 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
         expiresAt = toIso(atMs);
       }
 
-      const id = crypto.randomUUID();
       const createdAt = toIso(createdMs);
       const insMsg = db.prepare(
         `INSERT INTO messages(
@@ -2059,8 +2108,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
           insEnv.run(id, e.recipientDeviceId, e.olmType, e.ciphertext);
         }
         for (const aid of attIds) {
+          bindAttachment(id, null, aid, user.id, createdMs);
           linkAtt.run(id, aid);
-          db.prepare('UPDATE attachments SET message_id = ? WHERE id = ?').run(id, aid);
         }
       });
       tx();

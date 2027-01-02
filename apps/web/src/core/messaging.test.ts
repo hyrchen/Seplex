@@ -1,10 +1,10 @@
 import { expect, it, vi } from 'vitest';
-import { ApiClient } from './api.js';
+import { ApiClient, ApiError, connectWebSocket } from './api.js';
 import { openMessaging } from './messaging.js';
 import type { Storage } from './storage.js';
 import type { CreateDeviceRequest, CreateMessageRequest, MessageMeta } from '@seplex/shared';
 
-it('两台收件设备可准备、确认失败可重试，沿用账号时钟且撤回后拒绝查看', async () => {
+function fixture() {
   const users = ['a', 'b'].map((id) => ({
     id,
     username: id,
@@ -106,24 +106,35 @@ it('两台收件设备可准备、确认失败可重试，沿用账号时钟且�
       },
       db as unknown as Storage,
     );
-    return { chat, db, reveal, removed };
+    return { chat, db, api, reveal, removed };
   };
+  return {
+    setup,
+    now,
+    get body() { return body; },
+    get meta() { return meta; },
+  };
+}
+
+it('两台收件设备可准备、确认失败可重试，沿用账号时钟且撤回后拒绝查看', async () => {
+  const state = fixture();
+  const { setup, now } = state;
   const a = await setup(0, 'a1'),
     a2 = await setup(0, 'a2'),
     b = await setup(1, 'b1'),
     c = await setup(1, 'b2');
   const payload = { type: 'text' as const, text: '不上传明文' };
   const normal = await a.chat.send('b', payload);
-  expect(JSON.stringify(body!)).not.toContain(payload.text);
+  expect(JSON.stringify(state.body)).not.toContain(payload.text);
   // 两台收件设备 b1/b2 + 发送者自己的另一台设备 a2（多端同步）
-  expect(body!.envelopes).toHaveLength(3);
-  const envA2 = body!.envelopes.find((e) => e.recipientDeviceId === 'a2')!;
+  expect(state.body.envelopes).toHaveLength(3);
+  const envA2 = state.body.envelopes.find((e) => e.recipientDeviceId === 'a2')!;
   expect(await a2.chat.receive({ ...normal, direction: 'out', envelope: envA2 })).toEqual(payload);
   for (const [id, target] of [
     ['b1', b],
     ['b2', c],
   ] as const) {
-    const env = body!.envelopes.find((e) => e.recipientDeviceId === id)!;
+    const env = state.body.envelopes.find((e) => e.recipientDeviceId === id)!;
     expect(
       await target.chat.receive({ ...normal, direction: 'in', envelope: env }),
     ).toEqual(payload);
@@ -145,7 +156,7 @@ it('两台收件设备可准备、确认失败可重试，沿用账号时钟且�
   expect(await b.chat.prepare(item)).toEqual(payload);
   await b.chat.confirm(item);
   expect(b.chat.deadline(item.id)).toBe(Date.parse(now) + 1800000);
-  meta!.revealedAt = now;
+  state.meta.revealedAt = now;
   expect(await c.chat.prepare(item)).toEqual(payload);
   expect(c.chat.deadline(item.id)).toBe(Date.parse(now) + 1800000);
   expect(c.reveal).not.toHaveBeenCalled();
@@ -158,4 +169,134 @@ it('两台收件设备可准备、确认失败可重试，沿用账号时钟且�
   expect(b.removed).toHaveBeenCalledWith(item.id);
   expect(await b.chat.prepare(item)).toBeNull();
   for (const client of [a, a2, b, c]) await client.chat.dispose();
+});
+
+const text = { type: 'text' as const, text: '消息' };
+
+it('己方首台设备缺少一次性密钥不影响后续设备自同步', async () => {
+  const state = fixture();
+  const a = await state.setup(0, 'a1');
+  const second = await state.setup(0, 'a2');
+  const third = await state.setup(0, 'a3');
+  const b = await state.setup(1, 'b1');
+  const claim = vi.mocked(a.api.claim).getMockImplementation()!;
+  vi.mocked(a.api.claim).mockImplementation(async (request) => {
+    const result = await claim(request);
+    for (const device of result.devices) if (device.id === 'a2') device.oneTimeKey = null;
+    return result;
+  });
+  await a.chat.send('b', text);
+  expect(state.body.envelopes.map((e) => e.recipientDeviceId)).toEqual(['b1', 'a3']);
+  await Promise.all([a, second, third, b].map((c) => c.chat.dispose()));
+});
+
+it('并发预热合并，自聊复用；设备变化和断线后重新获取', async () => {
+  const { setup } = fixture();
+  const { api, chat } = await setup(0, 'a1');
+  await Promise.all([chat.directory(), chat.directory()]);
+  await chat.send('a', text);
+  expect(api.users).toHaveBeenCalledTimes(1);
+  expect(api.send).toHaveBeenCalledWith(expect.objectContaining({ envelopes: [], validateDevices: true }));
+  await chat.handleEvent({
+    type: 'device.key_changed',
+    data: { userId: 'a', deviceId: 'a2', reason: 'device_added' },
+  });
+  await chat.directory();
+  expect(api.users).toHaveBeenCalledTimes(2);
+  vi.stubGlobal('location', { href: 'https://example.org/' });
+  vi.stubGlobal('navigator', { onLine: true });
+  let disconnect!: () => void;
+  vi.stubGlobal('WebSocket', class {
+    set onclose(fn: () => void) { disconnect = fn; }
+    close() {}
+  });
+  const socket = connectWebSocket(chat.deviceId, vi.fn());
+  try {
+    await chat.directory();
+    const before = vi.mocked(api.users).mock.calls.length;
+    disconnect();
+    await chat.directory();
+    expect(api.users).toHaveBeenCalledTimes(before + 1);
+  } finally {
+    socket.close();
+    vi.unstubAllGlobals();
+    await chat.dispose();
+  }
+});
+
+it('请求失败可重新预热；设备事件发生后晚到的旧响应不会覆盖新列表', async () => {
+  const { setup } = fixture();
+  const { api, chat } = await setup(0, 'a1');
+  const users = vi.mocked(api.users);
+  users.mockRejectedValueOnce(new Error('离线'));
+  await expect(chat.directory()).rejects.toThrow('离线');
+  let finish!: () => void;
+  users.mockImplementationOnce(() => new Promise((resolve) => {
+    finish = () => resolve({ users: [] });
+  }));
+  const stale = chat.directory();
+  const a2 = await setup(0, 'a2');
+  await chat.handleEvent({
+    type: 'device.key_changed',
+    data: { userId: 'a', deviceId: 'a2', reason: 'device_added' },
+  });
+  await chat.directory();
+  finish();
+  await stale;
+  await chat.send('a', text);
+  expect(users).toHaveBeenCalledTimes(3);
+  expect(vi.mocked(api.send).mock.calls[0]![0].envelopes[0]?.recipientDeviceId).toBe('a2');
+  await Promise.all([chat.dispose(), a2.chat.dispose()]);
+});
+
+it('设备冲突刷新后重新加密，保留客户端 ID，最多重试一次', async () => {
+  const { setup } = fixture();
+  const { api, chat } = await setup(0, 'a1');
+  const b = await setup(1, 'b1');
+  await chat.directory();
+  const c = await setup(1, 'b2');
+  const conflict = new ApiError('VALIDATION_ERROR', '设备变化', 409);
+  const send = vi.mocked(api.send).mockRejectedValueOnce(conflict);
+  const clientMessageId = crypto.randomUUID();
+  await chat.send('b', text, undefined, undefined, null, clientMessageId);
+  const [first, second] = send.mock.calls.map(([body]) => body);
+  expect(first).toMatchObject({ validateDevices: true, clientMessageId });
+  expect(second).toMatchObject({ validateDevices: true, clientMessageId });
+  expect(first!.envelopes).toHaveLength(1);
+  expect(second!.envelopes.map((e) => e.recipientDeviceId)).toEqual(['b1', 'b2']);
+  expect(first!.envelopes[0]).not.toEqual(second!.envelopes[0]);
+  send.mockRejectedValue(conflict);
+  await expect(chat.send('b', text)).rejects.toBe(conflict);
+  expect(send).toHaveBeenCalledTimes(4);
+  send.mockRejectedValue(new ApiError('NETWORK_ERROR', '离线'));
+  await expect(chat.send('b', text)).rejects.toThrow('离线');
+  expect(send).toHaveBeenCalledTimes(5);
+  await Promise.all([chat.dispose(), b.chat.dispose(), c.chat.dispose()]);
+});
+
+it('发送越过等待中的历史任务，不抢占执行中的任务，两个队列各自保序', async () => {
+  const { setup } = fixture();
+  const { chat, db } = await setup(0, 'a1');
+  const meta = await chat.send('a', text);
+  const order: string[] = [];
+  let unblock!: () => void;
+  const blocked = new Promise<void>((resolve) => { unblock = resolve; });
+  let started!: () => void;
+  const ready = new Promise<void>((resolve) => { started = resolve; });
+  db.get.mockImplementation(async (id: string) => {
+    order.push(id);
+    started();
+    await blocked;
+    order.push(id + '完成');
+  });
+  db.put.mockImplementation(({ payload }) => order.push(payload.text));
+  const history = ['1', '2', '3'].map((id) =>
+    chat.receive({ ...meta, id, direction: 'out', envelope: null }),
+  );
+  await ready;
+  const sends = ['a', 'b'].map((value) => chat.send('a', { ...text, text: value }));
+  unblock();
+  await Promise.all([...history, ...sends]);
+  expect(order).toEqual(['1', '1完成', 'a', 'b', '2', '2完成', '3', '3完成']);
+  await chat.dispose();
 });

@@ -199,6 +199,17 @@ async function room() {
   }
   return { join, detail, keys, messages };
 }
+it('群聊转发客户端消息 ID', async () => {
+  const { join } = await room();
+  const a = await join('a');
+  const clientMessageId = crypto.randomUUID();
+  await a.sendGroupMessage({
+    groupId: 'g', senderDeviceId: 'a', payload: { type: 'text', text: '消息' }, clientMessageId,
+  });
+  expect(a.api.sendGroupMessage).toHaveBeenCalledWith('g', expect.objectContaining({ clientMessageId }));
+  await a.chat.dispose();
+});
+
 it('三端真实 Olm 分发、多发送方、加入与移除后拒绝跨会话解密', async () => {
   const { join, detail, keys } = await room();
   const a = await join('a'),

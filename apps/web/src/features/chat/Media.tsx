@@ -38,13 +38,23 @@ export type ImageItem = Extract<Payload, { type: 'image' }>['attachment'];
 export type FilePayload = Extract<Payload, { type: 'file' }>;
 export type VoicePayload = Extract<Payload, { type: 'voice' }>;
 
+// 只交给本次发送的首个普通预览，不持久化、不按附件 ID 跨会话共享。
+const localPreviews = new WeakMap<AttachmentRef, Blob>();
+export function takeLocalPreview(file: AttachmentRef) {
+  const blob = localPreviews.get(file);
+  localPreviews.delete(file);
+  return blob;
+}
+
 export interface UploadOptions {
+  localPreview?: boolean;
   originalImage?: boolean;
   onProgress?: (pct: number) => void;
   signal?: AbortSignal;
 }
 
-async function uploadSingleImage(file: File, opts?: UploadOptions): Promise<ImageItem> {
+async function encodeImage(file: File, original: boolean, signal: AbortSignal) {
+  signal.throwIfAborted();
   const img = await createImageBitmap(file).catch(() => {
     throw new Error('浏览器无法读取这张图片');
   });
@@ -61,24 +71,69 @@ async function uploadSingleImage(file: File, opts?: UploadOptions): Promise<Imag
         canvas.toBlob((b) => (b ? ok(b) : fail(new Error('图片编码失败'))), mime, 0.82),
       );
     }
-    const main = opts?.originalImage ? file : await resize(1280),
-      small = await resize(320);
-    const ref = await uploadEncrypted(api, main, file.name, {
-        onProgress: (p) => opts?.onProgress?.(Math.round(p * 0.85)),
-        signal: opts?.signal,
-      }),
-      thumbnail = await uploadEncrypted(
-        api,
-        small,
-        mime === 'image/png' ? 'thumb.png' : 'thumb.jpg',
-        {
-          onProgress: (p) => opts?.onProgress?.(85 + Math.round(p * 0.15)),
-          signal: opts?.signal,
-        },
-      );
-    return { ...ref, thumbnail };
+    signal.throwIfAborted();
+    const needsThumbnail = Math.max(img.width, img.height) > 320;
+    const [main, small] = await Promise.all([
+      original ? file : resize(1280),
+      needsThumbnail ? resize(320) : undefined,
+    ]);
+    return { main, small };
   } finally {
     img.close();
+  }
+}
+
+// 保留主图/缩略图 85:15 权重；四舍五入不能让未完成的上传显示 100%。
+function aggregateProgress(weights: number[], opts: UploadOptions) {
+  const values = weights.map(() => 0);
+  const total = weights.reduce((sum, weight) => sum + weight, 0);
+  return (index: number) => (pct: number) => {
+    if (!opts.onProgress || opts.signal?.aborted) return;
+    values[index] = Math.max(values[index]!, pct);
+    const sum = values.reduce((n, value, i) => n + value * weights[i]!, 0);
+    opts.onProgress(sum === total * 100 ? 100 : Math.min(99, Math.round(sum / total)));
+  };
+}
+
+async function uploadImages(files: File[], opts: UploadOptions = {}): Promise<ImageItem[]> {
+  const controller = new AbortController();
+  const signal = opts.signal ? AbortSignal.any([opts.signal, controller.signal]) : controller.signal;
+  const progress = aggregateProgress(files.map(() => 1), { ...opts, signal });
+  const attachments: ImageItem[] = [];
+  let next = 0;
+  async function worker() {
+    while (next < files.length) {
+      const index = next++;
+      const file = files[index]!;
+      const { main, small } = await encodeImage(file, !!opts.originalImage, signal);
+      signal.throwIfAborted();
+      const onProgress = progress(index);
+      if (!small) {
+        const ref = await uploadEncrypted(api, main, file.name, { signal, onProgress });
+        if (opts.localPreview) localPreviews.set(ref, main);
+        attachments[index] = ref;
+        continue;
+      }
+      const part = aggregateProgress([85, 15], { signal, onProgress });
+      const [ref, thumbnail] = await Promise.all([
+        uploadEncrypted(api, main, file.name, { signal, onProgress: part(0) }),
+        uploadEncrypted(api, small, small.type === 'image/png' ? 'thumb.png' : 'thumb.jpg', {
+          signal,
+          onProgress: part(1),
+        }),
+      ]);
+      if (opts.localPreview) localPreviews.set(thumbnail, small);
+      attachments[index] = { ...ref, thumbnail };
+    }
+  }
+  try {
+    // 同时最多解码两张、上传四个附件，按选择顺序写回。
+    await Promise.all([worker(), worker()]);
+    signal.throwIfAborted();
+    return attachments;
+  } catch (error) {
+    controller.abort();
+    throw error;
   }
 }
 
@@ -104,7 +159,7 @@ export async function upload(
   if (isRasterImage(file)) {
     return {
       type: 'image',
-      attachment: await uploadSingleImage(file, opts),
+      attachment: (await uploadImages([file], opts))[0]!,
       ...(caption ? { text: caption } : {}),
     };
   }
@@ -131,20 +186,7 @@ export async function uploadFiles(
     throw new Error('多文件合集仅支持同时发送多张图片（最多 10 张）');
   }
   const caption = text?.trim() || undefined;
-  const attachments: ImageItem[] = [];
-  for (let i = 0; i < files.length; i++) {
-    const f = files[i]!;
-    attachments.push(
-      await uploadSingleImage(f, {
-        originalImage: opts?.originalImage,
-        signal: opts?.signal,
-        onProgress: (p) => {
-          const overall = Math.round(((i + p / 100) / files.length) * 100);
-          opts?.onProgress?.(overall);
-        },
-      }),
-    );
-  }
+  const attachments = await uploadImages(files, opts);
   return {
     type: 'album',
     attachments,
@@ -261,7 +303,9 @@ function Asset({
     async function load() {
       try {
         const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(120000)]);
-        const blob = await fetchDecryptedBlob(file, signal);
+        if (!active) return;
+        const local = preview ? takeLocalPreview(file) : undefined;
+        const blob = local ?? (await fetchDecryptedBlob(file, signal));
         if (!active) return;
         if (!/^(image\/(jpeg|png|webp|gif|avif)|video\/[a-z0-9.+-]+)$/i.test(file.mime))
           throw new Error('不支持的媒体格式');
