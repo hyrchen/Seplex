@@ -23,6 +23,19 @@ export function route(hash: string, search: string) {
               : 'login';
   return { page, invite, join, room, msg } as const;
 }
+export function authHref(
+  target: 'login' | 'register',
+  current: Pick<ReturnType<typeof route>, 'invite' | 'join'>,
+) {
+  const params = new URLSearchParams();
+  if (current.invite) params.set('invite', current.invite);
+  if (current.join) params.set('join', current.join);
+  const query = params.toString();
+  return `#/${target}${query ? `?${query}` : ''}`;
+}
+export function postAuthChatPath(current: Pick<ReturnType<typeof route>, 'join'>) {
+  return current.join ? `chat?join=${encodeURIComponent(current.join)}` : 'chat';
+}
 export function authPage(page: ReturnType<typeof route>['page'], needsSetup: boolean) {
   if (needsSetup) return 'setup';
   return page === 'register' ? 'register' : 'login';

@@ -7,7 +7,7 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Card } from '@/components/ui/card';
 import { api } from '@/lib/device';
-import { authPage, explain, type route } from '@/lib/account';
+import { authHref, authPage, explain, type route } from '@/lib/account';
 import { useTheme } from '@/lib/theme';
 
 export function Brand({ title = 'Seplex' }: { title?: string }) {
@@ -100,6 +100,18 @@ export function Auth({
                   : '欢迎回来，请输入你的用户名和密码登录。'}
             </p>
           </div>
+          {!setup && location.join && (
+            <p
+              role="status"
+              className="mt-4 rounded-xl border border-primary/20 bg-primary/8 px-3.5 py-2.5 text-xs leading-relaxed text-foreground/90"
+            >
+              {register
+                ? status.publicRegistration
+                  ? '完成注册后将自动加入受邀群聊。'
+                  : '完成注册后将自动加入受邀群聊；下方请填写管理员提供的站点注册邀请码（非群邀请码）。'
+                : '登录后将自动加入受邀群聊。'}
+            </p>
+          )}
           <form onSubmit={submit} className="mt-6 grid min-w-0 gap-4">
             {setup && (
               <div className="space-y-1.5">
@@ -185,14 +197,20 @@ export function Auth({
               {login ? (
                 <>
                   还没有账号？
-                  <a href="#/register" className="ml-1 font-medium text-primary hover:underline">
+                  <a
+                    href={authHref('register', location)}
+                    className="ml-1 font-medium text-primary hover:underline"
+                  >
                     {status.publicRegistration ? '注册账号' : '邀请注册'}
                   </a>
                 </>
               ) : (
                 <>
                   已有账号？
-                  <a href="#/login" className="ml-1 font-medium text-primary hover:underline">
+                  <a
+                    href={authHref('login', location)}
+                    className="ml-1 font-medium text-primary hover:underline"
+                  >
                     返回登录
                   </a>
                 </>

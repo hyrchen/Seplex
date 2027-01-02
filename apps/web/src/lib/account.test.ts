@@ -1,7 +1,9 @@
 import { expect, it } from 'vitest';
 import {
   route,
+  authHref,
   authPage,
+  postAuthChatPath,
   deviceName,
   formatDateTime,
   policyFromValue,
@@ -39,7 +41,24 @@ it('解析邀请链接并优先使用片段邀请码', () => {
     room: '',
     msg: '',
   });
+  expect(route('#/register?invite=site_1&join=grp_invite_123', '')).toEqual({
+    page: 'register',
+    invite: 'site_1',
+    join: 'grp_invite_123',
+    room: '',
+    msg: '',
+  });
   expect(route('#/unknown', '').page).toBe('login');
+});
+it('认证页互切与认证后跳转保留群邀请参数', () => {
+  expect(authHref('register', { invite: '', join: '' })).toBe('#/register');
+  expect(authHref('login', { invite: '', join: '' })).toBe('#/login');
+  expect(authHref('register', { invite: '', join: 'grp_123' })).toBe('#/register?join=grp_123');
+  expect(authHref('login', { invite: 'A+B', join: 'grp/1' })).toBe(
+    '#/login?invite=A%2BB&join=grp%2F1',
+  );
+  expect(postAuthChatPath({ join: '' })).toBe('chat');
+  expect(postAuthChatPath({ join: 'grp+1/2' })).toBe('chat?join=grp%2B1%2F2');
 });
 it('日期统一显示到分钟，不暴露 ISO 原文', () => {
   const text = formatDateTime('2026-01-02T03:04:05.000Z');

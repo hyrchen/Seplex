@@ -4,7 +4,7 @@ import type { MemberPermissions, PublicUser } from '@seplex/shared';
 import { Keyboard, MessagesSquare, Moon, SlidersHorizontal, Sun } from 'lucide-react';
 import { ApiError } from '@/core/api';
 import { api, prepare, type Session, signOut } from '@/lib/device';
-import { route, explain, userDisplayName } from '@/lib/account';
+import { route, postAuthChatPath, explain, userDisplayName } from '@/lib/account';
 import { initTheme, useTheme } from '@/lib/theme';
 import { applyAppearance, readAppearance } from '@/lib/chat-prefs';
 import { registerServiceWorker } from '@/lib/push';
@@ -33,6 +33,7 @@ function Shell({
   targetRoom,
   targetMessageId,
   joinGroupCode,
+  onJoinHandled,
   onReset,
   onTitleChange,
   onPermissionsChange,
@@ -46,6 +47,7 @@ function Shell({
   targetRoom: string;
   targetMessageId: string;
   joinGroupCode: string;
+  onJoinHandled: () => void;
   onReset: (logout: boolean) => void;
   onTitleChange: (title: string) => void;
   onPermissionsChange: (perms: MemberPermissions) => void;
@@ -196,6 +198,7 @@ function Shell({
             targetRoom={targetRoom}
             targetMessageId={targetMessageId}
             joinGroupCode={joinGroupCode}
+            onJoinHandled={onJoinHandled}
             onPermissionsChange={onPermissionsChange}
             onSelfChange={onUserChange}
             onUnreadTotalChange={onUnreadTotalChange}
@@ -239,7 +242,9 @@ function App() {
     setError('');
     setMessage('正在准备本机环境…');
     const cur = readRoute();
-    if (cur.page !== 'profile' && cur.page !== 'admin' && cur.page !== 'chat') navigate('chat');
+    if (cur.join) navigate(postAuthChatPath(cur));
+    else if (cur.page !== 'profile' && cur.page !== 'admin' && cur.page !== 'chat')
+      navigate('chat');
     try {
       setSession(await prepare(user));
     } catch (e) {
@@ -328,6 +333,7 @@ function App() {
         targetRoom={page.room}
         targetMessageId={page.msg}
         joinGroupCode={page.join}
+        onJoinHandled={() => navigate('chat')}
         onReset={(logout) => void reset(session, logout)}
         onTitleChange={(title) =>
           setStatus((current) => (current ? { ...current, title } : current))
